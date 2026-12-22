@@ -158,17 +158,21 @@ entries with commas, without spaces. Use `true` or `false` for switches.
 The same validation, conflicts and required groups apply to both sources.
 The server does not pass `AZFORGE_*` settings to Git subprocesses.
 
-Example for a locally built image with a `serve` start command. The
-synthetic issuer and two TLS proxies must already be reachable on the
-isolated network, with the test CA mounted read-only. The two advertised
-names must route to this same instance, not to external hosts:
+Example for a locally built image with a `serve` start command. Start
+the synthetic issuer on the isolated network first. Mount its CA read-only
+and give UID 65534 write access to an empty `public` directory. Clients
+on that network trust the exported `public/azforge.pem` read-only:
 
 ```sh
 docker run --rm --network isolated-fixtures -p 127.0.0.1:10070:10070 \
+  --network-alias github.example.invalid --network-alias azure.example.invalid \
   -v "$PWD/test-ca.pem:/certs/test-ca.pem:ro" \
+  -v "$PWD/public:/public" \
   -e AZFORGE_BIND=0.0.0.0 -e AZFORGE_PORT=10070 \
-  -e AZFORGE_GITHUB_PUBLIC_URL=https://github.example.invalid \
-  -e AZFORGE_AZURE_PUBLIC_URL=https://azure.example.invalid \
+  -e AZFORGE_TLS_GENERATE=true -e AZFORGE_TLS_EXPORT=/public/azforge.pem \
+  -e AZFORGE_TLS_HOST=github.example.invalid,azure.example.invalid \
+  -e AZFORGE_GITHUB_PUBLIC_URL=https://github.example.invalid:10070 \
+  -e AZFORGE_AZURE_PUBLIC_URL=https://azure.example.invalid:10070 \
   -e AZFORGE_AZURE_ISSUER=https://issuer.example.invalid \
   -e AZFORGE_AZURE_JWKS=https://issuer.example.invalid/keys \
   -e AZFORGE_AZURE_CA_FILE=/certs/test-ca.pem \
