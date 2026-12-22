@@ -163,8 +163,7 @@ async fn open(
                 ],
                 Some(&store_lock),
                 false,
-            )
-            .await?;
+            )?;
             drop(output);
             crate::import::folder(path, &definition.default_branch, &mut input)
                 .await
@@ -353,55 +352,38 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     Ok(())
 }
 
-type Start = Box<dyn FnOnce() + Send>;
+// Read before the workers start, so it's what the whole process may use.
+#[cfg(target_os = "linux")]
+pub(crate) static CORES: std::sync::LazyLock<io::Result<rustix::thread::CpuSet>> =
+    std::sync::LazyLock::new(|| rustix::thread::sched_getaffinity(None).map_err(Into::into));
 
-// Threads that only start processes, so Git never queues behind slow
-// repository reads on the runtime's blocking threads. Create them before the
-// runtime: its async workers are pinned to one core each, and on Linux both
-// threads and child processes keep the pin of the thread that starts them.
-pub(crate) static STARTERS: std::sync::LazyLock<std::sync::mpsc::Sender<Start>> =
-    std::sync::LazyLock::new(|| {
-        let (jobs, queue) = std::sync::mpsc::channel::<Start>();
-        let queue = Arc::new(std::sync::Mutex::new(queue));
-        for _ in 0..*crate::CPUS {
-            let queue = queue.clone();
-            let started = std::thread::Builder::new()
-                .name("azforge-git".into())
-                .spawn(move || {
-                    loop {
-                        let job = queue.lock().map(|queue| queue.recv());
-                        let Ok(Ok(job)) = job else { return };
-                        job();
-                    }
-                });
-            if let Err(e) = started {
-                eprintln!("could not create a thread to start Git: {e}");
-            }
-        }
-        jobs
-    });
+// Async workers are pinned to one core each, and on Linux a child keeps its
+// parent's pin: Git started there would run all its threads on that core.
+// Lift the pin just for the start. Handing the start to another thread would
+// make it wait behind slow repository reads, or for this worker's next turn.
+fn unpinned<T>(start: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "linux")]
+    if let (Ok(all), Ok(pin)) = (&*CORES, rustix::thread::sched_getaffinity(None)) {
+        use rustix::thread::sched_setaffinity;
+        let _ = sched_setaffinity(None, all);
+        let result = start();
+        let _ = sched_setaffinity(None, &pin);
+        return result;
+    }
+    start()
+}
 
 pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    pub(crate) async fn spawn(cmd: Command) -> io::Result<Self> {
-        let runtime = tokio::runtime::Handle::current();
-        let (reply, started) = tokio::sync::oneshot::channel();
-        let start = Box::new(move || {
-            let _runtime = runtime.enter();
-            let mut command = CommandWrap::from(cmd);
-            command.wrap(KillOnDrop);
-            #[cfg(windows)]
-            command.wrap(process_wrap::tokio::JobObject);
-            #[cfg(unix)]
-            command.wrap(process_wrap::tokio::ProcessGroup::leader());
-            // If the caller has gone, dropping the tree here stops Git.
-            let _ = reply.send(command.spawn().map(Self));
-        });
-        STARTERS
-            .send(start)
-            .map_err(|_| io::Error::other("no thread is left to start Git"))?;
-        started.await.map_err(io::Error::other)?
+    pub(crate) fn spawn(cmd: Command) -> io::Result<Self> {
+        let mut command = CommandWrap::from(cmd);
+        command.wrap(KillOnDrop);
+        #[cfg(windows)]
+        command.wrap(process_wrap::tokio::JobObject);
+        #[cfg(unix)]
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        unpinned(|| command.spawn()).map(Self)
     }
 }
 
@@ -458,7 +440,7 @@ pub(crate) fn git_command(dir: &Path) -> Command {
     cmd
 }
 
-async fn spawn(
+fn spawn(
     dir: &Path,
     args: &[&str],
     store_lock: Option<&std::fs::File>,
@@ -480,7 +462,7 @@ async fn spawn(
     {
         cmd.stderr(Stdio::from(lock.try_clone()?));
     }
-    let mut child = ProcessTree::spawn(cmd).await?;
+    let mut child = ProcessTree::spawn(cmd)?;
     let stdin = child
         .0
         .stdin()
@@ -495,7 +477,7 @@ async fn spawn(
 }
 
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false).await?;
+    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false)?;
     let mut result = Vec::new();
     tokio::try_join!(
         async {
@@ -598,8 +580,7 @@ impl Repo {
     }
 
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
-        let (mut child, stdin, mut stdout) =
-            spawn(&self.dir, args, Some(&self.store_lock), false).await?;
+        let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
         drop(stdin);
         let status = tokio::select! {
             () = self.background_stop.wait() => {
@@ -672,9 +653,8 @@ impl Repo {
     }
 
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
-        let (mut child, stdin, stdout) = spawn(&self.dir, args, None, false)
-            .await
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        let (mut child, stdin, stdout) =
+            spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         drop(stdin);
         let (tx, rx) = mpsc::channel(1);
         let task = exec::spawn(async move {
@@ -769,7 +749,6 @@ impl Repo {
                 writer.then_some(repo.store_lock.as_ref()),
                 v2,
             )
-            .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
             let mut guard = None;
             let mut stdout = stdout;
@@ -905,12 +884,15 @@ mod tests {
             let list = status.lines().find(|l| l.starts_with("Cpus_allowed_list:"));
             list.unwrap().to_owned()
         };
-        std::sync::LazyLock::force(&STARTERS);
+        std::sync::LazyLock::force(&CORES);
         let before = cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
         let child = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
+            let own = || cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+            let pin = own();
             let mut cmd = Command::new("cat");
             cmd.arg("/proc/self/status").stdout(Stdio::piped());
-            let mut tree = ProcessTree::spawn(cmd).await.unwrap();
+            let mut tree = ProcessTree::spawn(cmd).unwrap();
+            assert_eq!(own(), pin);
             let mut status = String::new();
             let mut out = tree.0.stdout().take().unwrap();
             out.read_to_string(&mut status).await.unwrap();
@@ -919,25 +901,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cores(&child), before);
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used, reason = "A failed start must fail this test")]
-    fn git_starts_while_the_blocking_threads_are_busy() {
-        use azuniverse_runtime::{BootOptions, boot};
-        std::sync::LazyLock::force(&STARTERS);
-        let started = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
-            let (release, wait) = std::sync::mpsc::channel::<()>();
-            let read = exec::spawn_blocking(move || wait.recv());
-            let mut cmd = Command::new("git");
-            cmd.arg("--version").stdout(Stdio::null());
-            let started = timeout(Duration::from_secs(10), ProcessTree::spawn(cmd)).await;
-            drop(release);
-            let _ = read.await;
-            started.map(|tree| tree.is_ok())
-        })
-        .unwrap();
-        assert!(matches!(started, Ok(true)));
     }
 
     #[tokio::test]
@@ -964,7 +927,7 @@ mod tests {
             "AZFORGE_TEST_CHILD_PORT",
             listener.local_addr()?.port().to_string(),
         );
-        let tree = ProcessTree::spawn(cmd).await?;
+        let tree = ProcessTree::spawn(cmd)?;
         let (mut socket, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
         drop(tree);
         let result = timeout(Duration::from_secs(5), socket.read(&mut [0])).await?;
