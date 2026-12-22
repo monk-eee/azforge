@@ -42,10 +42,6 @@ files in spare memory, and takes that back when something else needs it.
   files at once, answers take 136 ms, about twice as long as running `git log`.
   The first push takes 45 seconds, the same as plain Git.
 
-One limit to know about if you sign in as a GitHub App: 1,024 access tokens can be
-active at the same time. Asking for more is refused until some expire, which
-takes an hour by default.
-
 ## How this was measured
 
 Azforge and plain Git took turns serving the same repository on the same
