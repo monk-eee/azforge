@@ -619,6 +619,8 @@ fn restart_cleans_real_abandoned_receive_pack_quarantine() {
         .unwrap();
     let mut input = git.stdin.take().unwrap();
     write!(input, "{:04x}{line}0000", line.len() + 4).unwrap();
+    // Let receive-pack read the pack header, then stall on the first object.
+    input.write_all(b"PACK\0\0\0\x02\0\0\0\x01").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let abandoned = loop {
         if let Some(dir) = quarantine(&repo) {
