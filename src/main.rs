@@ -4,6 +4,7 @@ mod auth;
 mod azure;
 mod blob;
 mod browse;
+mod catalog;
 mod git;
 mod identity;
 mod objects;
@@ -140,7 +141,7 @@ struct Forge {
     git: String,
     github_public_url: String,
     azure_public_url: String,
-    repos: Vec<git::Repo>,
+    repos: catalog::Catalog,
     tokens: Mutex<auth::Tokens>,
 }
 type Shared = Arc<Forge>;
@@ -309,7 +310,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         transport::serve(listener, service, stop.clone()),
         transport::serve(admin_listener, admin_router, stop.clone())
     )?;
-    for repo in &app.repos {
+    for repo in app.repos.rows() {
         repo.drain_push().await;
     }
     Ok(())

@@ -53,6 +53,35 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
 }
 
 #[test]
+fn unknown_push_does_not_match_an_existing_prefix_or_create_a_repository() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let token = app.token(json!({"permissions":{"contents":"write"}}));
+    for route in ["/octo/docs-new.git", "/octo/docs.git/new"] {
+        app.get(
+            &format!("{route}/info/refs?service=git-receive-pack"),
+            &token,
+            404,
+        );
+        let result = app
+            .http
+            .post(format!("{}{route}/git-receive-pack", app.git))
+            .bearer_auth(&token)
+            .body("0000")
+            .send()
+            .unwrap();
+        assert_eq!(result.status(), 404);
+    }
+    assert_eq!(
+        app.admin("/explorer/repos")["repos"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[test]
 fn github_account_lookup_limits_and_unknown_routes() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);

@@ -163,7 +163,7 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use ring::digest::{Context, SHA256};
     let prefix = format!("refs/{prefix}");
-    let id = repo.id;
+    let id = repo.id.clone();
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
         let _guard = &guard;
