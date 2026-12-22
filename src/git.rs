@@ -163,7 +163,8 @@ async fn open(
                 ],
                 Some(&store_lock),
                 false,
-            )?;
+            )
+            .await?;
             drop(output);
             crate::import::folder(path, &definition.default_branch, &mut input)
                 .await
@@ -357,33 +358,42 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
 pub(crate) static CORES: std::sync::LazyLock<io::Result<rustix::thread::CpuSet>> =
     std::sync::LazyLock::new(|| rustix::thread::sched_getaffinity(None).map_err(Into::into));
 
-// Async workers are pinned to one core each, and on Linux a child keeps its
-// parent's pin: Git started there would run all its threads on that core.
-// Lift the pin just for the start. Handing the start to another thread would
-// make it wait behind slow repository reads, or for this worker's next turn.
-fn unpinned<T>(start: impl FnOnce() -> T) -> T {
-    #[cfg(target_os = "linux")]
-    if let (Ok(all), Ok(pin)) = (&*CORES, rustix::thread::sched_getaffinity(None)) {
-        use rustix::thread::sched_setaffinity;
-        let _ = sched_setaffinity(None, all);
-        let result = start();
-        let _ = sched_setaffinity(None, &pin);
-        return result;
-    }
-    start()
-}
-
 pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    pub(crate) fn spawn(cmd: Command) -> io::Result<Self> {
-        let mut command = CommandWrap::from(cmd);
-        command.wrap(KillOnDrop);
-        #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
-        #[cfg(unix)]
-        command.wrap(process_wrap::tokio::ProcessGroup::leader());
-        unpinned(|| command.spawn()).map(Self)
+    pub(crate) async fn spawn(cmd: Command) -> io::Result<Self> {
+        let start = move || {
+            let mut command = CommandWrap::from(cmd);
+            command.wrap(KillOnDrop);
+            #[cfg(windows)]
+            command.wrap(process_wrap::tokio::JobObject);
+            #[cfg(unix)]
+            command.wrap(process_wrap::tokio::ProcessGroup::leader());
+            command.spawn().map(Self)
+        };
+        // A start is quick on Linux, so don't make it wait behind slow
+        // repository reads on the blocking threads. But async workers are
+        // pinned to one core each and a child keeps its parent's pin, which
+        // would hold all of Git's threads to that core. Lift it meanwhile.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::thread::{sched_getaffinity, sched_setaffinity};
+            let (Ok(all), Ok(pin)) = (&*CORES, sched_getaffinity(None)) else {
+                return start();
+            };
+            let _ = sched_setaffinity(None, all);
+            let tree = start();
+            let _ = sched_setaffinity(None, &pin);
+            tree
+        }
+        // Elsewhere children don't inherit a pin, but starting one on Windows
+        // is slow enough to hold up every other request on the worker.
+        #[cfg(not(target_os = "linux"))]
+        {
+            exec::spawn_blocking(start)
+                .await
+                .map_err(io::Error::other)?
+        }
     }
 }
 
@@ -440,7 +450,7 @@ pub(crate) fn git_command(dir: &Path) -> Command {
     cmd
 }
 
-fn spawn(
+async fn spawn(
     dir: &Path,
     args: &[&str],
     store_lock: Option<&std::fs::File>,
@@ -462,7 +472,7 @@ fn spawn(
     {
         cmd.stderr(Stdio::from(lock.try_clone()?));
     }
-    let mut child = ProcessTree::spawn(cmd)?;
+    let mut child = ProcessTree::spawn(cmd).await?;
     let stdin = child
         .0
         .stdin()
@@ -477,7 +487,7 @@ fn spawn(
 }
 
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false)?;
+    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false).await?;
     let mut result = Vec::new();
     tokio::try_join!(
         async {
@@ -580,7 +590,8 @@ impl Repo {
     }
 
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
-        let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
+        let (mut child, stdin, mut stdout) =
+            spawn(&self.dir, args, Some(&self.store_lock), false).await?;
         drop(stdin);
         let status = tokio::select! {
             () = self.background_stop.wait() => {
@@ -653,8 +664,9 @@ impl Repo {
     }
 
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
-        let (mut child, stdin, stdout) =
-            spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        let (mut child, stdin, stdout) = spawn(&self.dir, args, None, false)
+            .await
+            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         drop(stdin);
         let (tx, rx) = mpsc::channel(1);
         let task = exec::spawn(async move {
@@ -749,6 +761,7 @@ impl Repo {
                 writer.then_some(repo.store_lock.as_ref()),
                 v2,
             )
+            .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
             let mut guard = None;
             let mut stdout = stdout;
@@ -891,7 +904,7 @@ mod tests {
             let pin = own();
             let mut cmd = Command::new("cat");
             cmd.arg("/proc/self/status").stdout(Stdio::piped());
-            let mut tree = ProcessTree::spawn(cmd).unwrap();
+            let mut tree = ProcessTree::spawn(cmd).await.unwrap();
             assert_eq!(own(), pin);
             let mut status = String::new();
             let mut out = tree.0.stdout().take().unwrap();
@@ -927,7 +940,7 @@ mod tests {
             "AZFORGE_TEST_CHILD_PORT",
             listener.local_addr()?.port().to_string(),
         );
-        let tree = ProcessTree::spawn(cmd)?;
+        let tree = ProcessTree::spawn(cmd).await?;
         let (mut socket, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
         drop(tree);
         let result = timeout(Duration::from_secs(5), socket.read(&mut [0])).await?;

@@ -161,8 +161,8 @@ pub async fn import(input: &Path, target: &Path, lock: &fs::File) -> io::Result<
         index.stderr(Stdio::from(lock.try_clone()?));
         pack.stderr(Stdio::from(lock.try_clone()?));
     }
-    let mut pack = ProcessTree::spawn(pack)?;
-    let mut index = ProcessTree::spawn(index)?;
+    let mut pack = ProcessTree::spawn(pack).await?;
+    let mut index = ProcessTree::spawn(index).await?;
     let mut source = pack
         .0
         .stdout()
