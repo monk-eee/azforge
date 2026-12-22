@@ -8,6 +8,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 fn missing<T>(_: T) -> S {
@@ -91,24 +92,55 @@ fn id(hex: &str) -> Result<ObjectId, S> {
     ObjectId::from_hex(hex.as_bytes()).map_err(missing)
 }
 
-// Git replaces packed-refs atomically. Successive files may have identical
-// timestamps, so gix's mtime-only cache cannot distinguish all generations.
-// Keeping the file open stops its ID being reused.
-struct Generation {
-    file: same_file::Handle,
-    buffer: Buffer,
+// What we remember about packed-refs instead of holding it open. On network
+// drives Git can't replace a file that anyone has open.
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp([u64; 5]);
+
+impl Stamp {
+    #[cfg(windows)]
+    fn of(path: &Path) -> io::Result<Self> {
+        let file = winapi_util::file::information(winapi_util::Handle::from_path(path)?)?;
+        Ok(Self([
+            file.volume_serial_number(),
+            file.file_index(),
+            file.file_size(),
+            file.last_write_time().unwrap_or_default(),
+            0,
+        ]))
+    }
+
+    #[cfg(unix)]
+    fn of(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = path.metadata()?;
+        let nanos = |secs: i64, part: i64| {
+            secs.wrapping_mul(1_000_000_000)
+                .wrapping_add(part)
+                .cast_unsigned()
+        };
+        Ok(Self([
+            file.dev(),
+            file.ino(),
+            file.size(),
+            nanos(file.mtime(), file.mtime_nsec()),
+            nanos(file.ctime(), file.ctime_nsec()),
+        ]))
+    }
+}
+
+struct Packed {
+    stamp: Stamp,
+    seen: Instant,
+    settled: bool,
+    buffer: Arc<Buffer>,
 }
 
 #[derive(Default)]
-pub(crate) struct PackedRefs(Mutex<Option<Arc<Generation>>>);
+pub(crate) struct PackedRefs(Mutex<Option<Packed>>);
 
-fn packed_file(db: &Repository) -> gix::Result<Option<same_file::Handle>> {
-    match same_file::Handle::from_path(db.refs.packed_refs_path()) {
-        Ok(file) => Ok(Some(file)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(gix::Error::from_error(e)),
-    }
-}
+// FAT keeps modification times to two seconds, the coarsest we expect.
+const TICK: Duration = Duration::from_secs(2);
 
 fn changed() -> gix::Error {
     gix::Error::from_error(io::Error::new(
@@ -118,30 +150,47 @@ fn changed() -> gix::Error {
 }
 
 impl PackedRefs {
-    fn current(&self, db: &Repository) -> gix::Result<Option<Arc<Generation>>> {
-        let Some(file) = packed_file(db)? else {
-            return Ok(None);
+    // File IDs can be reused, and some drives don't have stable ones, so two
+    // files written within one timestamp tick can share a stamp. Read the file
+    // each time until its stamp has outlived a tick; any later file then differs.
+    fn current(&self, db: &Repository) -> gix::Result<Option<Arc<Buffer>>> {
+        let stamp = match Stamp::of(&db.refs.packed_refs_path()) {
+            Ok(stamp) => stamp,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(gix::Error::from_error(e)),
         };
-        let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.as_ref().is_none_or(|g| g.file != file) {
-            let buffer = db.refs.open_packed_buffer()?.ok_or_else(changed)?;
-            *cache = Some(Arc::new(Generation { file, buffer }));
-        }
-        Ok(cache.clone())
+        let seen = match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(p) if p.stamp == stamp && p.settled => return Ok(Some(p.buffer.clone())),
+            Some(p) if p.stamp == stamp => p.seen,
+            _ => Instant::now(),
+        };
+        let settled = seen.elapsed() > TICK;
+        // gix copies the file on Windows and maps larger ones elsewhere.
+        let buffer = Arc::new(db.refs.open_packed_buffer()?.ok_or_else(changed)?);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Packed {
+            stamp,
+            seen,
+            settled,
+            buffer: buffer.clone(),
+        });
+        Ok(Some(buffer))
     }
 }
 
 fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
-    for _ in 0..4 {
-        match read() {
-            Err(e)
-                if e.downcast_any_ref::<io::Error>().is_some_and(|err| {
-                    matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::Interrupted
-                    ) || cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied
-                }) => {}
-            result => return result.map_err(ReadError::Git),
+    for pause in [1, 10, 50, 0] {
+        let error = match read() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match error.downcast_any_ref::<io::Error>().map(io::Error::kind) {
+            Some(io::ErrorKind::NotFound | io::ErrorKind::Interrupted) => {}
+            // Windows won't open a deleted file until its last reader is done.
+            // Without a pause every attempt can land in that same moment.
+            Some(io::ErrorKind::PermissionDenied) if cfg!(windows) => {
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            _ => return Err(error.into()),
         }
     }
     eprintln!("Git references kept changing during a read");
@@ -209,10 +258,22 @@ fn packed_ref(db: &Repository, packed: &PackedRefs, exact: &str) -> gix::Result<
         return Ok(None);
     };
     Ok(packed
-        .buffer
         .try_find(exact)?
         .filter(|r| r.name.as_bstr() == exact)
         .map(|r| r.target()))
+}
+
+#[cfg(windows)]
+#[test]
+fn a_ref_awaiting_deletion_is_not_reported_as_unstable() {
+    let start = Instant::now();
+    let result = retry(|| {
+        if start.elapsed() < Duration::from_millis(5) {
+            return Err(gix::Error::from_error(io::Error::from_raw_os_error(5)));
+        }
+        Ok(())
+    });
+    assert!(result.is_ok());
 }
 
 #[test]
@@ -248,6 +309,50 @@ fn superseded_loose_path_retries_instead_of_returning_an_older_pack() {
         unstable,
         Err(ReadError::Request(S::SERVICE_UNAVAILABLE))
     ));
+}
+
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn packed_refs_are_reread_until_their_stamp_can_be_trusted() {
+    use std::fs;
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let db = gix::init_bare(temp.path()).unwrap();
+    let name = "refs/heads/main";
+    let path = temp.path().join("packed-refs");
+    let write = |path: &Path, digit: &str, time: Option<std::time::SystemTime>| {
+        fs::write(path, format!("{} {name}\n", digit.repeat(40))).unwrap();
+        if let Some(time) = time {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+    };
+    let cache = PackedRefs::default();
+    let read = || {
+        let id = packed_ref(&db, &cache, name).unwrap().unwrap();
+        id.to_string()[..1].to_owned()
+    };
+    write(&path, "1", None);
+    let time = path.metadata().unwrap().modified().ok();
+    assert_eq!(read(), "1");
+    // The same file ID, size and time: how two different files look on a drive
+    // that reuses IDs and has coarse timestamps.
+    write(&path, "2", time);
+    assert_eq!(read(), "2");
+    // An unchanged file ends up cached.
+    let start = Instant::now();
+    loop {
+        let first = cache.current(&db).unwrap().unwrap();
+        if Arc::ptr_eq(&first, &cache.current(&db).unwrap().unwrap()) {
+            break;
+        }
+        assert!(start.elapsed() < TICK * 10);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A replacement is noticed even with the same size and time.
+    let next = temp.path().join("packed-refs.new");
+    write(&next, "3", time);
+    fs::rename(&next, &path).unwrap();
+    assert_eq!(read(), "3");
 }
 
 pub async fn resolve(
@@ -316,7 +421,7 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
         retry(|| {
             use gix::prelude::ReferenceExt;
             let before = cache.current(db)?;
-            let packed = before.as_ref().map(|g| &g.buffer);
+            let packed = before.as_deref();
             let mut rows = Vec::new();
             let mut index = 0;
             let mut hash = Context::new(&SHA256);
@@ -351,7 +456,10 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
             }
             // Loose files may have been packed and pruned during the walk.
             // Discard the page, including its cursor hash.
-            if before.as_ref().map(|g| &g.file) != packed_file(db)?.as_ref() {
+            let after = cache.current(db)?;
+            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+            {
                 return Err(changed());
             }
             Ok(RefPage {

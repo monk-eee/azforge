@@ -12,9 +12,9 @@ than the Azure CLI.
 | Azure CLI 2.74.0 with `azure-devops` 1.0.11 | Use the Azure Repos API directly instead. | General CLI discovery isn't supported. Git discovery only covers five read operations. |
 | Azguard 0.2.0 | Azforge accepts tokens from the local issuer. A writer can push; a reader can clone but can't push. | Azforge won't start if it can't read the certificate or fetch the signing keys. |
 
-On Windows, Azforge itself needs Git for Windows 2.48.1 or newer and a data
-directory on a local NTFS drive. Other drive types are untested. On Linux,
-2.34.1 is the oldest Git we've tested.
+On Windows, Azforge itself needs Git for Windows 2.48.1 or newer. We recommend
+a local NTFS drive for its data; other drive types aren't fully tested. On
+Linux, 2.34.1 is the oldest Git we've tested.
 
 ## Run the checks yourself
 

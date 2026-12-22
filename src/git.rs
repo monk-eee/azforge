@@ -485,7 +485,7 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 // Older versions replace and delete files in a way Windows refuses while
-// gix has a pack mapped or packed-refs is open.
+// gix has a pack mapped, so they can't repack.
 #[cfg(windows)]
 const OLDEST: [u32; 3] = [2, 48, 1];
 

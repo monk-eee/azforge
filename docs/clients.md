@@ -40,8 +40,8 @@ up to four times, then returns `503` rather than an older value.
 On Windows, Azforge needs Git for Windows 2.48.1 or newer on its `PATH` and
 won't start with an older one. Older versions can't tidy up or delete
 branches while Azforge has the repository open. This applies only to the
-Git that Azforge runs, not to the Git that clones and pushes. Keep the data
-directory on a local NTFS drive; other drive types are untested.
+Git that Azforge runs, not to the Git that clones and pushes. We recommend a
+local NTFS drive for the data directory; other drive types aren't fully tested.
 
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that
