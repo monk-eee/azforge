@@ -31,6 +31,7 @@ pub struct Repo {
     pub project: Option<&'static str>,
     dir: PathBuf,
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
+    pub(crate) ref_files: Arc<RwLock<()>>,
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
 }
@@ -141,6 +142,7 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
             project,
             dir,
             objects: Arc::new(objects),
+            ref_files: Arc::default(),
             store_lock: store_lock.clone(),
             push: Arc::default(),
         });
@@ -244,6 +246,10 @@ fn spawn(
             "gc.autoDetach=false",
             "-c",
             "maintenance.autoDetach=false",
+            "-c",
+            "maintenance.pack-refs.enabled=false",
+            "-c",
+            "gc.packRefs=false",
             "-c",
             "receive.autogc=false",
             "-c",
@@ -356,6 +362,17 @@ async fn response_body(
 }
 
 impl Repo {
+    async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
+        let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
+        drop(stdin);
+        tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+        let status = child.0.wait().await?;
+        if !status.success() {
+            return Err(io::Error::other("Git maintenance failed"));
+        }
+        Ok(())
+    }
+
     fn maintain_when_idle(&self) {
         let Ok(exclusive) = self.push.clone().try_write_owned() else {
             // The last concurrent writer will schedule maintenance.
@@ -368,18 +385,17 @@ impl Repo {
         drop(exec::spawn(async move {
             let _guard = guard;
             let result = async {
-                let (mut child, stdin, mut stdout) = spawn(
-                    &repo.dir,
-                    &["maintenance", "run", "--auto"],
-                    Some(&repo.store_lock),
-                    false,
-                )?;
-                drop(stdin);
-                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
-                child.0.wait().await
+                // A ref walk opens packed-refs before the loose files. Don't
+                // let pack-refs remove a loose file halfway through that walk.
+                // Normal pushes, blob reads and object repacking stay concurrent.
+                if let Ok(_exclusive) = repo.ref_files.try_write() {
+                    repo.maintenance(&["maintenance", "run", "--auto", "--task=pack-refs"])
+                        .await?;
+                }
+                repo.maintenance(&["maintenance", "run", "--auto"]).await
             }
             .await;
-            if !result.is_ok_and(|status| status.success()) {
+            if result.is_err() {
                 eprintln!("Git maintenance failed for {}", repo.id);
             }
         }));

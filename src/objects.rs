@@ -80,7 +80,9 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     use ring::digest::{Context, SHA256};
     let prefix = format!("refs/{prefix}");
     let id = repo.id;
+    let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
+        let _guard = guard;
         let mut rows = Vec::new();
         let mut index = 0;
         let mut hash = Context::new(&SHA256);
