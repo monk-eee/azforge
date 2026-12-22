@@ -49,7 +49,7 @@ jobs:
           store=(target/data/repo-*)
           test "$(git -C target/fern rev-parse HEAD)" = "$(git --git-dir="${store[0]}" rev-parse HEAD)"
       - name: Compare peak memory importing a small and large synthetic blob
-        if: runner.os == 'Linux' && github.head_ref == 'feat/bare-import'
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           for size in 64M 3G; do
@@ -67,14 +67,13 @@ jobs:
             test "$(stat -c %s target/blank)" = "$(git --git-dir="${store[0]}" cat-file -s HEAD:blank)"
           done
       - name: Repeat concurrent Git maintenance and API reads
-        if: github.head_ref == 'perf/streaming'
         shell: bash
         run: |
           for pass in {1..9}; do
             cargo test --locked --all-features --test native reads_during_external_maintenance
           done
       - name: Clone and push with the mounted config and the derived image
-        if: runner.os == 'Linux' && github.head_ref == 'docs/repository-fixtures'
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           install -D target/debug/azforge dist/linux/amd64/azforge
