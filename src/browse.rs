@@ -9,6 +9,80 @@ use axum::{
     http::{Method, StatusCode as S},
 };
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
+
+type Walk = Arc<OnceCell<Arc<str>>>;
+
+pub(crate) struct History {
+    walks: Mutex<HashMap<String, Walk>>,
+    slots: Semaphore,
+    needs_graph: AtomicBool,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            walks: Mutex::default(),
+            slots: Semaphore::new(4),
+            needs_graph: AtomicBool::new(true),
+        }
+    }
+}
+
+impl History {
+    pub(crate) fn changed(&self) {
+        self.needs_graph.store(true, Ordering::Release);
+    }
+
+    // Keep native Git semantics (including merge simplification), but share
+    // one walk for concurrent readers of an immutable tip, path and page.
+    async fn log(&self, repo: &Repo, args: &[&str]) -> Result<Arc<str>, S> {
+        let key = pages::fingerprint(args.join("\0").as_bytes());
+        let walk = {
+            let mut walks = self.walks.lock().await;
+            if walks.len() >= 128
+                && !walks.contains_key(&key)
+                && let Some(old) = walks
+                    .iter()
+                    .find(|(_, v)| Arc::strong_count(v) == 1)
+                    .map(|(k, _)| k.clone())
+            {
+                walks.remove(&old);
+            }
+            if walks.len() < 128 {
+                walks.entry(key.clone()).or_default().clone()
+            } else {
+                walks.get(&key).cloned().unwrap_or_default()
+            }
+        };
+        let log = walk
+            .get_or_try_init(|| async {
+                let _slot = self
+                    .slots
+                    .acquire()
+                    .await
+                    .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+                let log = repo.text(args).await?;
+                if self.needs_graph.swap(false, Ordering::AcqRel) {
+                    repo.index_paths().await;
+                }
+                Ok::<Arc<str>, S>(log.into())
+            })
+            .await?;
+        // Large pages are served in full but not retained between requests.
+        if log.len() > 16 * 1024 {
+            self.walks.lock().await.remove(&key);
+        }
+        Ok(log.clone())
+    }
+}
 
 pub fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -48,14 +122,13 @@ pub async fn history(
         sha,
         "--",
     ];
-    if let Some(path) = path {
-        let path = path.trim_matches('/');
-        if !path.is_empty() {
-            check_path(path)?;
-            args.push(path);
-        }
-    }
-    let log = repo.text(&args).await?;
+    let log = if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
+        check_path(path)?;
+        args.push(path);
+        repo.history.log(repo, &args).await?
+    } else {
+        repo.text(&args).await?.into()
+    };
     let fields = log.split_terminator('\0').collect::<Vec<_>>();
     Ok(fields
         .as_chunks::<5>()

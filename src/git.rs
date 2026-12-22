@@ -35,6 +35,8 @@ pub struct Repo {
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
+    background_stop: azuniverse_runtime::Shutdown,
+    pub(crate) history: Arc<crate::browse::History>,
 }
 
 const IMPORT: &[u8] = b"commit refs/heads/main
@@ -147,6 +149,8 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
             store_lock: store_lock.clone(),
             push: Arc::default(),
             transfers: Arc::default(),
+            background_stop: azuniverse_runtime::Shutdown::new(),
+            history: Arc::default(),
         });
     }
     Ok(repos)
@@ -382,8 +386,17 @@ impl Repo {
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
         let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
         drop(stdin);
-        tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
-        let status = child.0.wait().await?;
+        let status = tokio::select! {
+            () = self.background_stop.wait() => {
+                let _ = child.0.start_kill();
+                child.0.wait().await?;
+                return Ok(());
+            },
+            status = async {
+                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                child.0.wait().await
+            } => status?,
+        };
         if !status.success() {
             return Err(io::Error::other("Git maintenance failed"));
         }
@@ -391,6 +404,7 @@ impl Repo {
     }
 
     fn maintain_when_idle(&self) {
+        self.history.changed();
         let Ok(exclusive) = self.push.clone().try_write_owned() else {
             // The last concurrent writer will schedule maintenance.
             return;
@@ -418,6 +432,30 @@ impl Repo {
         }));
     }
 
+    pub(crate) async fn index_paths(&self) {
+        // Commit-graph writes never edit refs. They mustn't delay ref-lock
+        // recovery or queue later pushes behind a long history scan.
+        let guard = self.transfers.clone().read_owned().await;
+        let repo = self.clone();
+        drop(exec::spawn(async move {
+            let _guard = guard;
+            if repo
+                .maintenance(&[
+                    "commit-graph",
+                    "write",
+                    "--reachable",
+                    "--split",
+                    "--changed-paths",
+                ])
+                .await
+                .is_err()
+            {
+                repo.history.changed();
+                eprintln!("Git path indexing failed for {}", repo.id);
+            }
+        }));
+    }
+
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
         let (mut child, stdin, stdout) =
             spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
@@ -440,6 +478,7 @@ impl Repo {
         response_body(rx, task, Vec::new()).await
     }
     pub async fn drain_push(&self) {
+        self.background_stop.trigger();
         drop(self.transfers.write().await);
         drop(self.push.write().await);
     }
