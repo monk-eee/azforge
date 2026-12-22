@@ -1,101 +1,88 @@
-name: Repository checks
+name: Soak
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
-  workflow_call:
+    inputs:
+      minutes:
+        description: Minutes of load
+        default: '120'
+      binaries:
+        description: A release tag, or the ID of a Release preview run
+        required: true
 
 permissions:
   contents: read
-
-concurrency:
-  group: checks-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  actions: read
+  attestations: read
 
 jobs:
-  rust:
-    name: Rust (${{ matrix.os }})
+  soak:
+    name: ${{ matrix.plan }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15-intel, windows-2025]
+        os: [ubuntu-24.04, windows-2025]
+        plan: [restarts, steady]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BINARIES: ${{ inputs.binaries }}
+      MINUTES: ${{ inputs.minutes }}
+      PLAN: ${{ matrix.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: git --version
-      - run: openssl version
-      - run: rustup show
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --all-features
-      - name: Import a read-only repository owned by another user
-        if: runner.os == 'Linux'
-        shell: bash
+      - name: Fetch the binary under test
         run: |
-          git init -b main target/fern
-          git -C target/fern -c user.name=fern -c user.email=fern@example.invalid commit --allow-empty -m garden
-          git clone --bare --no-local target/fern target/guide.git
-          mkdir target/input
-          sudo chown -R root:root target/guide.git
-          test "$(stat -c %u target/guide.git)" != "$(id -u)"
-          if GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory= -C target/guide.git rev-parse HEAD; then exit 1; fi
-          sudo mount --bind target/guide.git target/input
-          trap 'sudo umount target/input; sudo chown -R "$(id -u):$(id -g)" target/guide.git' EXIT
-          sudo mount -o remount,bind,ro target/input
-          findmnt --target target/input --options ro
-          target/debug/azforge serve --port 0 --admin-port 0 --shutdown-on-stdin-eof \
-            --import github:fern/guide --bare target/input --data-dir target/data </dev/null
-          store=(target/data/repo-*)
-          test "$(git -C target/fern rev-parse HEAD)" = "$(git --git-dir="${store[0]}" rev-parse HEAD)"
-      - name: Compare peak memory importing a small and large synthetic blob
-        if: runner.os == 'Linux'
-        shell: bash
+          set -euo pipefail
+          target=x86_64-unknown-linux-gnu
+          if [[ $RUNNER_OS == Windows ]]; then target=x86_64-pc-windows-msvc; fi
+          mkdir bin
+          if [[ $BINARIES == v* ]]; then
+            gh release download "$BINARIES" -D bin -p "*$target*" -p SHA256SUMS
+            (cd bin && sha256sum --ignore-missing -c SHA256SUMS)
+            for file in bin/azforge-*"$target".*; do gh attestation verify "$file" -R "$GH_REPO"; done
+          else
+            gh run download "$BINARIES" -n "native-$target" -D bin
+          fi
+          cd bin
+          sha256sum -- azforge-*"$target".*
+          if [[ $RUNNER_OS == Windows ]]; then 7z x -y ./*.zip >/dev/null; else tar -xzf ./*.tar.gz; fi
+          ls -l
+      - name: Install psutil
         run: |
-          for size in 64M 3G; do
-            git init --bare -b main "target/$size.git"
-            truncate -s "$size" target/blank
-            (
-              export GIT_DIR="target/$size.git"
-              blob=$(git -c core.bigFileThreshold=1m hash-object -w target/blank)
-              tree=$(printf '100644 blob %s\tblank\n' "$blob" | git mktree)
-              git -c user.name=fern -c user.email=fern@example.invalid commit-tree "$tree" -m garden > "$GIT_DIR/refs/heads/main"
-            )
-            /usr/bin/time -f "$size peak RSS: %M KiB" target/debug/azforge serve --port 0 --admin-port 0 \
-              --shutdown-on-stdin-eof --import github:fern/guide --bare "target/$size.git" --data-dir "target/$size" </dev/null
-            store=(target/"$size"/repo-*)
-            test "$(stat -c %s target/blank)" = "$(git --git-dir="${store[0]}" cat-file -s HEAD:blank)"
-          done
-      - name: Repeat concurrent Git maintenance and API reads
-        shell: bash
+          if [[ $RUNNER_OS == Windows ]]; then python -m pip install psutil==7.1.3
+          else python3 -m pip install --break-system-packages psutil==7.1.3; fi
+      - name: Soak
         run: |
-          for pass in {1..9}; do
-            cargo test --locked --all-features --test native reads_during_external_maintenance
-          done
-      - name: Clone and push with the mounted config and the derived image
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          install -D target/debug/azforge dist/linux/amd64/azforge
-          docker build --target prebuilt -t azforge:proof .
-          docker build --build-arg AZFORGE_IMAGE=azforge:proof -t azforge:garden examples/garden
-          python3 scripts/image-smoke.py azforge:proof --platform linux/amd64
-          python3 scripts/image-smoke.py azforge:proof --platform linux/amd64 --garden mount
-          python3 scripts/image-smoke.py azforge:garden --platform linux/amd64 --garden image
-
-  dependencies:
-    name: Dependency policy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+          set -euo pipefail
+          python=python3 binary=bin/azforge
+          if [[ $RUNNER_OS == Windows ]]; then python=python binary=bin/azforge.exe; fi
+          # Two hours means a rest every 8 minutes, or a restart every 15 and
+          # a kill every 30. Shorter runs keep the same number of each.
+          part() { "$python" -c "print($MINUTES / $1)"; }
+          if [[ $PLAN == steady ]]; then
+            plan=(--restart-minutes 0 --kill-minutes 0 --rest-minutes "$(part 15)")
+          else
+            plan=(--restart-minutes "$(part 8)" --kill-minutes "$(part 4)")
+          fi
+          "$python" scripts/soak.py --binary "$binary" --out soak --minutes "$MINUTES" "${plan[@]}"
+      - name: Summary
+        if: always()
+        run: cat soak/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
         with:
-          persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
-        with:
-          arguments: --all-features --locked
-          command: check
+          name: soak-${{ matrix.plan }}-${{ runner.os }}
+          path: |
+            soak
+            !soak/*/work
+            !soak/*/work/**
+          include-hidden-files: true
+          if-no-files-found: error

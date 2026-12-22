@@ -1,0 +1,88 @@
+name: Soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes of load
+        default: '120'
+      binaries:
+        description: A release tag, or the ID of a Release preview run
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+jobs:
+  soak:
+    name: ${{ matrix.plan }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        plan: [restarts, steady]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BINARIES: ${{ inputs.binaries }}
+      MINUTES: ${{ inputs.minutes }}
+      PLAN: ${{ matrix.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch the binary under test
+        run: |
+          set -euo pipefail
+          target=x86_64-unknown-linux-gnu
+          if [[ $RUNNER_OS == Windows ]]; then target=x86_64-pc-windows-msvc; fi
+          mkdir bin
+          if [[ $BINARIES == v* ]]; then
+            gh release download "$BINARIES" -D bin -p "*$target*" -p SHA256SUMS
+            (cd bin && sha256sum --ignore-missing -c SHA256SUMS)
+            for file in bin/azforge-*"$target".*; do gh attestation verify "$file" -R "$GH_REPO"; done
+          else
+            gh run download "$BINARIES" -n "native-$target" -D bin
+          fi
+          cd bin
+          sha256sum -- azforge-*"$target".*
+          if [[ $RUNNER_OS == Windows ]]; then 7z x -y ./*.zip >/dev/null; else tar -xzf ./*.tar.gz; fi
+          ls -l
+      - name: Install psutil
+        run: |
+          if [[ $RUNNER_OS == Windows ]]; then python -m pip install psutil==7.1.3
+          else python3 -m pip install --break-system-packages psutil==7.1.3; fi
+      - name: Soak
+        run: |
+          set -euo pipefail
+          python=python3 binary=bin/azforge
+          if [[ $RUNNER_OS == Windows ]]; then python=python binary=bin/azforge.exe; fi
+          # Two hours means a rest every 8 minutes, or a restart every 15 and
+          # a kill every 30. Shorter runs keep the same number of each.
+          part() { "$python" -c "print($MINUTES / $1)"; }
+          if [[ $PLAN == steady ]]; then
+            plan=(--restart-minutes 0 --kill-minutes 0 --rest-minutes "$(part 15)")
+          else
+            plan=(--restart-minutes "$(part 8)" --kill-minutes "$(part 4)")
+          fi
+          "$python" scripts/soak.py --binary "$binary" --out soak --minutes "$MINUTES" "${plan[@]}"
+      - name: Summary
+        if: always()
+        run: cat soak/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: soak-${{ matrix.plan }}-${{ runner.os }}
+          path: |
+            soak
+            !soak/*/work
+            !soak/*/work/**
+          include-hidden-files: true
+          if-no-files-found: error
