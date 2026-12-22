@@ -34,7 +34,11 @@ impl Github {
         Ok(Self { size, number, skip })
     }
 
-    pub fn reply(&self, base: &str, q: &Params, value: Value, more: bool) -> Reply {
+    pub fn more(&self, total: usize) -> bool {
+        total > self.skip as usize + self.size as usize
+    }
+
+    pub fn reply(&self, base: &str, q: &Params, value: Value, total: usize) -> Reply {
         let mut response = json_response(value)?;
         let mut links = Vec::new();
         let mut add = |page: u32, relation: &str| -> Result<(), S> {
@@ -49,8 +53,15 @@ impl Github {
             add(1, "first")?;
             add(self.number - 1, "prev")?;
         }
-        if more {
+        if self.more(total) {
             add(self.number.checked_add(1).ok_or(S::BAD_REQUEST)?, "next")?;
+            add(
+                total
+                    .div_ceil(self.size as usize)
+                    .try_into()
+                    .map_err(|_| S::BAD_REQUEST)?,
+                "last",
+            )?;
         }
         if !links.is_empty() {
             response.headers_mut().insert(

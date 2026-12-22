@@ -53,6 +53,127 @@ fn grant(app: &Server, id: u64, body: Value, status: u16) -> Value {
     response.json().unwrap()
 }
 
+#[test]
+fn independent_app_issuers_and_grants_survive_only_matching_configuration() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let mut config = CONFIG.to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut jwts = Vec::new();
+    for id in [17, 18] {
+        let (public, key) = key_pair();
+        fs::write(root.path().join(format!("{id}.pem")), public).unwrap();
+        let entry = format!("installation={id}");
+        config=config.replace(&entry,&format!("{entry}\napp_issuer=\"{id}\"\napp_public_key=\"{id}.pem\"\npermissions={{contents=\"read\",issues=\"write\"}}"));
+        jwts.push(signed_app(
+            &key,
+            "RS256",
+            &json!({"iss":id,"iat":now-60,"exp":now+600}),
+        ));
+    }
+    let app = launch(root.path(), &config);
+    let mut tokens = Vec::new();
+    for (i, owner) in ["Fern", "GARDEN"].iter().enumerate() {
+        let path = format!("/repos/{owner}/GUIDE/installation");
+        let id = 17 + i;
+        assert_eq!(app.get(&path, &jwts[i], 200)["app_id"], id);
+        app.get(&path, &jwts[1 - i], 401);
+        app.get(&path, "azforge-app", 401);
+        let issue = |jwt: &str, p: Value| {
+            app.http
+                .post(format!("{}/app/installations/{id}/access_tokens", app.git))
+                .bearer_auth(jwt)
+                .json(&p)
+                .send()
+                .unwrap()
+        };
+        assert_eq!(issue(&jwts[1 - i], json!({})).status(), 401);
+        assert_eq!(
+            issue(&jwts[i], json!({"permissions":{"contents":"write"}})).status(),
+            422
+        );
+        let grant: Value = issue(&jwts[i], json!({"repositories":["GuIdE"]}))
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(grant["permissions"]["contents"], "read");
+        tokens.push(grant["token"].as_str().unwrap().to_string());
+    }
+    drop(app);
+    let store = fs::read_to_string(root.path().join("store/.azforge-grants")).unwrap();
+    assert!(tokens.iter().all(|token| !store.contains(token)));
+    let app = launch(root.path(), &config);
+    app.get("/repos/FERN/guide", &tokens[0], 200);
+    app.get("/repos/FERN/guide", &tokens[1], 403);
+    assert_eq!(
+        app.http
+            .delete(format!("{}/installation/token", app.git))
+            .bearer_auth(&tokens[0])
+            .send()
+            .unwrap()
+            .status(),
+        204
+    );
+    drop(app);
+    let app = launch(root.path(), &config);
+    app.get("/repos/fern/guide", &tokens[0], 401);
+    app.get("/repos/garden/guide", &tokens[1], 200);
+    drop(app);
+    let app = launch(root.path(), CONFIG);
+    app.get("/repos/garden/guide", &tokens[1], 401);
+}
+
+#[test]
+fn metadata_grant_never_grants_contents_and_route_case_preserves_scope() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(root.path(), None);
+    let p = json!({"metadata":"read","pull_requests":"read","statuses":"write","issues":"read","workflows":"write"});
+    let g = grant(
+        &app,
+        42,
+        json!({"repositories":["DOCS"],"permissions":p}),
+        201,
+    );
+    assert_eq!(g["permissions"], p);
+    let token = g["token"].as_str().unwrap();
+    let meta = app.get("/repos/OCTO/Docs", token, 200);
+    assert_eq!(meta["owner"]["login"], "octo");
+    assert_eq!(meta["private"], true);
+    assert_eq!(meta["archived"], false);
+    assert_eq!(meta["html_url"], format!("{}/octo/docs", app.git));
+    assert_eq!(meta["permissions"]["pull"], false);
+    assert_eq!(meta["permissions"]["push"], false);
+    app.get("/repos/OCTO/Docs/commits", token, 403);
+    app.get("/repos/OCTO/Other", token, 403);
+    deny_git(&app, "/Octo/DOCS.git", token);
+    let read = app.token(json!({"repositories":["dOcs"],"permissions":{"contents":"read"}}));
+    git(
+        root.path(),
+        &read,
+        &["ls-remote", &format!("{}/OCTO/Docs.git", app.git)],
+        true,
+    );
+    git(
+        root.path(),
+        "azforge-reader",
+        &["ls-remote", &format!("{}/Acme/SITE/_git/DOCS", app.git)],
+        true,
+    );
+    app.get(
+        "/ACME/sItE/_apis/git/repositories/DOCS?api-version=7.1",
+        "azforge-reader",
+        200,
+    );
+    app.get(
+        "/ACME/PRIVATE/_apis/git/repositories/DOCS?api-version=7.1",
+        "azforge-reader",
+        403,
+    );
+}
+
 pub(super) fn deny_git(app: &Server, path: &str, token: &str) {
     for op in ["git-receive-pack", "git-upload-pack"] {
         app.get(&format!("{path}/info/refs?service={op}"), token, 403);

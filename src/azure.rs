@@ -50,7 +50,7 @@ pub fn canonical_path<'a>(
             .ok_or(S::FORBIDDEN)?;
         return Ok(format!("/{org}/{tail}").into());
     }
-    if legacy.is_some_and(|org| org != first) {
+    if legacy.is_some_and(|org| !org.eq_ignore_ascii_case(first)) {
         return Err(S::FORBIDDEN);
     }
     Ok(path.into())
@@ -66,7 +66,14 @@ fn list(values: Vec<Value>) -> Reply {
     json_response(json!({"count":values.len(),"value":values}))
 }
 
-pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &HeaderMap) -> Reply {
+pub async fn read(
+    app: &Forge,
+    path: &str,
+    token: &str,
+    q: &Params,
+    headers: &HeaderMap,
+    body: Option<axum::body::Body>,
+) -> Reply {
     // Only the REST collection accepts empty segments; Git was routed exactly.
     let mut pieces = path.split('/').filter(|s| !s.is_empty());
     let org = pieces.next().ok_or(S::NOT_FOUND)?;
@@ -113,6 +120,15 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
     if matches.next().is_some() {
         return Err(S::CONFLICT);
     }
+    if let Some(body) = body {
+        if !matches!(rest,[op] if op.eq_ignore_ascii_case("commitsbatch")) {
+            return Err(S::METHOD_NOT_ALLOWED);
+        }
+        let bytes = crate::transport::bounded(body, 50_000 * 64).await?;
+        let batch = serde_json::from_slice(&bytes).map_err(|_| S::BAD_REQUEST)?;
+        crate::auth::authorize(app, repo, token, false).await?;
+        return crate::changes::batch(repo, q, batch).await;
+    }
     let json_requested = q
         .get("$format")
         .is_some_and(|v| v.eq_ignore_ascii_case("json"))
@@ -130,6 +146,8 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
             });
     match rest {
         [] => json_response(metadata(app, repo)),
+        ["commits", id] if browse::is_sha(id) => crate::changes::commit(repo, id, q).await,
+        ["diffs", "commits"] => crate::changes::diff(repo, q).await,
         ["refs", suffix @ ..] => {
             if q.keys().any(|key| {
                 !matches!(
@@ -182,8 +200,16 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .get("path")
                 .or(q.get("scopepath"))
                 .or(q.get("scopePath"))
-                .ok_or(S::BAD_REQUEST)?
+                .map_or("", String::as_str)
                 .trim_start_matches('/');
+            if path.is_empty() {
+                let tree = repo
+                    .text(&["rev-parse", "--verify", &format!("{sha}^{{tree}}")])
+                    .await?;
+                return json_response(
+                    json!({"objectId":tree.trim(),"commitId":sha,"gitObjectType":"tree","path":"/","isFolder":true}),
+                );
+            }
             let object = browse::object(repo, &sha, path, "blob").await?;
             let format = if json_requested {
                 Format::Text(
@@ -216,7 +242,7 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .ok()
                 .filter(|n| (1..=1000).contains(n))
                 .ok_or(S::BAD_REQUEST)?;
-            let (rows, more) = browse::tree(repo, tree.trim(), "", recursive, start, top).await?;
+            let (rows, total) = browse::tree(repo, tree.trim(), "", recursive, start, top).await?;
             let entries: Vec<_> = rows
                 .into_iter()
                 .map(|v| {
@@ -226,7 +252,7 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .collect();
             let mut response =
                 json_response(json!({"objectId":tree.trim(),"treeEntries":entries}))?;
-            if more {
+            if total > start.saturating_add(top) {
                 response.headers_mut().insert(
                     "x-ms-continuationtoken",
                     format!("{snapshot}.{}", start + top)
@@ -253,6 +279,12 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                         | "searchCriteria.$top"
                         | "searchCriteria.$skip"
                         | "searchCriteria.itemPath"
+                        | "author"
+                        | "fromDate"
+                        | "toDate"
+                        | "searchCriteria.author"
+                        | "searchCriteria.fromDate"
+                        | "searchCriteria.toDate"
                 )
             }) {
                 return Err(S::BAD_REQUEST);
@@ -272,13 +304,14 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .parse::<u32>()
                 .map_err(|_| S::BAD_REQUEST)?;
             let sha = revision(repo, q).await?;
-            let commits = browse::history(repo, &sha, top, skip, filter("itemPath")?).await?;
-            list(
-                commits
-                    .iter()
-                    .map(|c| json!({"commitId":c.sha,"comment":c.subject,"treeId":c.tree}))
-                    .collect(),
-            )
+            let filters = crate::api::history_filters(
+                filter("author")?.map(String::as_str),
+                filter("fromDate")?.map(String::as_str),
+                filter("toDate")?.map(String::as_str),
+            )?;
+            let commits =
+                browse::filtered(repo, &sha, top, skip, filter("itemPath")?, &filters).await?;
+            list(commits.iter().map(browse::Commit::azure).collect())
         }
         _ => Err(S::NOT_FOUND),
     }
@@ -295,7 +328,11 @@ async fn revision(repo: &Repo, q: &Params) -> Result<String, S> {
         .or(q.get("versionType"))
         .or(q.get("searchCriteria.itemVersion.versionType"))
         .map(|s| s.to_ascii_lowercase());
-    match kind.as_deref() {
+    resolve(repo, version, kind.as_deref()).await
+}
+
+pub async fn resolve(repo: &Repo, version: &str, kind: Option<&str>) -> Result<String, S> {
+    match kind.map(str::to_ascii_lowercase).as_deref() {
         Some("branch") => crate::objects::resolve(repo, version, Some("heads")).await,
         Some("tag") => crate::objects::resolve(repo, version, Some("tags")).await,
         None => browse::resolve(repo, version).await,

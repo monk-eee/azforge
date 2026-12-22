@@ -98,6 +98,20 @@ pub struct Commit {
     pub author: String,
     pub date: String,
     pub tree: String,
+    pub parents: Vec<String>,
+    pub email: String,
+    pub committer: Value,
+    pub message: String,
+}
+
+impl Commit {
+    pub fn author_json(&self) -> Value {
+        json!({"name":self.author,"email":self.email,"date":self.date})
+    }
+    pub fn azure(&self) -> Value {
+        json!({"commitId":self.sha,"comment":self.message,"treeId":self.tree,
+            "parents":self.parents,"author":self.author_json(),"committer":self.committer})
+    }
 }
 
 pub async fn history(
@@ -106,6 +120,38 @@ pub async fn history(
     max: u32,
     skip: u32,
     path: Option<&String>,
+) -> Result<Vec<Commit>, S> {
+    filtered(repo, sha, max, skip, path, &[]).await
+}
+
+pub async fn total(
+    repo: &Repo,
+    sha: &str,
+    path: Option<&String>,
+    filters: &[String],
+) -> Result<usize, S> {
+    let mut args = vec!["--literal-pathspecs", "rev-list", "--count"];
+    args.extend(filters.iter().map(String::as_str));
+    args.extend([sha, "--"]);
+    if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
+        check_path(path)?;
+        args.push(path);
+    }
+    repo.history
+        .log(repo, &args)
+        .await?
+        .trim()
+        .parse()
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn filtered(
+    repo: &Repo,
+    sha: &str,
+    max: u32,
+    skip: u32,
+    path: Option<&String>,
+    filters: &[String],
 ) -> Result<Vec<Commit>, S> {
     if skip > i32::MAX as u32 {
         return Err(S::BAD_REQUEST);
@@ -118,10 +164,10 @@ pub async fn history(
         &count,
         &offset,
         "-z",
-        "--format=%H%x00%s%x00%an%x00%aI%x00%T",
-        sha,
-        "--",
+        "--format=%H%x00%s%x00%an%x00%aI%x00%T%x00%P%x00%ae%x00%cn%x00%ce%x00%cI%x00%B",
     ];
+    args.extend(filters.iter().map(String::as_str));
+    args.extend([sha, "--"]);
     let log = if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
         check_path(path)?;
         args.push(path);
@@ -131,7 +177,7 @@ pub async fn history(
     };
     let fields = log.split_terminator('\0').collect::<Vec<_>>();
     Ok(fields
-        .as_chunks::<5>()
+        .as_chunks::<11>()
         .0
         .iter()
         .map(|c| Commit {
@@ -140,6 +186,10 @@ pub async fn history(
             author: c[2].into(),
             date: c[3].into(),
             tree: c[4].into(),
+            parents: c[5].split_ascii_whitespace().map(String::from).collect(),
+            email: c[6].into(),
+            committer: json!({"name":c[7],"email":c[8],"date":c[9]}),
+            message: c[10].trim_end().into(),
         })
         .collect())
 }
@@ -163,7 +213,7 @@ pub async fn tree(
     recursive: bool,
     skip: usize,
     size: usize,
-) -> Result<(Vec<Value>, bool), S> {
+) -> Result<(Vec<Value>, usize), S> {
     let root = if path.is_empty() {
         sha.into()
     } else {
@@ -191,8 +241,12 @@ fn summary(r: &Repo, app: &crate::Forge) -> Value {
     } else {
         repo["provider"] = json!("github");
         repo["owner"] = json!(r.owner);
-        repo["permissions"] = if app.app_key.is_some() {
+        repo["permissions"] = if !app.app_keys.is_empty() {
             json!([])
+        } else if r.permissions.get("contents") == Some(&crate::auth::Access::Read) {
+            json!(["Contents: read"])
+        } else if !r.permissions.contains_key("contents") {
+            json!(["No access"])
         } else {
             json!(["Contents: read", "Contents: write"])
         };
@@ -309,11 +363,11 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
             pages::explorer(json!({"commits":rows}), &snapshot, next)
         }
         "tree" => {
-            let (rows, more) = tree(repo, &sha, path, false, start, 100).await?;
+            let (rows, total) = tree(repo, &sha, path, false, start, 100).await?;
             pages::explorer(
                 json!({"entries":rows}),
                 &snapshot,
-                more.then(|| start + 100),
+                (total > start.saturating_add(100)).then(|| start + 100),
             )
         }
         "file" => {

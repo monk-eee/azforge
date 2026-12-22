@@ -1016,7 +1016,11 @@ fn follows_links_and_reassembles_utf8_pages_from_one_commit() {
         .send()
         .unwrap();
     let link = first.headers()["link"].to_str().unwrap();
+    assert!(link.contains("rel=\"last\""));
     let url = link
+        .split(", ")
+        .next()
+        .unwrap()
         .strip_prefix('<')
         .unwrap()
         .strip_suffix(">; rel=\"next\"")

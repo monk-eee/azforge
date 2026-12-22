@@ -23,6 +23,10 @@ struct Config {
 struct Github {
     owner: String,
     installation: u64,
+    #[serde(default = "crate::auth::defaults")]
+    permissions: crate::auth::Permissions,
+    app_issuer: Option<String>,
+    app_public_key: Option<std::path::PathBuf>,
     repositories: Vec<Repository>,
 }
 
@@ -98,6 +102,9 @@ impl Import {
                     github: vec![Github {
                         owner: org.into(),
                         installation: 42,
+                        permissions: crate::auth::defaults(),
+                        app_issuer: None,
+                        app_public_key: None,
                         repositories: vec![repository],
                     }],
                     azure: vec![],
@@ -132,7 +139,7 @@ fn name(v: &str) -> io::Result<()> {
     if v.is_empty()
         || v.starts_with('.')
         || v.ends_with('.')
-        || v.ends_with(".git")
+        || v.to_ascii_lowercase().ends_with(".git")
         || !v
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -209,8 +216,23 @@ fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
                 group.installation
             )));
         }
+        let app = match (group.app_issuer, group.app_public_key) {
+            (Some(issuer), Some(path)) => Some((issuer, parent.join(path))),
+            (None, None) => None,
+            _ => {
+                return Err(io::Error::other(
+                    "configure both app_issuer and app_public_key",
+                ));
+            }
+        };
+        let mut permissions = group.permissions;
+        crate::auth::validate(&mut permissions)
+            .map_err(|_| io::Error::other("invalid GitHub permissions"))?;
         for repo in group.repositories {
-            defs.push(repo.define(&owner, None, Some(group.installation), true, parent)?);
+            let mut def = repo.define(&owner, None, Some(group.installation), true, parent)?;
+            def.permissions = permissions.clone();
+            def.app = app.clone();
+            defs.push(def);
         }
     }
     let mut orgs = HashMap::new();
@@ -305,6 +327,8 @@ impl Repository {
                 .unwrap_or_default(),
             scope: project.map(|p| format!("{owner}/{p}")).unwrap_or_default(),
             installation,
+            permissions: Default::default(),
+            app: None,
             default_branch,
             sample_logins,
             sample: false,

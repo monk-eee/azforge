@@ -12,6 +12,7 @@ use x509_parser::{
 
 pub struct AppKey {
     issuer: String,
+    pub fingerprint: String,
     key: UnparsedPublicKey<Vec<u8>>,
 }
 
@@ -69,11 +70,20 @@ impl AppKey {
         {
             return Err(invalid());
         }
+        let fingerprint = format!(
+            "{}:{}",
+            issuer,
+            crate::pages::fingerprint(&info.subject_public_key.data)
+        );
         let key = UnparsedPublicKey::new(
             &RSA_PKCS1_2048_8192_SHA256,
             info.subject_public_key.data.into_owned(),
         );
-        Ok(Self { issuer, key })
+        Ok(Self {
+            issuer,
+            key,
+            fingerprint,
+        })
     }
 
     fn verify(&self, token: &str, now: u64) -> Option<()> {
@@ -106,8 +116,56 @@ impl AppKey {
     }
 }
 
-pub fn authorize(app: &Forge, headers: &HeaderMap, token: &str) -> Result<(), StatusCode> {
-    let allowed = match &app.app_key {
+pub type Keys = std::collections::HashMap<u64, std::sync::Arc<AppKey>>;
+
+pub async fn keys(defs: &[crate::catalog::Definition], global: Option<AppKey>) -> io::Result<Keys> {
+    let mut keys = Keys::new();
+    let global = global.map(std::sync::Arc::new);
+    let mut issuers = std::collections::HashMap::new();
+    let mut fingerprints = std::collections::HashMap::new();
+    for def in defs {
+        let Some(id) = def.installation else { continue };
+        if keys.contains_key(&id) {
+            continue;
+        }
+        let key = match (&global, &def.app) {
+            (Some(key), None) => key.clone(),
+            (None, Some((issuer, path))) => {
+                let key = AppKey::load(path, issuer.clone()).await?;
+                let digest = key
+                    .fingerprint
+                    .split_once(':')
+                    .ok_or_else(|| io::Error::other("invalid App issuer"))?
+                    .1
+                    .to_owned();
+                if issuers
+                    .insert(issuer.clone(), digest.clone())
+                    .is_some_and(|v| v != digest)
+                    || fingerprints
+                        .insert(digest, issuer.clone())
+                        .is_some_and(|v| v != *issuer)
+                {
+                    return Err(io::Error::other(
+                        "App issuer and public key must identify one App",
+                    ));
+                }
+                std::sync::Arc::new(key)
+            }
+            (None, None) if !defs.iter().any(|r| r.app.is_some()) => continue,
+            _ => {
+                return Err(io::Error::other(
+                    "configure keys for all installations or one global App, not both",
+                ));
+            }
+        };
+        keys.insert(id, key);
+    }
+    Ok(keys)
+}
+
+pub fn authorize(app: &Forge, headers: &HeaderMap, token: &str, id: u64) -> Result<(), StatusCode> {
+    let allowed = match app.app_keys.get(&id) {
+        None if !app.app_keys.is_empty() => return Err(StatusCode::NOT_FOUND),
         None => token == "azforge-app",
         Some(key) => {
             let bearer = headers
@@ -125,4 +183,11 @@ pub fn authorize(app: &Forge, headers: &HeaderMap, token: &str) -> Result<(), St
         }
     };
     allowed.then_some(()).ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub fn app_id(app: &Forge, id: u64) -> u64 {
+    app.app_keys
+        .get(&id)
+        .and_then(|k| k.issuer.parse().ok())
+        .unwrap_or(1)
 }
