@@ -116,7 +116,7 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
             .map(|name| {
                 installed
                     .clone()
-                    .find(|r| r.name == name)
+                    .find(|r| r.name == *name)
                     .map(|r| r.number)
                     .ok_or(S::FORBIDDEN)
             })
