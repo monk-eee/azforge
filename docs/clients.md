@@ -37,3 +37,31 @@ include `/refs`, `/commits` (`value[0].commitId`) and
 Supply `api-version=7.0` or `7.1` on Azure REST requests.
 The fixed seed commits are `9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89`
 on `main` and `9845e2e061c0cf571858384c03b6b1f8ff8f403e` on `preview`.
+
+## Signed App requests
+
+For a client that already signs GitHub App JWTs, give Azforge only the
+**public** half of a local synthetic test key pair:
+
+```sh
+azforge serve --port 0 --admin-port 0 --github-app-public-key synthetic-public.pem --github-app-issuer 12345
+```
+
+Supply both flags or neither. Use one 2048–8192-bit RSA SubjectPublicKeyInfo
+PEM (`PUBLIC KEY`, at most 8 KiB). Azforge reads it once at startup, never
+fetches keys and does not accept private keys. Restart to change keys.
+Never point a real App at Azforge or share signing material in logs or Git.
+
+In this mode the installation lookup and issuance requests require
+`Authorization: Bearer <JWT>` instead of `azforge-app`. Azforge uses
+`ring` to verify RS256 against the configured key. `iss` must exactly match
+the configured client ID or decimal App ID (string or integer). `iat` and
+`exp` are required integer Unix seconds. `iat` and optional `nbf` cannot
+be in the future; `exp` must be strictly after now and no more than ten
+minutes ahead. Maximum `exp - iat` is 660 seconds to allow a one-minute
+backdate. No label fallback, alternate algorithm, or Basic App login.
+Use the resulting installation token, not the JWT, for repository reads
+and Git. Repository scope and Azure authentication are unchanged.
+
+`cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
+exercises the flow without writing private signing keys to disk.

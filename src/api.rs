@@ -54,12 +54,10 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
         return Ok(S::NO_CONTENT.into_response());
     }
     if method == Method::POST && path == "/app/installations/42/access_tokens" {
-        if token != "azforge-app" {
-            return Err(S::UNAUTHORIZED);
-        }
         let bytes = to_bytes(body, 16384)
             .await
             .map_err(|_| S::PAYLOAD_TOO_LARGE)?;
+        crate::app_jwt::authorize(app, &parts.headers, &token)?;
         return auth::issue(app, &bytes).await;
     }
     if method != Method::GET {
@@ -73,9 +71,7 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
             .find(|r| r.project.is_none() && r.name == name)
             .ok_or(S::NOT_FOUND)?;
         if op == "installation" {
-            if token != "azforge-app" {
-                return Err(S::UNAUTHORIZED);
-            }
+            crate::app_jwt::authorize(app, &parts.headers, &token)?;
             return json_response(json!({"id":42,"app_id":1,"permissions":{"contents":"write"}}));
         }
         auth::authorize(app, repo, &token, false).await?;

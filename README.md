@@ -31,8 +31,10 @@ credentials. Graceful shutdown requests deregistration.
 
 Only use synthetic data on an isolated machine or network. The fixtures
 are public labels, not a secret store. Do not use private repos, real
-credentials, public endpoints or an exposed admin listener. There is no
-upstream, GitHub JWT verification, Azure token exchange, SSH, LFS or native
+credentials, public endpoints or an exposed admin listener. Configure
+[signed App requests](docs/clients.md#signed-app-requests) to replace
+the fixture App label with a synthetic issuer and local RSA public key.
+There is no upstream, Azure token exchange, SSH, LFS or native
 TLS termination. For HTTPS use a private TLS proxy with a trusted test
 certificate, not disabled certificate verification.
 
@@ -46,6 +48,9 @@ hooks or remote transports. The explorer reads up to 50 commits, 1,024 refs,
 
 ## Verification
 
+The signed App test also needs `openssl` on `PATH` to generate an ephemeral
+test key. The server does not invoke OpenSSL.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -55,6 +60,7 @@ cargo test --locked --all-features
 | Scope | Reproducible evidence |
 | --- | --- |
 | Native Git for both providers | `push_fetch_clone_rest_and_restart`: compare SHA and bytes across fetch, REST, explorer and post-restart clone |
+| Signed GitHub App | `signed_app_lookup_issue_read_and_fail_closed` and `invalid_or_partial_app_configuration_rejected_before_serving`: RS256, issuer and time checks, no label fallback |
 | App permissions and Azure membership | `distinct_grants_rechecked_on_every_protocol` and `cached_token_expires_at_exact_boundary`: selectors, denial, revocation, expiry, both project URL forms |
 | Optional host | `discovery_reannounces_after_registry_loss_and_deregisters`: loopback registry protocol fixture |
 

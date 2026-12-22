@@ -32,14 +32,23 @@ impl Drop for Server {
 
 impl Server {
     fn start(dir: &Path, host: Option<&str>) -> Self {
+        Self::configured(dir, host, None)
+    }
+    fn configured(dir: &Path, host: Option<&str>, app_key: Option<&Path>) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_azforge"));
+        if let Some(path) = app_key {
+            cmd.args(["serve", "--github-app-public-key"])
+                .arg(path)
+                .args(["--github-app-issuer", "12345"]);
+        } else {
+            cmd.arg("serve");
+        }
         cmd.env_remove("AZUNIVERSE_ADMIN_URL");
         if let Some(host) = host {
             cmd.env("AZUNIVERSE_ADMIN_URL", host);
         }
         let mut child = cmd
             .args([
-                "serve",
                 "--port",
                 "0",
                 "--admin-port",
@@ -82,9 +91,12 @@ impl Server {
             .unwrap()
     }
     fn issue(&self, body: Value) -> reqwest::blocking::Response {
+        self.issue_as("azforge-app", body)
+    }
+    fn issue_as(&self, app: &str, body: Value) -> reqwest::blocking::Response {
         self.http
             .post(format!("{}/app/installations/42/access_tokens", self.git))
-            .bearer_auth("azforge-app")
+            .bearer_auth(app)
             .json(&body)
             .send()
             .unwrap()
@@ -109,6 +121,166 @@ impl Server {
         } else {
             Value::Null
         }
+    }
+}
+
+// Test-only OpenSSL pipes: no signing material in files, arguments or logs.
+fn openssl(args: &[&str], input: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut process = Command::new("openssl")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    process.stdin.take().unwrap().write_all(input).unwrap();
+    let out = process.wait_with_output().unwrap();
+    assert!(out.status.success(), "synthetic OpenSSL fixture failed");
+    out.stdout
+}
+
+fn key_pair() -> (Vec<u8>, ring::signature::RsaKeyPair) {
+    let ephemeral = openssl(
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ],
+        &[],
+    );
+    let public = openssl(&["pkey", "-pubout"], &ephemeral);
+    let der = openssl(
+        &["pkcs8", "-topk8", "-nocrypt", "-outform", "DER"],
+        &ephemeral,
+    );
+    (
+        public,
+        ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap(),
+    )
+}
+
+fn signed_app(key: &ring::signature::RsaKeyPair, alg: &str, claims: &Value) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::{rand::SystemRandom, signature::RSA_PKCS1_SHA256};
+    let header = URL_SAFE_NO_PAD.encode(json!({"typ":"JWT","alg":alg}).to_string());
+    let body = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let message = format!("{header}.{body}");
+    let mut sig = vec![0; key.public().modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        message.as_bytes(),
+        &mut sig,
+    )
+    .unwrap();
+    format!("{message}.{}", URL_SAFE_NO_PAD.encode(sig))
+}
+
+#[test]
+fn signed_app_lookup_issue_read_and_fail_closed() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let path = dir.path().join("synthetic-public.pem");
+    let (public, key) = key_pair();
+    std::fs::write(&path, public).unwrap();
+    let app = Server::configured(dir.path(), None, Some(&path));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = json!({"iss":"12345","iat":now-60,"exp":now+600});
+    let jwt = signed_app(&key, "RS256", &claims);
+    let lookup = "/repos/octo/docs/installation";
+    assert_eq!(app.get(lookup, &jwt, 200)["id"], 42);
+    let numeric = signed_app(&key, "RS256", &json!({"iss":12345,"iat":now,"exp":now+300}));
+    assert_eq!(app.get(lookup, &numeric, 200)["id"], 42);
+    let grant = app.issue_as(
+        &jwt,
+        json!({"repository_ids":["101"],"permissions":{"contents":"read"}}),
+    );
+    assert_eq!(grant.status(), 201);
+    let grant: Value = grant.json().unwrap();
+    let token = grant["token"].as_str().unwrap();
+    let file = "/repos/octo/docs/contents/README.md?ref=main";
+    assert_eq!(
+        app.get(file, token, 200)["content"],
+        STANDARD.encode("# Azforge\n")
+    );
+    app.get(file, &jwt, 401);
+    app.get("/repos/octo/other", token, 403);
+    app.get(
+        "/octo/docs.git/info/refs?service=git-receive-pack",
+        token,
+        403,
+    );
+    let (_, wrong) = key_pair();
+    let mut invalid = vec![
+        "azforge-app".to_owned(),
+        token.to_owned(),
+        "malformed".to_owned(),
+        signed_app(&wrong, "RS256", &claims),
+        signed_app(&key, "HS256", &claims),
+    ];
+    for claims in [
+        json!({"iss":"not-12345","iat":now,"exp":now+100}),
+        json!({"iss":"12345","iat":now-30,"exp":now}),
+        json!({"iss":"12345","iat":now+100,"exp":now+200}),
+        json!({"iss":"12345","iat":now,"exp":now+900}),
+        json!({"iss":"12345","iat":now-900,"exp":now+100}),
+        json!({"iss":"12345","iat":now,"exp":now+200,"nbf":now+100}),
+        json!({"iss":"12345","exp":now+100}),
+        json!({"iss":"12345","iat":now}),
+        json!({"iat":now,"exp":now+100}),
+    ] {
+        invalid.push(signed_app(&key, "RS256", &claims))
+    }
+    for bad in invalid {
+        app.get(lookup, &bad, 401);
+        assert_eq!(app.issue_as(&bad, json!({})).status(), 401);
+    }
+    assert_eq!(
+        app.http
+            .get(format!("{}{lookup}", app.git))
+            .basic_auth("app", Some(&jwt))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+}
+
+#[test]
+fn invalid_or_partial_app_configuration_rejected_before_serving() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let path = dir.path().join("invalid.pem");
+    std::fs::write(&path, b"not an RSA public key").unwrap();
+    for flags in [
+        vec!["--github-app-public-key", path.to_str().unwrap()],
+        vec!["--github-app-issuer", "12345"],
+        vec![
+            "--github-app-issuer",
+            "12345",
+            "--github-app-public-key",
+            path.to_str().unwrap(),
+        ],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_azforge"))
+            .env_remove("AZUNIVERSE_ADMIN_URL")
+            .args([
+                "serve",
+                "--port",
+                "0",
+                "--admin-port",
+                "0",
+                "--shutdown-on-stdin-eof",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
     }
 }
 

@@ -1,4 +1,5 @@
 mod api;
+mod app_jwt;
 mod auth;
 mod browse;
 mod git;
@@ -37,10 +38,17 @@ enum Cli {
         shutdown_on_stdin_eof: bool,
         #[arg(long,default_value_t=3600,value_parser=clap::value_parser!(u32).range(1..=3600))]
         token_ttl_seconds: u32,
+        /// Local synthetic App RSA public key (SPKI PEM); replaces fixture App auth
+        #[arg(long, requires = "github_app_issuer")]
+        github_app_public_key: Option<PathBuf>,
+        /// Exact synthetic GitHub App ID or client ID
+        #[arg(long, requires = "github_app_public_key")]
+        github_app_issuer: Option<String>,
     },
 }
 
 struct Forge {
+    app_key: Option<app_jwt::AppKey>,
     clock: Arc<dyn azuniverse_clock::Clock>,
     ttl: u32,
     git: String,
@@ -128,8 +136,15 @@ async fn main() -> io::Result<()> {
         data_dir,
         shutdown_on_stdin_eof,
         token_ttl_seconds,
+        github_app_public_key,
+        github_app_issuer,
         ..
     } = Cli::parse();
+    let app_key = match (github_app_public_key, github_app_issuer) {
+        (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
+        (None, None) => None,
+        _ => return Err(io::Error::other("configure both App key and issuer")),
+    };
     let disposable = if data_dir.is_none() {
         Some(tempfile::tempdir()?)
     } else {
@@ -161,6 +176,7 @@ async fn main() -> io::Result<()> {
     );
     let admin = format!("http://{}", admin_listener.local_addr()?);
     let app = Arc::new(Forge {
+        app_key,
         clock: Arc::new(azuniverse_clock::SystemClock),
         ttl: token_ttl_seconds,
         git: git.clone(),

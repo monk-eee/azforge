@@ -179,6 +179,7 @@ mod tests {
         let root = tempfile::tempdir_in(".").unwrap();
         let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
         let app = Forge {
+            app_key: None,
             clock: clock.clone(),
             ttl: 1,
             git: "http://127.0.0.1".into(),
