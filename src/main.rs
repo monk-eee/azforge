@@ -26,7 +26,10 @@ use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, RwLock},
+};
 
 #[derive(Parser)]
 #[command(version)]
@@ -160,7 +163,8 @@ struct Forge {
     github_api_public_url: String,
     azure_public_url: String,
     repos: catalog::Catalog,
-    tokens: Arc<Mutex<auth::Tokens>>,
+    tokens: Arc<RwLock<auth::Tokens>>,
+    token_writer: Arc<Mutex<()>>,
     token_file: Option<PathBuf>,
 }
 type Shared = Arc<Forge>;
@@ -273,6 +277,8 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<()> {
     std::sync::LazyLock::force(&CPUS);
+    #[cfg(target_os = "linux")]
+    std::sync::LazyLock::force(&git::CORES);
     let cli = cli();
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.
@@ -328,6 +334,8 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         .load(clock.clone())
         .await
         .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
+    #[cfg(windows)]
+    git::require_supported().await?;
     let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));
     tokio::fs::create_dir_all(&root)
         .await
@@ -373,7 +381,8 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         github_public_url: github_public_url.unwrap_or_else(|| fallback.clone()),
         azure_public_url: azure_public_url.unwrap_or(fallback),
         repos,
-        tokens: Arc::new(Mutex::new(tokens)),
+        tokens: Arc::new(RwLock::new(tokens)),
+        token_writer: Default::default(),
         token_file,
     });
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });

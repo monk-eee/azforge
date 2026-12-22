@@ -33,7 +33,17 @@ rules and adds missing repositories without replacing pushes. Removing a
 name hides it, not its data. Add it back with the original default branch
 to reopen it. Once a folder or bare repository has been imported, Azforge
 doesn't check its source again. Branch and tag lookups are case-sensitive,
-even when the filesystem isn't.
+even when the filesystem isn't, and a different Unicode form or a trailing
+dot is a different name. If Git replaces refs during a read, Azforge tries
+up to four times, then returns `503` rather than an older value.
+
+On Windows, Azforge needs Git for Windows 2.48.1 or newer on its `PATH` and
+won't start with an older one. Older versions can't tidy up a repository
+while Azforge has it open. This applies only to the Git that Azforge runs,
+not to the Git that clones and pushes. We recommend a local NTFS drive for
+the data directory; other drive types aren't fully tested.
+On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
+which refuses to open repositories there.
 
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that
@@ -237,6 +247,9 @@ file open, `.azforge-grants.next` contains the latest committed snapshot
 and takes precedence on restart. Keep both files together. A failed write
 returns 500; a failed revocation still blocks the token in memory but
 may not survive restart. Protect the data directory against modification.
+If the grant file is damaged, restore both files from a consistent backup
+or move both aside with the server stopped. The second option invalidates
+all cached grants; issue new tokens after restarting. Repositories are separate.
 Restarting rechecks the installation, App key,
 permissions and repository selection. Without `--data-dir`, grants are
 disposable. The fixture
@@ -288,7 +301,11 @@ address the same repository. REST calls also accept either
 Other `*.visualstudio.com` organizations are denied. Empty path segments
 are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
 
-`/acme/_apis/git/repositories` and `/defaultcollection/_apis/git/repositories`
+With `Host: garden.visualstudio.com`, `/garden/_apis/git/repositories`
+selects the **project** `garden`, even though it's also the organization
+name. Use `/DefaultCollection/_apis/git/repositories` for the whole organization.
+
+With the default local host, `/acme/_apis/git/repositories` and `/defaultcollection/_apis/git/repositories`
 list only readable projects' repositories. Append `/{id}` or `/{name}`;
 if two readable projects contain `docs`, select by ID or scope to a project.
 Filter refs by prefix with `/refs?filter=heads/main&api-version=7.0`.

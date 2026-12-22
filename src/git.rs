@@ -28,6 +28,7 @@ pub struct Repo {
     dir: PathBuf,
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     pub(crate) ref_files: Arc<RwLock<()>>,
+    pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
@@ -239,6 +240,7 @@ async fn open(
         dir,
         objects: Arc::new(objects),
         ref_files: Arc::default(),
+        packed_refs: Arc::default(),
         store_lock,
         push: Arc::default(),
         transfers: Arc::default(),
@@ -366,15 +368,16 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     Ok(())
 }
 
+// Read before the workers start, so it's what the whole process may use.
+#[cfg(target_os = "linux")]
+pub(crate) static CORES: std::sync::LazyLock<io::Result<rustix::thread::CpuSet>> =
+    std::sync::LazyLock::new(|| rustix::thread::sched_getaffinity(None).map_err(Into::into));
+
 pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    // Async workers are pinned to one core each, and on Linux a child keeps
-    // its parent's pin: Git started there would run all its threads on that
-    // core. The runtime unpins every blocking thread as it starts, even one
-    // created by a pinned worker, and starting a process blocks anyway.
     pub(crate) async fn spawn(cmd: Command) -> io::Result<Self> {
-        exec::spawn_blocking(move || {
+        let start = move || {
             let mut command = CommandWrap::from(cmd);
             command.wrap(KillOnDrop);
             #[cfg(windows)]
@@ -382,9 +385,30 @@ impl ProcessTree {
             #[cfg(unix)]
             command.wrap(process_wrap::tokio::ProcessGroup::leader());
             command.spawn().map(Self)
-        })
-        .await
-        .map_err(io::Error::other)?
+        };
+        // A start is quick on Linux, so don't make it wait behind slow
+        // repository reads on the blocking threads. But async workers are
+        // pinned to one core each and a child keeps its parent's pin, which
+        // would hold all of Git's threads to that core. Lift it meanwhile.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::thread::{sched_getaffinity, sched_setaffinity};
+            let (Ok(all), Ok(pin)) = (&*CORES, sched_getaffinity(None)) else {
+                return start();
+            };
+            let _ = sched_setaffinity(None, all);
+            let tree = start();
+            let _ = sched_setaffinity(None, &pin);
+            tree
+        }
+        // Elsewhere children don't inherit a pin, but starting one on Windows
+        // is slow enough to hold up every other request on the worker.
+        #[cfg(not(target_os = "linux"))]
+        {
+            exec::spawn_blocking(start)
+                .await
+                .map_err(io::Error::other)?
+        }
     }
 }
 
@@ -493,6 +517,82 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
         return Err(io::Error::other(format!("git {} failed", args[0])));
     }
     Ok(result)
+}
+
+// Older versions replace and delete files in a way Windows refuses while
+// gix has a pack mapped, so they can't repack.
+#[cfg(windows)]
+const OLDEST: [u32; 3] = [2, 48, 1];
+
+#[cfg(windows)]
+fn version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.strip_prefix("git version ")?.split('.').map(|part| {
+        let end = part.find(|c: char| !c.is_ascii_digit());
+        part[..end.unwrap_or(part.len())].parse().ok()
+    });
+    Some([
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ])
+}
+
+#[cfg(windows)]
+pub async fn require_supported() -> io::Result<()> {
+    let [major, minor, patch] = OLDEST;
+    let needed = format!("Azforge needs Git for Windows {major}.{minor}.{patch} or newer");
+    let here = Path::new(".");
+    let output = run(here, &["version"], &[]).await.map_err(|e| {
+        io::Error::other(if e.kind() == io::ErrorKind::NotFound {
+            format!("{needed}, but there is no git.exe on PATH")
+        } else {
+            format!("{needed}, but asking Git for its version failed: {e}")
+        })
+    })?;
+    let text = String::from_utf8_lossy(&output);
+    let text = text.trim();
+    let Some(found) = version(text) else {
+        return Err(io::Error::other(format!(
+            "{needed}, but the version it reported can't be read: {text:?}"
+        )));
+    };
+    if found >= OLDEST {
+        return Ok(());
+    }
+    let place = run(here, &["--exec-path"], &[]).await.unwrap_or_default();
+    Err(io::Error::other(format!(
+        "{needed}, but found {text} ({}). Older versions can't tidy up a repository while Azforge has it open",
+        String::from_utf8_lossy(&place).trim()
+    )))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn git_versions_compare_as_numbers() {
+    let supported = |text: &str| version(&format!("git version {text}")).map(|v| v >= OLDEST);
+    for text in [
+        "2.48.1",
+        "2.48.1.windows.1",
+        "2.48.1.vfs.0.0",
+        "2.49.0-rc1",
+        "2.100.0",
+        "3.0",
+    ] {
+        assert_eq!(supported(text), Some(true), "{text}");
+    }
+    for text in [
+        "2.5.0",
+        "2.47.1.windows.1",
+        "2.48.0",
+        "2.48.0.windows.1",
+        "1.99.9",
+    ] {
+        assert_eq!(supported(text), Some(false), "{text}");
+    }
+    for text in ["", "two", "2", "2.", "99999999999.1"] {
+        assert_eq!(supported(text), None, "{text}");
+    }
+    assert_eq!(version("2.48.1"), None);
 }
 
 async fn pump(
@@ -895,11 +995,15 @@ mod tests {
             let list = status.lines().find(|l| l.starts_with("Cpus_allowed_list:"));
             list.unwrap().to_owned()
         };
+        std::sync::LazyLock::force(&CORES);
         let before = cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
         let child = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
+            let own = || cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+            let pin = own();
             let mut cmd = Command::new("cat");
             cmd.arg("/proc/self/status").stdout(Stdio::piped());
             let mut tree = ProcessTree::spawn(cmd).await.unwrap();
+            assert_eq!(own(), pin);
             let mut status = String::new();
             let mut out = tree.0.stdout().take().unwrap();
             out.read_to_string(&mut status).await.unwrap();
