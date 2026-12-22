@@ -23,30 +23,17 @@ Add a regression for a fix and update the affected contract and changelog.
 Give exact commands, outcomes and remaining gaps in the pull request.
 CI runs Rust checks on Linux, macOS and Windows and dependency policy on Linux.
 
-## Release preparation
+## Releasing
 
-Keep the version in `Cargo.toml` and the matching `## X.Y.Z` heading in
-`CHANGELOG.md` in sync. The text under that heading becomes the GitHub
-Release body. Use `###` for subsections and versioned absolute links for
-repository files. Preview the exact selection from the repository root:
+1. Set the version in `Cargo.toml` and write its section in `CHANGELOG.md`. The
+   text under `## X.Y.Z` becomes the GitHub release page, so write it for someone
+   who has never seen Azforge.
+2. Run the **Release** workflow by hand. It builds every download, starts the
+   container on x86-64 and Arm64, and clones a repository from it. Nothing is
+   published. Check the files it produces.
+3. Push a `vX.Y.Z` tag on that same commit. This is the step that publishes.
+4. From a clean directory, follow the [README](README.md) as a new user would,
+   including the download check.
 
-```sh
-VERSION=0.1.0
-awk -v heading="## $VERSION" '/^## / {show = $0 == heading; next} show' CHANGELOG.md
-```
-
-Check that only the intended highlights, quick start and limits appear.
-Run the **Release** workflow manually for a non-publishing preview. Inspect
-the six native archives, SPDX inventory, `SHA256SUMS` and both Linux builds.
-Linux binaries link inside Ubuntu 22.04. The workflow rejects GLIBC symbols
-above 2.35 and smoke-tests the extracted binaries on Debian 12 and Ubuntu
-22.04 and 24.04. It loads the same candidate OCI archive on native amd64 and
-arm64 runners and checks version, non-root startup, health and a real Git
-clone with networking disabled.
-
-Only a matching `vX.Y.Z` tag push publishes the tested image by version and
-the GitHub release with provenance. After publication, run the
-[container and native instructions](README.md#run) from a clean directory,
-including the archive checksum and GitHub attestation checks. Preview
-artifacts do not have release attestations. Never tag as part of validation. Crates.io and a
-Homebrew tap are separate follow-ups, not part of 0.1.0.
+Linux builds must run on glibc 2.35, and the workflow fails if they don't. Azforge
+isn't on crates.io or Homebrew yet.

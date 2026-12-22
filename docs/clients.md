@@ -21,7 +21,7 @@ Smart HTTP accepts identity or single-member gzip (`gzip` or `x-gzip`)
 requests, up to 8 MiB both on the wire and decoded. Multiple members or
 trailing bytes return 400. A successful flush-only upload-pack probe
 returns 200 with an empty body, including when Git switches to a chunked
-request for a large negotiation. See [transfer limits](../README.md#boundaries).
+request for a large negotiation. See [limits and timeouts](limits.md).
 
 ## Environment-only containers
 
