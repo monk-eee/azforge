@@ -19,22 +19,14 @@ pub async fn open(repo: &Repo, sha: &str) -> Result<(u64, Body), S> {
     let oid = gix::ObjectId::from_hex(sha.as_bytes()).map_err(|_| S::BAD_REQUEST)?;
     let (size, bytes) = repo
         .read(move |db| {
-            let h = db
-                .try_find_header(oid)
-                .map_err(crate::objects::failure)?
-                .ok_or(S::NOT_FOUND)?;
+            let h = db.try_find_header(oid)?.ok_or(S::NOT_FOUND)?;
             if h.kind() != gix::object::Kind::Blob {
-                return Err(S::NOT_FOUND);
+                return Err(S::NOT_FOUND.into());
             }
             // GitHub's ordinary contents tier ends at 1 MiB. Above it avoid
             // gix's whole-object allocation; cat-file streams the same immutable id.
             let data = if h.size() <= 1024 * 1024 {
-                Some(
-                    db.find_object(oid)
-                        .map_err(crate::objects::failure)?
-                        .detach()
-                        .data,
-                )
+                Some(db.find_object(oid)?.detach().data)
             } else {
                 None
             };

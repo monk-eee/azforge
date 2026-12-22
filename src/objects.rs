@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 fn missing<T>(_: T) -> S {
     S::NOT_FOUND
 }
-pub(crate) fn failure(error: gix::Error) -> S {
+fn failure(error: gix::Error) -> S {
     // Error messages can contain repository paths or object data.
     eprintln!(
         "Git repository read failed (io={:?}, corrupt={})",
@@ -19,15 +19,53 @@ pub(crate) fn failure(error: gix::Error) -> S {
     S::INTERNAL_SERVER_ERROR
 }
 
+pub(crate) enum ReadError {
+    Request(S),
+    Git(gix::Error),
+}
+
+impl From<S> for ReadError {
+    fn from(status: S) -> Self {
+        Self::Request(status)
+    }
+}
+impl From<gix::Error> for ReadError {
+    fn from(error: gix::Error) -> Self {
+        Self::Git(error)
+    }
+}
+
 impl Repo {
-    pub async fn read<T: Send + 'static>(
+    pub(crate) async fn read<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&Repository) -> Result<T, S> + Send + 'static,
+        f: impl Fn(&Repository) -> Result<T, ReadError> + Send + 'static,
     ) -> Result<T, S> {
         let repo = self.objects.clone();
-        exec::spawn_blocking(move || f(&repo.to_thread_local()))
-            .await
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+        exec::spawn_blocking(move || {
+            let db = repo.to_thread_local();
+            let mut result = f(&db);
+            // gix refreshes pack indices on a normal miss. A file removed
+            // between index lookup and open raises an I/O error instead
+            // (including access denied for delete-pending files on Windows).
+            // Reopen once with an independent ODB, never reuse partial output.
+            if let Err(ReadError::Git(e)) = &result
+                && e.downcast_any_ref::<std::io::Error>().is_some_and(|err| {
+                    err.kind() == std::io::ErrorKind::NotFound
+                        || cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied
+                })
+            {
+                let fresh = gix::open::Options::isolated()
+                    .open(db.git_dir())
+                    .map_err(failure)?;
+                result = f(&fresh);
+            }
+            result.map_err(|error| match error {
+                ReadError::Request(status) => status,
+                ReadError::Git(e) => failure(e),
+            })
+        })
+        .await
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?
     }
 }
 
@@ -38,8 +76,8 @@ fn id(hex: &str) -> Result<ObjectId, S> {
 // Git publishes packed-refs before pruning loose files. A removed directory
 // entry can disappear silently, or the walk can hit ENOENT after listing it.
 // Discard the whole result on either transition, including any cursor hash.
-fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result<T, S> {
-    let packed = || db.refs.cached_packed_buffer().map_err(failure);
+fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
+    let packed = || db.refs.cached_packed_buffer();
     let mut before = packed()?;
     for _ in 0..4 {
         let page = scan();
@@ -55,15 +93,15 @@ fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result
                     && e.downcast_any_ref::<std::io::Error>()
                         .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
             {
-                db.refs.force_refresh_packed_buffer().map_err(failure)?;
+                db.refs.force_refresh_packed_buffer()?;
                 before = packed()?;
             }
             Ok(_) if changed => before = after,
-            result => return result.map_err(failure),
+            result => return result.map_err(ReadError::Git),
         }
     }
     eprintln!("Git reference snapshot unstable during maintenance");
-    Err(S::SERVICE_UNAVAILABLE)
+    Err(S::SERVICE_UNAVAILABLE.into())
 }
 
 pub async fn resolve(
@@ -77,7 +115,7 @@ pub async fn resolve(
             id(&name)?
         } else {
             if name.contains(['\\', '\0']) {
-                return Err(S::NOT_FOUND);
+                return Err(S::NOT_FOUND.into());
             }
             ref_snapshot(db, || {
                 for k in ["heads", "tags"]
@@ -99,21 +137,11 @@ pub async fn resolve(
             })?
             .ok_or(S::NOT_FOUND)?
         };
-        // The default gix ODB refreshes the pack list on misses (AfterAllIndicesLoaded).
-        let header = db
-            .try_find_header(oid)
-            .map_err(failure)?
-            .ok_or(S::NOT_FOUND)?;
+        let header = db.try_find_header(oid)?.ok_or(S::NOT_FOUND)?;
         match header.kind() {
             Kind::Commit => Ok(oid.to_string()),
-            Kind::Tag => Ok(db
-                .find_object(oid)
-                .map_err(failure)?
-                .peel_to_commit()
-                .map_err(missing)?
-                .id
-                .to_string()),
-            _ => Err(S::NOT_FOUND),
+            Kind::Tag => Ok(db.find_object(oid)?.peel_to_commit()?.id.to_string()),
+            _ => Err(S::NOT_FOUND.into()),
         }
     })
     .await
@@ -132,7 +160,7 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     let id = repo.id;
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
-        let _guard = guard;
+        let _guard = &guard;
         ref_snapshot(db, || {
             let mut rows = Vec::new();
             let mut index = 0;
@@ -173,18 +201,11 @@ pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> R
     let oid = id(sha)?;
     let path = path.to_owned();
     repo.read(move |db| {
-        let tree = db
-            .find_object(oid)
-            .map_err(failure)?
-            .peel_to_tree()
-            .map_err(failure)?;
-        let entry = tree
-            .lookup_entry_by_path(path)
-            .map_err(failure)?
-            .ok_or(S::NOT_FOUND)?;
+        let tree = db.find_object(oid)?.peel_to_tree()?;
+        let entry = tree.lookup_entry_by_path(&path)?.ok_or(S::NOT_FOUND)?;
         let mode = entry.mode();
         if mode.is_commit() || (kind == "tree") != mode.is_tree() {
-            return Err(S::UNSUPPORTED_MEDIA_TYPE);
+            return Err(S::UNSUPPORTED_MEDIA_TYPE.into());
         }
         Ok(entry.id().to_string())
     })
@@ -194,9 +215,9 @@ pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> R
 pub async fn commit(repo: &Repo, sha: &str) -> Result<Value, S> {
     let oid = id(sha)?;
     repo.read(move |db|{
-        let commit=db.find_object(oid).map_err(failure)?.peel_to_commit().map_err(failure)?;
-        let message=commit.message_raw().map_err(failure)?;
-        let tree=commit.tree_id().map_err(failure)?;
+        let commit=db.find_object(oid)?.peel_to_commit()?;
+        let message=commit.message_raw()?;
+        let tree=commit.tree_id()?;
         Ok(json!({"sha":oid.to_string(),"commit":{"message":message.to_string().trim_end(),"tree":{"sha":tree.to_string()}}}))
     }).await
 }
@@ -206,22 +227,23 @@ pub async fn tree(
     root: &str,
     path: &str,
     recursive: bool,
-    mut skip: usize,
+    skip: usize,
     take: usize,
 ) -> Result<(Vec<Value>, bool), S> {
     let oid = id(root)?;
     let path = path.to_owned();
     repo.read(move |db|{
+        let mut skip=skip;
         let mut items=Vec::new();
         let mut pending=vec![(String::new(),oid)];
         while let Some((prefix,oid))=pending.pop() {
-            let tree=db.try_find_object(oid).map_err(failure)?.ok_or(S::NOT_FOUND)?.peel_to_tree().map_err(failure)?;
+            let tree=db.try_find_object(oid)?.ok_or(S::NOT_FOUND)?.peel_to_tree()?;
             let mut children=Vec::new();
             for entry in tree.iter(){
                 if items.len()==take{return Ok((items,true));}
-                let entry=entry.map_err(failure)?;
+                let entry=entry?;
                 let mode=entry.mode();
-                if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE)}
+                if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE.into())}
                 let name=format!("{prefix}{}",entry.filename());
                 let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
                 let dir=mode.is_tree();
