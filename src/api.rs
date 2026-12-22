@@ -1,3 +1,4 @@
+use crate::blob::{self, Format};
 use crate::{Forge, Reply, auth, browse, git::Repo, transport};
 use axum::{
     Json,
@@ -5,7 +6,6 @@ use axum::{
     http::{Method, StatusCode as S},
     response::IntoResponse,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -14,7 +14,7 @@ pub fn json_response(value: Value) -> Reply {
     Ok(Json(value).into_response())
 }
 
-pub async fn handle(app: &Forge, req: Request) -> Reply {
+pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     if req.method() == Method::GET && req.uri().path() == "/readyz" {
         return Ok(S::OK.into_response());
     }
@@ -29,13 +29,6 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
             .strip_prefix("/repos/octo/")
             .is_some_and(|rest| !matches!(rest.split_once('/'), Some((_, "installation"))));
     let token = auth::credential(&parts.headers, installation_route)?;
-    let permit = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        app.slots.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| S::SERVICE_UNAVAILABLE)?
-    .map_err(|_| S::SERVICE_UNAVAILABLE)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
     for repo in &app.repos {
@@ -59,9 +52,15 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
                 _ => return Err(S::NOT_FOUND),
             };
             auth::authorize(app, repo, &token, write).await?;
-            let bytes = transport::git_body(&parts.headers, body).await?;
-            auth::authorize(app, repo, &token, write).await?;
-            return repo.rpc(write, advertise, bytes, permit).await;
+            let input = transport::git_body(&parts.headers, body)?;
+            let v2 = !write
+                && parts
+                    .headers
+                    .get("git-protocol")
+                    .is_some_and(|v| v == "version=2");
+            return repo
+                .rpc(write, advertise, v2, input, app.clone(), token)
+                .await;
         }
     }
     if method == Method::DELETE && path == "/installation/token" {
@@ -72,6 +71,7 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     }
     if method == Method::POST && path == "/app/installations/42/access_tokens" {
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
+        // Token options are parsed as a single JSON object, not a Git stream.
         let bytes = transport::bounded(body, 16384).await?;
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
         return auth::issue(app, &bytes).await;
@@ -122,6 +122,8 @@ fn installation() -> Reply {
 }
 
 async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
+    let url = format!("{}/repos/octo/{}/{op}", app.github_public_url, repo.name);
+    let page = crate::pages::Github::new(q, 30)?;
     if op.is_empty() {
         return json_response(
             json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.github_public_url,repo.route)}),
@@ -133,36 +135,21 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         {
             return Err(S::BAD_REQUEST);
         }
-        let per = q
-            .get("per_page")
-            .map_or("30", String::as_str)
-            .parse::<u32>()
-            .ok()
-            .filter(|n| (1..=100).contains(n))
-            .ok_or(S::BAD_REQUEST)?;
-        let skip = q
-            .get("page")
-            .map_or("1", String::as_str)
-            .parse::<u32>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| n.checked_mul(per))
-            .ok_or(S::BAD_REQUEST)?;
         let sha = browse::resolve(repo, q.get("sha").map_or("main", String::as_str)).await?;
-        let commits = browse::history(repo, &sha, per, skip, q.get("path")).await?;
-        return json_response(Value::Array(github_commits(commits)));
+        let mut commits =
+            browse::history(repo, &sha, page.size + 1, page.skip, q.get("path")).await?;
+        let more = commits.len() > page.size as usize;
+        commits.truncate(page.size as usize);
+        return page.reply(&url, q, Value::Array(github_commits(commits)), more);
     }
     if let Some(range) = op.strip_prefix("compare/") {
-        return compare(repo, range).await;
+        return compare(repo, range, q, &url).await;
     }
     if let Some(sha) = op
         .strip_prefix("git/blobs/")
         .filter(|sha| browse::is_sha(sha))
     {
-        let bytes = repo.bytes(&["cat-file", "blob", sha]).await?;
-        return json_response(
-            json!({"sha":sha,"content":STANDARD.encode(&bytes),"size":bytes.len(),"encoding":"base64"}),
-        );
+        return blob::reply(repo, sha, Format::Base64(json!({"sha":sha}))).await;
     }
     if let Some(raw) = op
         .strip_prefix("git/ref/")
@@ -171,18 +158,26 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         let name = percent_encoding::percent_decode_str(raw)
             .decode_utf8()
             .map_err(|_| S::BAD_REQUEST)?;
-        let single = op.starts_with("git/ref/");
-        let values: Vec<_> = refs(repo, &name)
-            .await?
+        if op.starts_with("git/ref/") {
+            let (kind, short) = name.split_once('/').ok_or(S::NOT_FOUND)?;
+            let namespace = match kind {
+                "heads" => "heads",
+                "tags" => "tags",
+                _ => return Err(S::NOT_FOUND),
+            };
+            let sha = crate::objects::resolve(repo, short, Some(namespace)).await?;
+            return json_response(
+                json!({"ref":format!("refs/{name}"),"object":{"type":"commit","sha":sha}}),
+            );
+        }
+        let result =
+            crate::objects::refs(repo, &name, page.skip as usize, page.size as usize).await?;
+        let items = result
+            .rows
             .into_iter()
-            .filter(|r| !single || r["name"] == format!("refs/{name}"))
-            .map(|r| json!({"ref":r["name"],"object":{"type":"commit","sha":r["objectId"]}}))
+            .map(|(name, sha)| json!({"ref":name,"object":{"type":"commit","sha":sha}}))
             .collect();
-        return if single {
-            json_response(values.into_iter().next().ok_or(S::NOT_FOUND)?)
-        } else {
-            json_response(Value::Array(values))
-        };
+        return page.reply(&url, q, Value::Array(items), result.more);
     }
     if let Some(path) = op
         .strip_prefix("contents/")
@@ -203,26 +198,34 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
             }
         };
         let Some(object) = object else {
-            let entries = browse::tree(repo, &sha, path, false).await?;
-            return json_response(Value::Array(entries.iter().map(|e|json!({"type":e["kind"],"path":e["path"],"name":e["name"],"sha":e["sha"]})).collect()));
+            // The contents API returns up to 1,000 children per directory.
+            let page = crate::pages::Github::new(q, 1000)?;
+            let (entries, more) = browse::tree(
+                repo,
+                &sha,
+                path,
+                false,
+                page.skip as usize,
+                page.size as usize,
+            )
+            .await?;
+            return page.reply(&url,q,Value::Array(entries.iter().map(|e|json!({"type":e["kind"],"path":e["path"],"name":e["name"],"sha":e["sha"]})).collect()),more);
         };
-        let content = repo.bytes(&["cat-file", "blob", &object]).await?;
-        return json_response(
-            json!({"sha":object,"type":"file","path":path,"name":path.rsplit('/').next(),"encoding":"base64","size":content.len(),"content":STANDARD.encode(content)}),
-        );
+        return blob::reply(
+            repo,
+            &object,
+            Format::Base64(
+                json!({"sha":object,"type":"file","path":path,"name":path.rsplit('/').next()}),
+            ),
+        )
+        .await;
     }
     if let Some(reference) = op.strip_prefix("commits/") {
         let reference = percent_encoding::percent_decode_str(reference)
             .decode_utf8()
             .map_err(|_| S::BAD_REQUEST)?;
         let sha = browse::resolve(repo, &reference).await?;
-        let message = repo.text(&["log", "-1", "--format=%B", &sha]).await?;
-        let tree = repo
-            .text(&["rev-parse", &format!("{sha}^{{tree}}")])
-            .await?;
-        return json_response(
-            json!({"sha":sha,"commit":{"message":message.trim_end(),"tree":{"sha":tree.trim()}}}),
-        );
+        return json_response(crate::objects::commit(repo, &sha).await?);
     }
     if let Some(reference) = op.strip_prefix("git/trees/") {
         let reference = percent_encoding::percent_decode_str(reference)
@@ -233,36 +236,39 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         } else {
             browse::resolve(repo, &reference).await?
         };
-        let items = browse::tree(repo, &tree, "", q.contains_key("recursive")).await?;
-        return json_response(json!({"sha":tree,"tree":items,"truncated":false}));
+        let page = crate::pages::Github::new(q, 100_000)?;
+        let (items, more) = browse::tree(
+            repo,
+            &tree,
+            "",
+            q.contains_key("recursive"),
+            page.skip as usize,
+            page.size as usize,
+        )
+        .await?;
+        return page.reply(
+            &url,
+            q,
+            json!({"sha":tree,"tree":items,"truncated":more}),
+            more,
+        );
     }
     if op == "branches" {
-        let (branches, _) = browse::refs(repo).await?;
-        return json_response(Value::Array(
-            branches
-                .iter()
-                .map(|b| json!({"name":b["name"],"commit":{"sha":b["sha"]}}))
-                .collect(),
-        ));
+        let branches =
+            crate::objects::refs(repo, "heads/", page.skip as usize, page.size as usize).await?;
+        return page.reply(
+            &url,
+            q,
+            Value::Array(
+                branches.rows
+                    .into_iter()
+                    .map(|(name,sha)| json!({"name":name.trim_start_matches("refs/heads/"),"commit":{"sha":sha}}))
+                    .collect(),
+            ),
+            branches.more,
+        );
     }
     Err(S::NOT_FOUND)
-}
-
-pub async fn refs(repo: &Repo, prefix: &str) -> Result<Vec<Value>, S> {
-    let (branches, tags) = browse::refs(repo).await?;
-    let mut values = Vec::new();
-    for (kind, items) in [("heads", branches), ("tags", tags)] {
-        for item in items {
-            let name = format!(
-                "{kind}/{}",
-                item["name"].as_str().ok_or(S::INTERNAL_SERVER_ERROR)?
-            );
-            if name.starts_with(prefix) {
-                values.push(json!({"name":format!("refs/{name}"),"objectId":item["sha"]}))
-            }
-        }
-    }
-    Ok(values)
 }
 
 fn github_commits(commits: Vec<browse::Commit>) -> Vec<Value> {
@@ -277,7 +283,7 @@ fn github_commits(commits: Vec<browse::Commit>) -> Vec<Value> {
         .collect()
 }
 
-async fn compare(repo: &Repo, range: &str) -> Reply {
+async fn compare(repo: &Repo, range: &str, q: &Params, url: &str) -> Reply {
     let range = percent_encoding::percent_decode_str(range)
         .decode_utf8()
         .map_err(|_| S::BAD_REQUEST)?;
@@ -307,8 +313,19 @@ async fn compare(repo: &Repo, range: &str) -> Reply {
         (_, 0) => "behind",
         _ => "diverged",
     };
-    let mut commits =
-        github_commits(browse::history(repo, &format!("{base}..{head}"), 250, 0, None).await?);
+    let page = crate::pages::Github::new(q, if q.contains_key("page") { 30 } else { 250 })?;
+    let remaining = ahead.saturating_sub(page.skip as usize);
+    let count = remaining.min(page.size as usize);
+    let mut commits = github_commits(
+        browse::history(
+            repo,
+            &format!("{base}..{head}"),
+            count as u32,
+            (remaining - count).try_into().map_err(|_| S::BAD_REQUEST)?,
+            None,
+        )
+        .await?,
+    );
     commits.reverse();
     let diff = repo
         .text(&[
@@ -325,8 +342,9 @@ async fn compare(repo: &Repo, range: &str) -> Reply {
     let mut files = Vec::new();
     let mut fields = diff.split_terminator('\0');
     while let Some(change) = fields.next() {
-        if files.len() >= 300 {
-            return Err(S::PAYLOAD_TOO_LARGE);
+        // Compare exposes the first 300 changed files on the first page only.
+        if files.len() >= 300 || page.skip > 0 {
+            break;
         }
         let filename = fields.next().ok_or(S::INTERNAL_SERVER_ERROR)?;
         let change = match change {
@@ -336,7 +354,7 @@ async fn compare(repo: &Repo, range: &str) -> Reply {
         };
         files.push(json!({"filename":filename,"status":change}));
     }
-    json_response(
+    page.reply(url,q,
         json!({"status":status,"ahead_by":ahead,"behind_by":behind,"total_commits":ahead,"commits":commits,"base_commit":{"sha":base},"merge_base_commit":{"sha":common.trim()},"files":files}),
-    )
+        remaining>count)
 }

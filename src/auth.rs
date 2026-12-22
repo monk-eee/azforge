@@ -144,6 +144,8 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
     let mut tokens = app.tokens.lock().await;
     let now = OffsetDateTime::from(app.clock.now());
     tokens.retain(|_, g| g.expires > now);
+    // Each live grant occupies memory until expiry or revocation. Keep the
+    // grant table bounded without evicting another client's valid token.
     if tokens.len() >= 1024 {
         return Err(S::TOO_MANY_REQUESTS);
     }
@@ -187,7 +189,7 @@ mod tests {
     async fn cached_token_expires_at_exact_boundary() {
         let root = tempfile::tempdir_in(".").unwrap();
         let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
-        let app = Forge {
+        let app = Arc::new(Forge {
             identity: None,
             app_key: None,
             clock: clock.clone(),
@@ -197,8 +199,7 @@ mod tests {
             azure_public_url: "http://127.0.0.1".into(),
             repos: crate::git::seed(root.path()).await.unwrap(),
             tokens: Default::default(),
-            slots: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
+        });
         let grant = issue(&app, br#"{"repositories":["docs"]}"#).await.unwrap();
         let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
