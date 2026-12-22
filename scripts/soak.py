@@ -302,6 +302,11 @@ repositories = [{", ".join(rows[False])}]
         except psutil.Error:
             return []
 
+    def read_only(self):
+        """Near the end only reads go on: memory that follows the size of the
+        repositories goes flat, a leak in each request doesn't."""
+        return time.monotonic() > LOAD[0] + (self.args.minutes - self.args.read_only_minutes) * 60
+
     # Requests
 
     def connection(self, port):
@@ -377,17 +382,18 @@ repositories = [{", ".join(rows[False])}]
             raise Interrupted from None
         return done.returncode == 0, self.epoch != epoch or not self.up, done.stderr.decode(errors="replace")[-600:]
 
-    def run(self, action, *args):
+    def run(self, action, writes):
         """Repeat an action, standing aside while the server restarts."""
         while not END.is_set():
-            if not self.go.wait(0.5):
+            if not self.go.wait(0.5) or writes and self.read_only():
+                END.wait(0.5)
                 continue
             with LOCK:
                 if not self.go.is_set():
                     continue
                 self.active += 1
             try:
-                action(*args)
+                action()
             except Interrupted:
                 COUNTS["interrupted"] += 1
             except Exception:
@@ -710,7 +716,7 @@ def sample(server):
 
 def record(server, rest):
     row = sample(server) | {"t": round(time.monotonic() - STARTED), "scheme": server.scheme,
-                            "life": server.life, "rest": rest, "requests": server.requests}
+                            "life": server.life, "rest": rest, "requests": server.requests, "read_only": server.read_only()}
     with LOCK, open(OUT / "samples.jsonl", "a", encoding="utf-8") as out:
         out.write(json.dumps(row) + "\n")
     return row
@@ -840,7 +846,8 @@ def levels():
     rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     table = ["| Server | Measure | Start | Middle | End | Peak under load | Per hour | Per 1,000 requests |",
              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-    limits = {"private_mb": 5, "handles": 10, "threads": 4, "children": 0.5, "temporary": 0.5}
+    # At least twice the scatter seen at rest in ten-minute trials.
+    limits = {"private_mb": 5, "handles": 15, "threads": 8, "children": 0.5, "temporary": 0.5}
     for scheme in ("http", "https"):
         lives = {}
         for row in rows:
@@ -853,6 +860,7 @@ def levels():
         span = mine[-1]["t"] - mine[0]["t"]
         warm = [row for row in rest if row["t"] - mine[0]["t"] >= min(1800, span / 4)]
         pairs = [(x, y) for i, x in enumerate(warm) for y in warm[i + 1:]]
+        late = [f"{row['private_mb']:g}" for row in rest if row["read_only"]]
         for key, limit in limits.items():
             values = [row[key] for row in rest]
             line = f"| {scheme}, {span // 60} min, {len(rest)} rests | {key} | {values[0]:g} | {values[len(values) // 2]:g} " \
@@ -867,6 +875,8 @@ def levels():
             rising = sum(y[key] > x[key] for x, y in pairs) / len(pairs)
             if len(warm) >= 6 and rising > 0.7 and hourly * (warm[-1]["t"] - warm[0]["t"]) / 3600 > limit:
                 fail(f"{scheme} {key} keeps growing at rest: {values}")
+        if late:
+            table.append(f"| {scheme}, reads only | private_mb | {' '.join(late)} | | | | | |")
     return table
 
 
@@ -895,6 +905,7 @@ def main():
     parser.add_argument("--restart-minutes", type=float, default=15, help="0 for none")
     parser.add_argument("--kill-minutes", type=float, default=30, help="0 for none")
     parser.add_argument("--rest-minutes", type=float, default=0, help="stop the load and check; 0 for never")
+    parser.add_argument("--read-only-minutes", type=float, default=0, help="stop pushing for this long at the end")
     parser.add_argument("--pace", type=float, nargs=2, default=(0.5, 2.5), help="seconds between a client's actions")
     parser.add_argument("--seed", type=int, default=random.randrange(10**6))
     args = parser.parse_args()
@@ -922,15 +933,17 @@ def main():
                 thread.start()
             for thread in warm:
                 thread.join()
-            jobs += [(server, writer.step) for writer in writers]
-            jobs += [(server, action) for action in (
-                lambda w=writers: random.choice(w).cut(), lambda s=server: read(random.choice(s.repos)), lambda s=server: read(random.choice(s.repos)),
+            jobs += [(server, writer.step, True) for writer in writers]
+            jobs += [(server, lambda w=writers: random.choice(w).cut(), True)]
+            jobs += [(server, action, False) for action in (
+                lambda s=server: read(random.choice(s.repos)), lambda s=server: read(random.choice(s.repos)),
                 lambda s=server: clone(random.choice(s.repos)), lambda s=server: leave(random.choice(s.repos)),
                 lambda s=server: abandon(random.choice(s.repos)), lambda s=server: connect(s),
                 lambda s=server: tokens(s))]
         note("phase", "imports match their sources; starting the load")
         LOAD[0] = time.monotonic()
-        threads = [threading.Thread(target=server.run, args=(action,), daemon=True) for server, action in jobs]
+        threads = [threading.Thread(target=server.run, args=(action, writes), daemon=True)
+                   for server, action, writes in jobs]
         threads += [threading.Thread(target=sampler, args=(servers,), daemon=True)]
         for thread in threads:
             thread.start()

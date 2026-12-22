@@ -68,7 +68,7 @@ jobs:
           # a kill every 30. Shorter runs keep the same number of each.
           part() { "$python" -c "print($MINUTES / $1)"; }
           if [[ $PLAN == steady ]]; then
-            plan=(--restart-minutes 0 --kill-minutes 0 --rest-minutes "$(part 15)")
+            plan=(--restart-minutes 0 --kill-minutes 0 --rest-minutes "$(part 15)" --read-only-minutes "$(part 4)")
           else
             plan=(--restart-minutes "$(part 8)" --kill-minutes "$(part 4)")
           fi
