@@ -75,7 +75,9 @@ def git(*args, cwd=None, env=None, data=None, check=True, timeout=600):
     base |= {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
              "GIT_AUTHOR_NAME": "Soak", "GIT_AUTHOR_EMAIL": "soak@example.invalid",
              "GIT_COMMITTER_NAME": "Soak", "GIT_COMMITTER_EMAIL": "soak@example.invalid", "LC_ALL": "C"}
-    settings = ("gc.auto=0", "maintenance.auto=false", "core.autocrlf=false", "http.sslBackend=openssl")
+    settings = ["gc.auto=0", "maintenance.auto=false", "core.autocrlf=false"]
+    if os.name == "nt":  # Elsewhere Git has only one TLS library and rejects the setting.
+        settings.append("http.sslBackend=openssl")
     flags = [flag for setting in settings for flag in ("-c", setting)]
     done = subprocess.run(["git", *flags, *args], cwd=cwd, env=base | (env or {}), input=data,
                           capture_output=True, timeout=timeout)
@@ -417,7 +419,9 @@ class Writer:
         git("init", "-q", "-b", "main", str(self.work))
         (self.work / "soak").mkdir()
         if repo.source:
-            assert repo.server.git(repo, "pull", "-q", "URL", "main", cwd=self.work)[0]
+            done, _, error = repo.server.git(repo, "pull", "-q", "URL", "main", cwd=self.work)
+            if not done:
+                raise RuntimeError(f"{repo} first pull: {error}")
 
     def commit(self, size=0):
         """An unrelated commit that shares nothing but the clone's objects."""
@@ -821,7 +825,9 @@ def check_imports(server, original):
             fail(f"{repo}: imported branches differ from the source", stop=True)
         if repo.source == "folder":
             target = server.work / "import"
-            assert server.git(repo, "clone", "-q", "URL", str(target))[0]
+            done, _, error = server.git(repo, "clone", "-q", "URL", str(target))
+            if not done:
+                raise RuntimeError(f"{repo} first clone: {error}")
             got = {p.relative_to(target).as_posix(): p.read_bytes() for p in target.rglob("*.md")}
             if got != original["pages"]:
                 fail(f"{repo}: imported files differ from the source", stop=True)
