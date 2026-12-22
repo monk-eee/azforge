@@ -32,6 +32,10 @@ jobs:
             exit 1
           fi
           grep -Fx "## $version" CHANGELOG.md
+          if [[ "$GITHUB_REF_TYPE" == tag ]] && grep -Fq 'RELEASE BLOCKER:' CHANGELOG.md; then
+            echo "::error::Replace the benchmark placeholder in the release notes before tagging"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   checks:

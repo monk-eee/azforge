@@ -3,7 +3,7 @@
 ## Your own repositories
 
 Pass `--config azforge.toml` or set `AZFORGE_CONFIG` to the file's path.
-Start with the [README example](../README.md#use-your-own-repository-names).
+Start with the [README example](../README.md#use-your-own-repositories).
 Add one `[[github]]` section per owner and one `[[azure]]` per organization
 and project. Add entries to `repositories` for more names. Use letters,
 digits, dots, hyphens and underscores. Don't append `.git` to a name.
@@ -112,7 +112,9 @@ Smart HTTP accepts identity or single-member gzip (`gzip` or `x-gzip`)
 requests. Multiple members or
 trailing bytes return 400. A successful flush-only upload-pack probe
 returns 200 with an empty body, including when Git switches to a chunked
-request for a large negotiation. See [Git transfers](../README.md#boundaries).
+request for a large negotiation. Git transfers stream in both directions.
+A client that stops sending or receiving data for five minutes can time
+out. Set a filesystem quota if you need to limit disk use.
 
 On GitHub lists, follow the `Link` header with `rel="next"` or `rel="last"`. Branches
 and commits default to 30 entries. Use `per_page` (up to 100) and `page`
@@ -277,7 +279,7 @@ Azure service principal `azforge-writer` (Bearer or Basic password) can
 push and read `/acme/site/_git/docs`; `azforge-reader` can only read.
 Neither can access `/acme/private/_git/docs`. Enumerate `/acme/_apis/projects`
 or `/defaultcollection/_apis/projects` and `/acme/site/_apis/git/repositories`
-with `?api-version=7.0`. All repositories start with `main` and `preview`,
+with `?api-version=7.0`. The samples start with `main` and `preview`,
 `README.md` containing `# Azforge\n` on main, and `docs/index.md`.
 Use only synthetic content. Never send credentials to external hosts.
 

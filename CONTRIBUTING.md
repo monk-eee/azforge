@@ -31,9 +31,10 @@ CI runs Rust checks on Linux, macOS and Windows and dependency policy on Linux.
 2. Run the **Release** workflow by hand. It builds every download, starts the
    container on x86-64 and Arm64, and clones a repository from it. Nothing is
    published. Check the files it produces.
-3. Push a `vX.Y.Z` tag on that same commit. This is the step that publishes.
+3. Check that the final benchmark results have replaced the release blocker
+   in the notes. Push a `vX.Y.Z` tag on the previewed commit to publish.
 4. From a clean directory, follow the [README](README.md) as a new user would,
-   including the download check.
+   using the published downloads and image.
 
 Linux builds must run on glibc 2.35, and the workflow fails if they don't. Azforge
 isn't on crates.io or Homebrew yet.

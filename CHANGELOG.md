@@ -2,48 +2,41 @@
 
 ## 0.1.0
 
-The first release. Azforge is a local stand-in for GitHub and Azure Repos, so
-you can test code that clones, pushes and calls their APIs without an account or
-real tokens.
+Azforge lets you test a build that uses GitHub or Azure Repos without a
+cloud account. Start with the samples or bring your own test repositories.
+Import a folder as one commit, keep the history of a local bare Git
+repository, or describe several repositories in one TOML file.
 
-- Use your own repositories. Name them in `azforge.toml` or start from a
-  folder with `azforge serve --import azure:garden/web/guide --folder ./pages`.
-  Use `--bare ./guide.git` instead to keep the history.
-- `git clone`, `fetch` and `push` work as normal. What you push shows up straight
-  away in the GitHub or Azure Repos API.
-- Large repositories work too. Git transfers stream in both directions, so you
-  don't need to split a large push into smaller ones.
-- Test access properly: read-only and write tokens, expired tokens, and projects
-  you aren't allowed into.
-- Use the built-in logins, or have Azforge check signed GitHub App requests and
-  Azure tokens from a local issuer such as Azguard.
-- One container serves both. Set the public addresses and sign-in options
-  with environment variables.
+### What you can do
 
-**Benchmarks pending:** Add the measured clone and push times alongside plain
-Git before publishing.
+- Clone, fetch and push over HTTP or HTTPS with ordinary Git. Read the
+  same branches, commits, changed files and file contents through the APIs.
+- Use built-in logins or check signed GitHub App requests and Azure tokens
+  from a local issuer. Try a read-only grant, revoke a token or let it expire.
+- Keep pushes and unexpired installation grants across restarts with
+  `--data-dir`. Azforge rechecks grants against your current configuration.
+- Supply a certificate and key or generate a certificate for several host
+  names on one listener. You can trust the generated certificate directly.
+- Browse repositories and diffs with the optional Azuniverse explorer.
 
-### Try it
+### Performance
 
-```sh
-docker run --rm -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.0
-```
+**RELEASE BLOCKER: Replace this paragraph with the final measurements from
+merged main and the comparison with plain Git before tagging v0.1.0.**
 
-Then, in another terminal:
+### Before you start
 
-```sh
-git clone -c "http.extraHeader=Authorization: Bearer azforge-writer" \
-  http://127.0.0.1:10070/acme/site/_git/docs demo
-```
+Keep the port on loopback. The built-in logins are public. Use synthetic
+data only. Omitting `permissions` when requesting a GitHub token gives
+the full installation grant, including write access on the samples.
 
-The [README](https://github.com/monk-eee/azforge/blob/v0.1.0/README.md) picks up
-from there. There are also downloads for Linux, macOS and Windows below.
+Use Git for writes. There's no SSH, Git LFS, pull requests, issues, checks,
+statuses or webhooks. Azure DevOps discovery covers selected Git reads,
+not general Azure CLI commands. A full documentation service hasn't been
+proven against Azforge yet.
 
-### Before you use it
-
-- The built-in logins are public. Keep the port on `127.0.0.1` and don't put real
-  code or credentials in it.
-- No pull requests, statuses, webhooks, SSH or Git LFS. `az devops` and
-  `az repos` don't work.
-- The Windows and macOS builds aren't code-signed. A company-managed Windows PC
-  may block `azforge.exe` with "Access is denied". Use the container there.
+The [quick start](https://github.com/monk-eee/azforge/blob/v0.1.0/README.md)
+shows how to clone, push and read a file back. Choose the Linux container
+or a native download for Linux, macOS or Windows. Native builds need Git.
+Linux needs glibc 2.35 or newer. The macOS and Windows binaries aren't
+code-signed; a managed device may block them.

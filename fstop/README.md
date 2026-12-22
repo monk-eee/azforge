@@ -7,10 +7,11 @@ follow these steps in your own pack.
 ## Bring your own repositories
 
 Put the TOML file and synthetic inputs in the image, not in `configEnv`
-or the exported pack. Set `AZFORGE_IMAGE` to the provider image pinned
-by digest. From the checkout:
+or the exported pack. On Linux x86-64, use Docker and Python 3.12 or newer.
+From a clean checkout:
 
 ```sh
+export AZFORGE_IMAGE=ghcr.io/monk-eee/azforge:0.1.0
 docker build --build-arg AZFORGE_IMAGE="$AZFORGE_IMAGE" \
   -t azforge:garden examples/garden
 python3 scripts/image-smoke.py azforge:garden --platform linux/amd64 --garden image
@@ -32,12 +33,14 @@ in both grants.
 Put the settings in a derived image because FSTOP's `configEnv` accepts
 short names, not URLs, file paths or permission lists.
 
-Start with this Dockerfile. Replace `<published digest>` with the Azforge
-image digest. The example uses a test tenant with a writer and a reader
-for the `site` project. Use the IDs from your Azguard test directory.
+Start with this Dockerfile. Set the `AZFORGE_IMAGE` build argument to
+the Azforge image pinned by digest when you stage your pack. The example
+uses a test tenant with a writer and a reader for the `site` project.
+Use the IDs from your Azguard test directory.
 
 ```dockerfile
-FROM ghcr.io/monk-eee/azforge@sha256:<published digest>
+ARG AZFORGE_IMAGE
+FROM ${AZFORGE_IMAGE}
 ENV AZFORGE_PORT=443 \
     AZFORGE_DATA_DIR=/data \
     AZFORGE_TLS_GENERATE=true \
@@ -102,13 +105,18 @@ retry. Once Azguard is ready, restart Azforge.
 
 ## 5. Check the pack
 
-From the parent of your exported `fstop` and `smokey` directories, run:
+With FSTOP and Smokey on `PATH`, export `pack.yaml`, `components` and
+`cases` into a clean `fstop` directory. Copy `smokey` beside it. From
+their parent, run:
 
 ```sh
 fstop pack check fstop --json
 ```
 
-Check the generated Compose file too. Azforge should wait for `identity`
+This checks the source only. `lock.present: false` means you still need
+to stage pins for `azforge-image` and `smokey-image`. It doesn't start
+containers or prove readiness. After staging, check the generated Compose
+file too. Azforge should wait for `identity`
 to be healthy. The default HTTP check doesn't verify the signing keys or
 mount the certificate for you.
 
