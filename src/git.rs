@@ -33,6 +33,7 @@ pub struct Repo {
     transfers: Arc<RwLock<()>>,
     uploads: Arc<RwLock<()>>,
     abandoned: Arc<std::sync::atomic::AtomicBool>,
+    indexing: Arc<tokio::sync::Mutex<()>>,
     background_stop: azuniverse_runtime::Shutdown,
     pub(crate) history: Arc<crate::browse::History>,
 }
@@ -215,8 +216,10 @@ async fn open(
         )));
     }
     let path = dir.clone();
-    let objects = exec::spawn_blocking(move || {
+    let (objects, indexed) = exec::spawn_blocking(move || {
+        let indexed = has_path_index(&path);
         gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+            .map(|objects| (objects, indexed))
     })
     .await
     .map_err(io::Error::other)?
@@ -231,8 +234,9 @@ async fn open(
         transfers: Arc::default(),
         uploads: Arc::default(),
         abandoned: Arc::default(),
+        indexing: Arc::default(),
         background_stop: azuniverse_runtime::Shutdown::new(),
-        history: Arc::default(),
+        history: Arc::new(crate::browse::History::new(indexed)),
     })
 }
 
@@ -288,6 +292,25 @@ async fn publish_waits_for_a_brief_handle_but_not_a_permanent_one() {
         .unwrap()
         .unwrap_err();
     assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+}
+
+// Git writes one index with one thread, so each takes about one core.
+// Leave the rest to requests when many repositories need an index.
+static INDEX_CORES: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new((*crate::CPUS / 2).max(1)));
+
+fn has_path_index(dir: &Path) -> bool {
+    use std::io::Read;
+    let info = dir.join("objects/info");
+    if info.join("commit-graphs/commit-graph-chain").is_file() {
+        return true;
+    }
+    // The file starts with a short table naming its sections.
+    let mut head = Vec::new();
+    std::fs::File::open(info.join("commit-graph"))
+        .and_then(|file| file.take(256).read_to_end(&mut head))
+        .is_ok()
+        && head.windows(4).any(|name| name == b"BIDX")
 }
 
 async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
@@ -599,7 +622,6 @@ impl Repo {
         let guard = tokio::sync::OwnedRwLockWriteGuard::downgrade(exclusive);
         let repo = self.clone();
         drop(exec::spawn(async move {
-            let _guard = guard;
             let result = async {
                 // A ref walk opens packed-refs before the loose files. Don't
                 // let pack-refs remove a loose file halfway through that walk.
@@ -614,31 +636,52 @@ impl Repo {
             if result.is_err() {
                 eprintln!("Git maintenance failed for {}", repo.id);
             }
+            // A push that couldn't schedule its own index did so because of
+            // this guard. Release it first, so that push is seen here.
+            drop(guard);
+            repo.index_paths();
         }));
     }
 
-    pub(crate) async fn index_paths(&self) {
-        // Commit-graph writes never edit refs. They mustn't delay ref-lock
-        // recovery or queue later pushes behind a long history scan.
-        let guard = self.transfers.clone().read_owned().await;
+    // Index which files each commit changed, so path searches skip the rest.
+    // Commit-graph writes never edit refs. They mustn't delay ref-lock
+    // recovery or queue later pushes behind a long history scan.
+    pub(crate) fn index_paths(&self) {
         let repo = self.clone();
         drop(exec::spawn(async move {
-            let _guard = guard;
-            if repo
-                .maintenance(&[
-                    "commit-graph",
-                    "write",
-                    "--reachable",
-                    "--split",
-                    "--changed-paths",
-                ])
-                .await
-                .is_err()
-            {
-                repo.history.changed();
-                eprintln!("Git path indexing failed for {}", repo.id);
+            let _guard = repo.transfers.clone().read_owned().await;
+            // Whoever holds the turn looks again after releasing it, so a
+            // push that arrives meanwhile isn't missed.
+            while repo.history.needs_graph() {
+                let Ok(_turn) = repo.indexing.try_lock() else {
+                    return;
+                };
+                let _core = tokio::select! {
+                    biased;
+                    () = repo.background_stop.wait() => return,
+                    core = INDEX_CORES.acquire() => core,
+                };
+                if repo.history.take_needs_graph() && repo.write_index().await.is_err() {
+                    repo.history.changed();
+                    eprintln!("Git path indexing failed for {}", repo.id);
+                    return;
+                }
             }
         }));
+    }
+
+    async fn write_index(&self) -> io::Result<()> {
+        let dir = self.dir.clone();
+        let indexed = exec::spawn_blocking(move || has_path_index(&dir))
+            .await
+            .map_err(io::Error::other)?;
+        let mut args = vec!["commit-graph", "write", "--reachable", "--changed-paths"];
+        // A split write only adds new commits. It never adds paths to a
+        // graph written without them, which Git's own cleanup can leave.
+        if indexed {
+            args.push("--split");
+        }
+        self.maintenance(&args).await
     }
 
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
@@ -663,8 +706,12 @@ impl Repo {
         });
         response_body(rx, task, Vec::new()).await
     }
-    pub async fn drain_push(&self) {
+    pub fn stop_background(&self) {
         self.background_stop.trigger();
+    }
+
+    pub async fn drain_push(&self) {
+        self.stop_background();
         drop(self.transfers.write().await);
         drop(self.push.write().await);
     }

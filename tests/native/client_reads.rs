@@ -199,17 +199,17 @@ fn history_matches_whole_identities_not_suffixes_or_patterns() {
 }
 
 #[test]
-fn latest_file_lookahead_respects_filters_readds_and_merges() {
+fn latest_file_counts_respect_filters_readds_and_merges() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
     let token = app.token(json!({}));
     load(&dir.path().join("gh-docs"),b"commit refs/heads/drop\ncommitter Val <val@example.invalid> 1700000010 +0000\ndata 1\nx\nfrom refs/heads/main\nD README.md\n\ncommit refs/heads/readd\ncommitter Val <val@example.invalid> 1700000020 +0000\ndata 1\nx\nfrom refs/heads/drop\nM 100644 inline README.md\ndata 1\na\n\ncommit refs/heads/joined\ncommitter Kim <kim@example.invalid> 1700000030 +0000\ndata 1\nx\nfrom refs/heads/readd\nmerge refs/heads/preview\nM 100644 inline README.md\ndata 1\nb\n");
-    for (query, next) in [
-        ("main", false),
-        ("readd", true),
-        ("joined", true),
-        ("joined&author=kim%40example.invalid", false),
-        ("preview&since=2023-11-14T22:13:20.500Z", false),
+    for (query, count) in [
+        ("main", 1),
+        ("readd", 3),
+        ("joined", 5),
+        ("joined&author=kim%40example.invalid", 1),
+        ("preview&since=2023-11-14T22:13:20.500Z", 1),
     ] {
         let response = app
             .http
@@ -224,8 +224,9 @@ fn latest_file_lookahead_respects_filters_readds_and_merges() {
             .headers()
             .get("link")
             .map_or("", |h| h.to_str().unwrap());
-        assert_eq!(link.contains("rel=\"next\""), next, "{query}");
-        assert!(!link.contains("rel=\"last\""));
+        assert_eq!(link.contains("rel=\"next\""), count > 1, "{query}");
+        let last = format!("page={count}>; rel=\"last\"");
+        assert_eq!(link.contains(&last), count > 1, "{query}: {link}");
         assert_eq!(
             response.json::<Value>().unwrap().as_array().unwrap().len(),
             1,
