@@ -53,14 +53,14 @@ def isolated_env(root):
     return env
 
 
-def request(env, url, token, body=None):
+def request(env, url, token, body=None, *, scheme="Bearer"):
     args = [
         "curl", "-q", "--noproxy", "*", "--silent", "--fail", "--max-time", "10",
         "--max-filesize", "1048576", "--header", "@-", "--write-out", "%{http_code}",
     ]
     if body is not None:
         args.extend(["--json", json.dumps(body)])
-    header = f"Authorization: Bearer {token}\n".encode()
+    header = f"Authorization: {scheme} {token}\n".encode()
     raw = run([*args, url], env, data=header)
     if raw[-3:] != (b"201" if body is not None else b"200"):
         raise RuntimeError("unexpected provider status")
@@ -84,7 +84,8 @@ def signed_app(env):
         public.unlink(missing_ok=True)
 
 
-def credentials(env, base, provider, app):
+def credentials(env, base, provider, app, *, clone_base=None):
+    clone_base = clone_base or base
     if provider == "github":
         installation = request(env, base + "/repos/octo/docs/installation", app)
         if installation["id"] != 42:
@@ -97,7 +98,7 @@ def credentials(env, base, provider, app):
             raise RuntimeError("missing installation expiry or write grant")
         token = issued["token"]
         remote = request(env, base + "/repos/octo/docs", token)["clone_url"]
-        if remote != base + "/octo/docs.git":
+        if remote != clone_base + "/octo/docs.git":
             raise RuntimeError("unexpected GitHub clone URL")
         return remote, token
 
@@ -108,7 +109,7 @@ def credentials(env, base, provider, app):
             raise RuntimeError("unexpected visible projects")
     repos = request(env, base + "/acme/site/_apis/git/repositories?api-version=7.0", token)
     urls = [repo["remoteUrl"] for repo in repos["value"] if repo["name"] == "docs"]
-    if urls != [base + "/acme/site/_git/docs"]:
+    if urls != [clone_base + "/acme/site/_git/docs"]:
         raise RuntimeError("unexpected Azure Repos clone URL")
     return urls[0], token
 
@@ -170,10 +171,89 @@ def git_client(env, token, checkout):
         GIT_CONFIG_KEY_1="http.followRedirects", GIT_CONFIG_VALUE_1="false",
         GIT_CONFIG_KEY_2="core.autocrlf", GIT_CONFIG_VALUE_2="false",
     )
-    def git(*args, cwd=checkout):
-        return run(["git", *args], git_env, cwd=cwd)
+    def git(*args, cwd=checkout, data=b""):
+        return run(["git", *args], git_env, cwd=cwd, data=data)
 
     return git
+
+
+def history(git, count, *, branches):
+    # Fast-import creates distinct tips without starting a process per commit.
+    parent = git("rev-parse", "HEAD").decode().strip()
+    stream = bytearray()
+    for index in range(count):
+        branch = f"probe-{index}" if branches else "main"
+        stream.extend((
+            f"commit refs/heads/{branch}\nmark :{index + 1}\n"
+            f"committer Proof <test@example.invalid> {1700100000 + index} +0000\n"
+            f"data 4\ntip\nfrom {parent}\n\n"
+        ).encode())
+        parent = f":{index + 1}"
+    git("fast-import", "--quiet", data=bytes(stream) + b"done\n")
+
+
+def transport(root, env, base):
+    failures = []
+
+    def check(name, operation):
+        try:
+            operation()
+            print(name, "passed", flush=True)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            failures.append(name)
+            print(name, str(exc) if isinstance(exc, RuntimeError) else "timeout", flush=True)
+
+    for provider in ("github", "azure"):
+        remote, token = credentials(env, base, provider, "azforge-app")
+        if provider == "github":
+            def token_read():
+                info = request(env, base + "/repos/octo/docs", token, scheme="token")
+                if info["id"] != 101:
+                    raise RuntimeError("unexpected installation repository")
+            check("github token read", token_read)
+        writer = root / provider
+        observer = root / (provider + "-observer")
+        git = git_client(env, token, writer)
+        git("clone", remote, str(writer), cwd=root)
+        git("clone", remote, str(observer), cwd=root)
+        history(git_client(env, token, observer), 60, branches=False)
+        if git("rev-list", "--count", "origin/main..main", cwd=observer).strip() != b"60":
+            raise RuntimeError("expected 60 unpushed commits")
+        git("commit", "--allow-empty", "-m", "Advance main")
+        git("push", "origin", "HEAD:main")
+
+        def fetch():
+            git("fetch", "origin", cwd=observer)
+            if git("rev-parse", "origin/main", cwd=observer) != git("rev-parse", "HEAD"):
+                raise RuntimeError("fetch missed branch tip")
+
+        def many_refs():
+            history(git, 42, branches=True)
+            git("push", "origin", "refs/heads/probe-*:refs/heads/probe-*")
+            fresh = root / (provider + "-many")
+            git("clone", remote, str(fresh))
+            if git("rev-parse", "origin/probe-41", cwd=fresh) != git("rev-parse", "probe-41"):
+                raise RuntimeError("missing branch tip")
+
+        def large():
+            # Each request fits the 8 MiB upload limit; the resulting pack does not.
+            blobs = {}
+            for name in ("first.bin", "second.bin"):
+                blobs[name] = os.urandom(6 * 1024 * 1024)
+                (writer / name).write_bytes(blobs[name])
+                git("add", name)
+                git("commit", "-m", "Add synthetic binary payload")
+                git("push", "origin", "HEAD:main")
+            fresh = root / (provider + "-large")
+            git("clone", "--single-branch", "--branch", "main", remote, str(fresh))
+            if any((fresh / name).read_bytes() != blob for name, blob in blobs.items()):
+                raise RuntimeError("payload mismatch")
+
+        check(provider + " fetch with 60 local commits", fetch)
+        check(provider + " clone 42 branches", many_refs)
+        check(provider + " cumulative 12 MiB push and clone", large)
+    if failures:
+        raise RuntimeError(f"{len(failures)} transport checks failed")
 
 
 def read_back(root, env, base, receipt, phase, app):
@@ -339,6 +419,8 @@ def main():
     proof = commands.add_parser("verify", help="start a disposable fixture and verify both providers")
     proof.add_argument("--binary", type=Path, required=True)
     proof.add_argument("--signed-app", action="store_true", help="use an ephemeral RSA App via Node")
+    stress = commands.add_parser("transport", help="exercise large packs and compressed requests")
+    stress.add_argument("--binary", type=Path, required=True)
     push = commands.add_parser("push", help="update README.md on a running synthetic fixture")
     push.add_argument("--port", type=int, default=10070)
     push.add_argument("--provider", choices=("github", "azure"), required=True)
@@ -349,6 +431,10 @@ def main():
     root.mkdir(parents=True, mode=0o700)
     try:
         env = isolated_env(root)
+        if args.command == "transport":
+            with serve(root, env, args.binary.resolve(strict=True)) as base:
+                transport(root, env, base)
+            return
         if args.command == "verify" and args.signed_app:
             with signed_app(env) as (public, jwt):
                 result = verify(root, env, args.binary.resolve(strict=True), public, jwt)

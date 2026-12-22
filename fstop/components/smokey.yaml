@@ -1,6 +1,0 @@
-apiVersion: fstop.dev/v1
-kind: Component
-name: smokey
-driver: suite-job/v1
-image: ghcr.io/monk-eee/smokey:0.1.1
-dependsOn: [azforge]

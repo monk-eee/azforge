@@ -1,11 +1,11 @@
 apiVersion: fstop.dev/v1
 kind: Component
-name: azforge
-driver: service/v1
-image: localhost/azforge:0.1.0
-args: [serve]
-ports:
-  - name: git
-    containerPort: 10070
-    protocol: http
-    private: true
+id: azforge
+description: Synthetic GitHub and Azure Repos REST and Git endpoints.
+runtime:
+  adapter: container
+  artifact: azforge-image
+  readiness: {output: azforge, caseSet: ready, case: ready}
+publicOutputs: [azforge]
+provides:
+  azforge: {contract: http-ready-v1, port: 10070, path: /readyz}

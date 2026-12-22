@@ -86,24 +86,73 @@ stop the service, render a page, or assert browser behavior.
 
 ## Linux image
 
-Build on a Linux container builder with access to the pinned toolchain,
-Debian packages and locked crates. Run disconnected after building:
+The [Dockerfile](../Dockerfile) pins its Rust and Debian multi-platform
+indexes. The default `source` target compiles locked crates and keeps the
+binary's loopback defaults. The release `prebuilt` target copies
+`dist/linux/${TARGETARCH}/azforge` into Debian trixie (glibc 2.41) and
+starts `serve --bind 0.0.0.0` **inside the container**. Admin always stays
+on loopback. Use private networking only. Never publish admin or use host
+networking. If a host client needs data access, publish **only**
+`-p 127.0.0.1:10070:10070` on an unused port with the prebuilt image.
 
 ```sh
-docker build -t localhost/azforge:0.1.0 .
-docker run -d --rm --network none --name azforge-check localhost/azforge:0.1.0
-docker inspect --format '{{.State.Health.Status}}' azforge-check
-docker exec azforge-check git --version
-docker stop azforge-check
+docker build --target source -t azforge-proof-source:0.1.0 .
+python3 scripts/image-smoke.py azforge-proof-source:0.1.0 --platform linux/amd64
 ```
 
-Wait for `healthy` before accepting startup. The image runs non-root,
-includes native Git and probes admin on container loopback. No host port,
-volume or external dependency is needed at runtime. Each instance gets a new
-seed. `serve --bind 127.0.0.1` is the default; port publishing alone won't
-reach it. The bind option affects only Git and REST, never admin.
-See the [provider handoff](../fstop/README.md) for managed networking and
-staging gates.
+The [release smoke](../scripts/image-smoke.py) accepts a locally loaded
+image, `--engine docker` or `--engine podman`, `--platform linux/amd64`
+or `linux/arm64`, and `--version 0.1.0`. With Podman, build with
+`--format docker` to retain the health check. The smoke requires the exact
+version, `healthy`, non-root execution, a read-only root filesystem, a
+successful `/readyz`, and the expected Git commit and heading with
+`--network none`. It pushes 42 distinct synthetic branch tips and checks
+the last tip in a fresh clone. It removes only its unique test containers.
+
+## Transport regression checks
+
+```sh
+uv run --offline --no-project python scripts/proof.py transport --binary target/debug/azforge
+```
+
+Use this command only with a disposable local build. On both providers it
+tests a fetch with 60 unpushed local commits after a remote change, a fresh
+clone after pushing 42 distinct branch tips, and a single-branch clone with
+12 MiB of incompressible files accumulated in **two 6 MiB pushes**. A single
+upload larger than the 8 MiB request limit is not supported. It also checks
+`Authorization: token` with a synthetic GitHub installation grant.
+
+### Private DNS and TLS fixture
+
+Run the following topology only inside a disposable `--internal` network
+with no external route. Do not change host DNS, host trust or client
+verification settings.
+
+1. Start two prebuilt instances with `serve --bind 0.0.0.0 --public-url URL`.
+   Use private aliases `azforge-proof-github` and `azforge-proof-azure`,
+   with URLs `https://github.com` and `https://dev.azure.com` respectively.
+   Each instance advertises one public origin; the API and Git listeners
+   still share its own repository store.
+2. In a container with Python 3 and OpenSSL 3, run
+   [tls-fixture.py](../scripts/tls-fixture.py) with writable memory at
+   `/proof`. Assign network aliases `api.github.com`, `github.com` and
+   `dev.azure.com` to that container only. The fixture creates a one-day CA,
+   routes only to the two private backends and removes the signing keys
+   after loading them. It is for small synthetic requests, not a general proxy.
+3. Copy only `/proof/ca.pem` into the same path in a fresh client container
+   with Git, curl, gh and Python. Place `proof.py` beside
+   [container-client.py](../scripts/container-client.py) and run
+   `python3 container-client.py tls`. It first requires external TCP to
+   `1.1.1.1:443` to fail with `ENETUNREACH` and curl to reject the untrusted
+   server. Only then does it configure process-local CA paths. Git uses the
+   exact clone URLs returned by provider discovery, not URL substitutions.
+4. For offline persistence, use `container-client.py local` instead in a
+   container sharing the `--network none` service's network namespace.
+   Mount a fresh volume writable by UID 65534 at `/data` and pass
+   `serve --data-dir /data`. Restart the service and repeat with a new
+   observer sharing its new namespace. Retain only `github.commit` and
+   `azure.commit` in the observer's `/proof` between runs. Dispose of all
+   proof containers, the volume and network after verification.
 
 ## Observed matrix — 2026-12-22
 
@@ -133,10 +182,10 @@ README bytes recovered through REST and fresh Git clones on both starts.
 | Azure Repos | Both project-list forms, repository discovery, writer Git, commits and items reads, and local preview passed. No Entra sign-in. |
 | Browser handoff | Both `push` commands passed. The admin explorer file API returned the exact heading at the reported commit. This is not a browser test. |
 | Startup | On both starts, private health returned `status: ok`. Anonymous curl requests for both Smokey paths returned `401`, `application/json` and `message: Unauthorized`. This tests wire behavior, not Smokey execution or schema validation. |
-| Linux and provider pack | Not run: no container engine, trusted FSTOP or Smokey CLI, staged image digests or approved network mapping. Component schema and runner topology still need operator validation. |
-| Downstream | No private worker, application configuration or build service used. No approved loopback binding for GitHub CLI or Azure CLI provider commands was established; no provider login attempted. Private DNS, trusted TLS, independently blocked egress and actual downstream rendering remain unverified. |
-
-The native proof used only loopback HTTP and offline tooling. That is not a
-network-isolation attestation. Track E remains open for a consumer-owned run
-on an isolated network with unchanged downstream clients and a matching
-rendered commit. Keep private application inputs outside this repository.
+| Linux packaging | Podman 6.2.1, Linux amd64, product `0800195`: the prebuilt release smoke passed as `65534:65534`. With no external network and a read-only root, fresh clones recovered GitHub `e10b676bcbf1e45dd977b6d29b373f48b860e8a2` and Azure `50d3385784bcc0aa0916be00b5d88b9928887278` plus the pushed bytes after a named-volume restart. No arm64 result claimed. |
+| Smokey and FSTOP | Smokey 0.1.1 passed check, lint with warnings denied, list (three cases) and shuffled `local` run against `0800195`. FSTOP checked the exported pack, staged real local manifests and composed an isolated plan. See [handoff and validation limits](../fstop/README.md). |
+| Before transport fixes | On `5b80bba`, Git 2.47.3 failed the 42-branch clone, 60-local-commit fetch and cumulative 12 MiB clone on **both** providers. The installation token scheme failed, gh 2.46.0 returned HTTP 401 and both discovered URLs were HTTP loopback behind TLS. |
+| After transport fixes | All seven `transport` checks passed on Linux `0800195` with Git 2.47.3 and on the updated Windows debug build with Git 2.56.1.windows.2. Both use the default synthetic fixture. |
+| DNS and TLS | Linux `0800195`, Git 2.47.3, curl 8.14.1 and gh 2.46.0: all three provider hosts resolved privately, TCP to `1.1.1.1:443` returned `ENETUNREACH`, and curl exited 60 without the fixture CA. With the CA, `gh api repos/octo/docs` returned ID 101. Native clones from unchanged HTTPS discovery URLs recovered GitHub `3800cd4a076545b084b5f452baf7e4760e175015` and Azure `4c86f340dd6f6203aaad9a24b0e3f02a4e09b07a` after push. |
+| Azure CLI unsupported | Debian Azure CLI 2.74.0 with `azure-devops` 1.0.11 reached the trusted private TLS endpoint. `az devops project list` and `az repos list --project site` with `--organization https://dev.azure.com/acme --detect false` both exited 1 with HTTP 405. Successful Git and REST reads do not establish CLI compatibility. |
+| Downstream | No private application, worker or build service ran. A synthetic checkout and local preview are not downstream production authentication or build evidence. |

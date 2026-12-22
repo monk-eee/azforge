@@ -1,10 +1,14 @@
 apiVersion: fstop.dev/v1
 kind: Pack
-name: azforge
-version: 0.1.0
+id: azforge
+version: "0.1.0"
+requires: [http-cases/v1, suite-job/v1]
+artifactLock: artifacts.lock.yaml
 components:
   - components/azforge.yaml
-  - components/smokey.yaml
+  - components/startup-smoke.yaml
+caseSets:
+  - cases/ready.yaml
 smokey:
   suite: ../smokey/suite.yaml
   profile: local

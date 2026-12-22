@@ -17,6 +17,10 @@ profiles:
       teardown: true
       clean: false
 scenarios:
+  - id: ready
+    tags: [smoke, quick-probe]
+    http: { endpoint: azforge, path: /readyz, follow_redirects: false }
+    expect: { status: 200, body_matches: "^$", max_latency_ms: 2000 }
   - id: require-provider-credentials
     tags: [smoke, quick-probe]
     matrix:
@@ -29,5 +33,6 @@ scenarios:
       follow_redirects: false
     expect:
       status: 401
+      max_latency_ms: 2000
       content_type: application/json
       json_equals: { "$.message": Unauthorized }

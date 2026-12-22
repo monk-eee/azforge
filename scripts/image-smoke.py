@@ -45,6 +45,14 @@ export GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false
 git clone --quiet --branch main http://127.0.0.1:10070/acme/site/_git/docs /proof/site
 test "$(git -C /proof/site rev-parse HEAD)" = 9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89
 test "$(cat /proof/site/README.md)" = '# Azforge'
+cd /proof/site
+for i in $(seq 1 42); do
+  printf 'commit refs/heads/probe-%s\ncommitter Fixture <test@example.invalid> 17001000%02d +0000\ndata 4\ntip\nfrom refs/heads/main\n\n' "$i" "$i"
+done | git fast-import --quiet
+export GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'fixture:azforge-writer' | base64)"
+git push --quiet origin 'refs/heads/probe-*:refs/heads/probe-*'
+git clone --quiet "$(git remote get-url origin)" /proof/fresh
+test "$(git -C /proof/fresh rev-parse origin/probe-42)" = "$(git rev-parse probe-42)"
 """)
         print(f"{version} {args.platform}: healthy, non-root, isolated Git clone passed")
     finally:

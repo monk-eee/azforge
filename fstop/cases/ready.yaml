@@ -1,0 +1,12 @@
+apiVersion: fstop.dev/v1
+kind: CaseSet
+id: ready
+contract: http-cases/v1
+compareHeaders: [content-type]
+cases:
+  - id: ready
+    method: GET
+    path: /readyz
+    expect:
+      status: 200
+      body: empty
