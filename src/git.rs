@@ -81,6 +81,7 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     }
     let file = fs::File::open(path)?;
     file.try_lock()?;
+    crate::import::recover(root)?;
     Ok(file)
 }
 
@@ -119,6 +120,7 @@ async fn open(
         })
         .await
         .map_err(io::Error::other)??;
+        fs::write(staging.path().join("azforge-pending"), b"import-1").await?;
         run(
             staging.path(),
             &[
@@ -133,9 +135,30 @@ async fn open(
         if definition.sample {
             run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
         }
+        if let Some(crate::import::Source::Folder(path)) = &definition.source {
+            let (mut git, mut input, output) = spawn(
+                staging.path(),
+                &[
+                    "-c",
+                    "core.bigFileThreshold=1m",
+                    "fast-import",
+                    "--quiet",
+                    "--done",
+                ],
+                Some(&store_lock),
+                false,
+            )?;
+            drop(output);
+            crate::import::folder(path, &definition.default_branch, &mut input).await?;
+            drop(input);
+            if !git.0.wait().await?.success() {
+                return Err(io::Error::other("folder import failed"));
+            }
+        }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
         fs::rename(staging.path(), &dir).await?;
         let _ = staging.keep();
+        fs::remove_file(dir.join("azforge-pending")).await?;
     }
     let marker = dir.join("azforge-fixture");
     if !fs::symlink_metadata(&dir).await?.is_dir()

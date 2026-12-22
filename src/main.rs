@@ -9,6 +9,7 @@ mod config;
 mod directory;
 mod git;
 mod identity;
+mod import;
 mod objects;
 mod pages;
 mod transport;
@@ -33,6 +34,8 @@ enum Cli {
         /// TOML repository list; replaces the four samples
         #[arg(long)]
         config: Option<PathBuf>,
+        #[command(flatten)]
+        import: config::Import,
         #[arg(long, default_value_t = 10070)]
         port: u16,
         #[arg(long, default_value_t = 10071)]
@@ -82,7 +85,10 @@ fn cli() -> Cli {
             }
             let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
                 || key.starts_with("AZFORGE_GITHUB_APP_")
-                || key == "AZFORGE_CONFIG";
+                || matches!(
+                    key.as_ref(),
+                    "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER"
+                );
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
             {
@@ -255,6 +261,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         github_app_issuer,
         mut azure,
         config,
+        import,
         ..
     } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
@@ -263,8 +270,9 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
+    let store = root.clone();
     let definitions =
-        azuniverse_runtime::exec::spawn_blocking(move || config::load(config.as_deref()))
+        azuniverse_runtime::exec::spawn_blocking(move || import.load(config.as_deref(), &store))
             .await
             .map_err(io::Error::other)??;
     let directory = directory::Directory::index(&definitions)?;

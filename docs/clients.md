@@ -26,6 +26,22 @@ rules and adds missing repositories without replacing pushes. Removing a
 name hides it, not its data. Add it back with the original default branch
 to reopen it.
 
+### Start with a folder
+
+Add `folder = "pages"` beside `name` to make one commit from that folder.
+Paths in TOML are relative to the file, not your shell. Or skip TOML:
+
+```sh
+azforge serve --import github:fern/guide --folder ./pages --data-dir ./demo
+```
+
+This creates installation `42`. Use `azure:garden/web/guide` instead for
+Azure's sample reader and writer. Use a separate folder of synthetic files:
+Azforge skips `.git` but includes ignored and untracked files. It reads
+regular files as bytes, without running filters, following links or writing
+to the source. Keep the input still while importing. A failed import won't
+serve an incomplete repository. Fix the input and start again.
+
 ## Starting the server
 
 Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults

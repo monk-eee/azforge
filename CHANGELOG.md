@@ -2,6 +2,9 @@
 
 ## 0.1.0
 
+- Start a repository from a local folder. The first run makes a snapshot;
+  later runs keep your pushes.
+
 - Use `--config` to choose GitHub owners, installations and repositories
   or Azure organizations, projects and repositories.
 

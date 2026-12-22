@@ -51,6 +51,15 @@ You now have two empty repositories: `/fern/guide.git` and
 history. A typo won't create a repository. Leave out `--config` to use
 the four samples. See [access and restarts](docs/clients.md#your-own-repositories).
 
+To start with the files in a local test folder instead of an empty repository:
+
+```sh
+azforge serve --import azure:garden/web/guide --folder ./pages --data-dir ./demo
+```
+
+Use a fresh data directory the first time. On restart your pushes take
+precedence, even if `pages` has changed.
+
 ## Boundaries
 
 Only use synthetic data on an isolated machine or network. The fixtures

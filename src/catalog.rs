@@ -15,6 +15,7 @@ pub struct Definition {
     pub sample_logins: bool,
     pub sample: bool,
     pub default_branch: String,
+    pub source: Option<crate::import::Source>,
 }
 
 impl Definition {
@@ -58,6 +59,7 @@ pub fn samples() -> Vec<Definition> {
         sample_logins: project != Some("private"),
         sample: true,
         default_branch: "main".into(),
+        source: None,
     })
     .collect()
 }
