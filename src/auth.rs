@@ -75,8 +75,16 @@ pub async fn load(
         Ok(meta) if meta.is_file() => {
             let path = current.clone();
             azuniverse_runtime::exec::spawn_blocking(move || {
-                let input = std::io::BufReader::new(std::fs::File::open(path)?);
-                serde_json::from_reader(input).map_err(std::io::Error::other)
+                let file = std::fs::File::open(&path)
+                    .map_err(|e| std::io::Error::other(format!("cannot open {}: {e}", path.display())))?;
+                serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| {
+                    std::io::Error::other(format!(
+                        "cannot read installation grants from {} at line {}, column {}. \
+                         Restore the grant files from a backup, or move both .azforge-grants \
+                         and .azforge-grants.next aside and issue new tokens. Repository data is separate.",
+                        path.display(), e.line(), e.column()
+                    ))
+                })
             })
             .await
             .map_err(std::io::Error::other)??
@@ -98,7 +106,8 @@ pub async fn load(
     if tokens.grants.len() != before || current != path {
         let path = path.to_owned();
         return azuniverse_runtime::exec::spawn_blocking(move || {
-            if let Err(e) = save(&path, &mut tokens) {
+            if let Err(e) = save(&path, &tokens) {
+                tokens.dirty = true;
                 eprintln!("could not compact installation grant store: {e}");
             }
             Ok(tokens)
@@ -109,9 +118,11 @@ pub async fn load(
     Ok(tokens)
 }
 
-fn save(path: &std::path::Path, tokens: &mut Tokens) -> std::io::Result<()> {
+fn save(
+    path: &std::path::Path,
+    tokens: impl std::ops::Deref<Target = Tokens>,
+) -> std::io::Result<()> {
     use std::io::Write;
-    tokens.dirty = true;
     let mut tmp = tempfile::Builder::new()
         .prefix(".azforge-grants-tmp-")
         .tempfile_in(
@@ -121,6 +132,7 @@ fn save(path: &std::path::Path, tokens: &mut Tokens) -> std::io::Result<()> {
     {
         let mut out = std::io::BufWriter::new(&mut tmp);
         serde_json::to_writer(&mut out, &tokens.grants)?;
+        drop(tokens);
         out.flush()?;
     }
     tmp.as_file().sync_all()?;
@@ -128,7 +140,6 @@ fn save(path: &std::path::Path, tokens: &mut Tokens) -> std::io::Result<()> {
     // restart always uses this newer snapshot, never the stale one.
     let pending = path.with_extension("next");
     tmp.persist(&pending)?;
-    tokens.dirty = false;
     if let Err(e) = crate::git::publish_blocking(&pending, path) {
         eprintln!("installation grants committed to pending snapshot: {e}");
     }
@@ -143,68 +154,63 @@ pub async fn reap(app: &Forge, stop: azuniverse_runtime::Shutdown) -> std::io::R
             ()=stop.wait()=>return Ok(()),
             ()=tokio::time::sleep(interval)=>{}
         }
-        let mut tokens = app.tokens.clone().lock_owned().await;
+        let writer = app.token_writer.clone().lock_owned().await;
+        let mut tokens = app.tokens.clone().write_owned().await;
         let now = OffsetDateTime::from(app.clock.now()).unix_timestamp();
         if !tokens.dirty && !tokens.grants.values().any(|g| g.expires <= now) {
             continue;
         }
-        let path = app.token_file.clone();
-        let result = azuniverse_runtime::exec::spawn_blocking(move || {
-            tokens.grants.retain(|_, g| g.expires > now);
-            if let Some(path) = path {
-                save(&path, &mut tokens)?
-            }
-            Ok::<_, std::io::Error>(())
-        })
-        .await;
-        if !matches!(result, Ok(Ok(()))) {
+        tokens.grants.retain(|_, g| g.expires > now);
+        if persist(app, writer, tokens, None).await.is_err() {
             eprintln!("failed to persist installation grants; will retry");
         }
     }
 }
 
-// Keep the lock through replacement even if the requesting client leaves.
-// The file contains SHA-256 fingerprints, never bearer values.
-async fn update(app: &Forge, key: String, grant: Option<Grant>) -> Result<(), S> {
-    let mut tokens = app.tokens.clone().lock_owned().await;
-    let now = OffsetDateTime::from(app.clock.now()).unix_timestamp();
-    let path = app.token_file.clone();
-    let update = move || {
-        if grant.is_none() && !tokens.grants.get(&key).is_some_and(|g| g.expires > now) {
-            return Err(S::UNAUTHORIZED);
-        }
-        tokens.grants.retain(|_, g| g.expires > now);
-        let issuing = grant.is_some();
-        if let Some(grant) = grant {
-            tokens.grants.insert(key.clone(), grant);
-        } else {
-            tokens.grants.remove(&key).ok_or(S::UNAUTHORIZED)?;
-        }
-        if let Some(path) = path
-            && save(&path, &mut tokens).is_err()
-        {
-            if issuing {
-                tokens.grants.remove(&key);
-            } else {
-                eprintln!(
-                    "grant revoked in memory only; persistence failed, restart may restore it"
-                );
-            }
-            return Err(S::INTERNAL_SERVER_ERROR);
-        }
-        Ok(())
+// Only writers queue behind disk I/O. Authorizations share the read lock
+// during serialization; even that lock is released before sync and rename.
+async fn persist(
+    app: &Forge,
+    writer: tokio::sync::OwnedMutexGuard<()>,
+    mut tokens: tokio::sync::OwnedRwLockWriteGuard<Tokens>,
+    issued: Option<String>,
+) -> Result<(), S> {
+    tokens.dirty = false;
+    let Some(path) = app.token_file.clone() else {
+        return Ok(());
     };
-    if app.token_file.is_some() {
-        azuniverse_runtime::exec::spawn_blocking(update)
-            .await
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)?
-    } else {
-        update()
-    }
+    let state = app.tokens.clone();
+    let snapshot = tokens.downgrade();
+    azuniverse_runtime::exec::spawn_blocking(move || {
+        let _writer = writer;
+        save(&path, snapshot).map_err(|e| {
+            let mut state = state.blocking_write();
+            state.dirty = true;
+            if let Some(key) = issued {
+                state.grants.remove(&key);
+            }
+            eprintln!("could not save installation grants; revocations may not survive restart until retry: {e}");
+            S::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await
+    .map_err(|_| S::INTERNAL_SERVER_ERROR)?
 }
 
 pub async fn revoke(app: &Forge, token: &str) -> Result<(), S> {
-    update(app, crate::pages::fingerprint(token.as_bytes()), None).await
+    let key = crate::pages::fingerprint(token.as_bytes());
+    {
+        let mut tokens = app.tokens.write().await;
+        let grant = tokens.grants.remove(&key).ok_or(S::UNAUTHORIZED)?;
+        if grant.expires <= OffsetDateTime::from(app.clock.now()).unix_timestamp() {
+            return Err(S::UNAUTHORIZED);
+        }
+        // A cancelled request must still be picked up by the expiry sweep.
+        tokens.dirty = true;
+    }
+    let writer = app.token_writer.clone().lock_owned().await;
+    let tokens = app.tokens.clone().write_owned().await;
+    persist(app, writer, tokens, None).await
 }
 
 pub fn credential(headers: &HeaderMap, installation_route: bool) -> Result<String, S> {
@@ -251,7 +257,7 @@ pub async fn installation(
     token: &str,
     repo: Option<u64>,
 ) -> Result<Option<Access>, S> {
-    let tokens = app.tokens.lock().await;
+    let tokens = app.tokens.read().await;
     let grant = tokens
         .grants
         .get(&crate::pages::fingerprint(token.as_bytes()))
@@ -462,6 +468,7 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
     if !allowed(&installed.permissions, &permissions) {
         return Err(S::UNPROCESSABLE_ENTITY);
     }
+    let writer = app.token_writer.clone().lock_owned().await;
     let now = OffsetDateTime::from(app.clock.now());
     let token = uuid::Uuid::new_v4().to_string();
     let expires = (now + Duration::seconds(app.ttl.into()))
@@ -470,18 +477,19 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
     let expires_at = expires
         .format(&Rfc3339)
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-    update(
-        app,
-        crate::pages::fingerprint(token.as_bytes()),
-        Some(Grant {
+    let key = crate::pages::fingerprint(token.as_bytes());
+    let mut tokens = app.tokens.clone().write_owned().await;
+    tokens.grants.insert(
+        key.clone(),
+        Grant {
             repos,
             installation,
             issuer: identity(&app.app_keys, installation),
             permissions: permissions.clone(),
             expires: expires.unix_timestamp(),
-        }),
-    )
-    .await?;
+        },
+    );
+    persist(app, writer, tokens, Some(key)).await?;
     let grant = json!({
         "token":token, "expires_at":expires_at,
         "permissions":permissions
@@ -499,15 +507,12 @@ mod tests {
     use azuniverse_clock::TestClock;
     use std::sync::Arc;
 
-    #[tokio::test]
     #[allow(
         clippy::unwrap_used,
         reason = "Fixture setup failures should fail this test"
     )]
-    async fn cached_token_expires_at_exact_boundary() {
-        let root = tempfile::tempdir_in(".").unwrap();
-        let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
-        let app = Arc::new(Forge {
+    async fn fixture(root: &tempfile::TempDir, clock: Arc<TestClock>) -> Arc<Forge> {
+        Arc::new(Forge {
             stop: azuniverse_runtime::Shutdown::new(),
             identity: None,
             app_keys: Default::default(),
@@ -526,7 +531,41 @@ mod tests {
             .await
             .unwrap(),
             tokens: Default::default(),
-        });
+            token_writer: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+    async fn reads_and_revocation_do_not_wait_for_a_pending_save() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let app = fixture(&root, Arc::new(TestClock::frozen(std::time::UNIX_EPOCH))).await;
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            let grant = issue(&app, 42, b"{}").await.unwrap();
+            let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            tokens.push(data["token"].as_str().unwrap().to_owned());
+        }
+        let busy = app.token_writer.lock().await;
+        let revoke = revoke(&app, &tokens[0]);
+        tokio::pin!(revoke);
+        assert!(futures_util::poll!(&mut revoke).is_pending());
+        assert!(matches!(
+            installation(&app, &tokens[0], None).await,
+            Err(S::UNAUTHORIZED)
+        ));
+        assert!(installation(&app, &tokens[1], None).await.is_ok());
+        drop(busy);
+        revoke.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+    async fn cached_token_expires_at_exact_boundary() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
+        let app = fixture(&root, clock.clone()).await;
         let grant = issue(&app, 42, br#"{"repositories":["docs"]}"#)
             .await
             .unwrap();

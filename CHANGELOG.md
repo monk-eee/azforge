@@ -20,6 +20,8 @@ fixtures over Git Smart HTTP. Use it with synthetic data only.
 - Request scoped GitHub installation tokens with a fixture identity or
   signed RS256 App JWT. Azure service principals have separate project
   membership and repository permissions.
+- Keep GitHub reads available during grant-file replacement and name
+  damaged grant files with recovery instructions at startup.
 - Run standalone or register with Azuniverse, including after a host restart.
 - Accept compressed Git negotiations and stream clone and fetch responses
   across multiple pushes. Single-member gzip requests are limited to 8 MiB
