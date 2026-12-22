@@ -22,6 +22,49 @@ fn clone_into(server: &Server, dir: &Path, name: &str) -> String {
 }
 
 #[test]
+fn folder_import_with_linked_disposable_store() {
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let root = temp.path();
+    let source = root.join("pages");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("page"), "fern").unwrap();
+    fs::create_dir(root.join("temp")).unwrap();
+    let link = root.join("linked");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("temp", &link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(root)
+            .args(["/d", "/c", "mklink", "/J", "linked", "temp"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut cmd = Server::command();
+    cmd.env("TMPDIR", &link)
+        .env("TMP", &link)
+        .env("TEMP", &link)
+        .args([
+            "--port",
+            "0",
+            "--admin-port",
+            "0",
+            "--shutdown-on-stdin-eof",
+            "--import",
+            "azure:garden/web/guide",
+            "--folder",
+        ])
+        .arg(&source);
+    let app = Server::launch(cmd);
+    clone_into(&app, root, "copy");
+    assert_eq!(fs::read_to_string(root.join("copy/page")).unwrap(), "fern");
+    drop(app);
+    assert!(fs::read_dir(root.join("temp")).unwrap().next().is_none());
+}
+
+#[test]
 fn folder_snapshot_is_reproducible_and_never_replaces_a_push() {
     let temp = tempfile::tempdir_in(".").unwrap();
     let root = temp.path();
