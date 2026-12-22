@@ -34,6 +34,9 @@ enum Phase {
 #[derive(Clone)]
 pub struct Publication(watch::Sender<Phase>);
 
+#[derive(Clone)]
+pub struct TlsName(pub Option<std::sync::Arc<str>>);
+
 impl Publication {
     pub fn reset(&self) {
         self.0.send_replace(Phase::Idle);
@@ -104,7 +107,8 @@ pub async fn serve(
                             result = handshake => result,
                         };
                         if let Ok(Ok(stream)) = result {
-                            connection(stream, router, stopping).await;
+                            let name = TlsName(stream.get_ref().1.server_name().map(Into::into));
+                            connection(stream, router.layer(axum::Extension(name)), stopping).await;
                         }
                     } else {
                         connection(stream, router, stopping).await;

@@ -8,6 +8,39 @@ use std::{
 };
 use tokio_rustls::TlsAcceptor;
 
+pub fn check_host(
+    app: &crate::Forge,
+    name: &crate::transport::TlsName,
+    host: &str,
+    azure: bool,
+) -> Result<(), axum::http::StatusCode> {
+    let matches_origin = |url: &str| {
+        url.split_once("://")
+            .and_then(|(_, address)| address.parse::<axum::http::uri::Authority>().ok())
+            .is_some_and(|s| s.host().trim_end_matches('.').eq_ignore_ascii_case(host))
+    };
+    let wrong_provider = match host {
+        "github.com" | "api.github.com" => azure,
+        "dev.azure.com" => !azure,
+        _ if host.ends_with(".visualstudio.com") => !azure,
+        _ => {
+            let gh = matches_origin(&app.github_public_url)
+                || matches_origin(&app.github_api_public_url);
+            let az = matches_origin(&app.azure_public_url);
+            gh != az && az != azure
+        }
+    };
+    if wrong_provider
+        || name
+            .0
+            .as_deref()
+            .is_some_and(|s| !s.trim_end_matches('.').eq_ignore_ascii_case(host))
+    {
+        return Err(axum::http::StatusCode::MISDIRECTED_REQUEST);
+    }
+    Ok(())
+}
+
 #[derive(clap::Args)]
 #[group(id = "tls")]
 pub struct Options {

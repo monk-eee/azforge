@@ -53,6 +53,44 @@ fn https_for_multiple_hosts_with_plain_loopback_admin() {
         }
     }
     let token = server.token(json!({}));
+    for (host, path, credential) in [
+        (
+            "api.github.com",
+            "/acme/site/_apis/git/repositories/docs?api-version=7.0",
+            "azforge-reader",
+        ),
+        (
+            "GITHUB.com.:443",
+            "/acme/site/_git/docs/info/refs?service=git-upload-pack",
+            "azforge-reader",
+        ),
+        ("dev.azure.com", "/repos/octo/docs", &token),
+        (
+            "acme.visualstudio.com",
+            "/octo/docs.git/info/refs?service=git-upload-pack",
+            &token,
+        ),
+    ] {
+        let response = server
+            .http
+            .get(format!("{}{path}", server.git))
+            .header("host", host)
+            .bearer_auth(credential)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 421, "{host} {path}");
+    }
+    let mismatched = server
+        .http
+        .get(format!(
+            "{}/repos/octo/docs",
+            server.git.replace("127.0.0.1", "api.example.invalid")
+        ))
+        .header("host", "git.example.invalid")
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    assert_eq!(mismatched.status(), 421);
     let branches = server
         .http
         .get(format!(
@@ -96,6 +134,15 @@ fn https_direct_trust_survives_restart_and_refuses_different_names() {
     let cert = root.join("azforge-leaf.pem");
     let first = Server::with_args(root, None, None, &flags);
     let trust = fs::read(&cert).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(root.join("local-leaf.pem"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     drop(first);
     let mut second = Server::with_args(root, None, None, &flags);
     assert_eq!(fs::read(&cert).unwrap(), trust);

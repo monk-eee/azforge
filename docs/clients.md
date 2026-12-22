@@ -126,7 +126,7 @@ azforge serve --data-dir data --tls-generate --tls-export trust.pem \
 ```
 
 Use private DNS on an isolated network only. `localhost`, `127.0.0.1`
-and `::1` are included. Keep admin on plain HTTP loopback. The advertised
+and `::1` are included. Admin stays on plain HTTP loopback. The advertised
 addresses use HTTPS unless you override them. To supply a PEM chain and
 key instead, replace the TLS flags with `--tls-cert chain.pem --tls-key key.pem`
 (private key mode `0600` on Unix). Keep keys outside all import sources.
@@ -137,10 +137,26 @@ never overwritten. Without `--tls-export`, startup JSON reports `trust`
 inside the data directory (`azforge-ca.pem` or `azforge-leaf.pem`).
 Keep `--data-dir` to reuse trust across restarts.
 
+On HTTPS, `github.com` and `api.github.com` serve GitHub only.
+`dev.azure.com` and `<org>.visualstudio.com` serve Azure only; the
+legacy name must match the organization. Distinct advertised hosts follow
+their provider. A shared origin can serve both by path. DNS names in TLS
+and HTTP `Host` must agree. These checks do not replace authentication.
+
 If revocation checks require a reachable CRL or OCSP service for a local CA,
 add `--tls-self-signed` and trust the server certificate directly instead.
 Keep verification enabled; changing this certificate's names needs a new
 data directory and fresh export.
+
+The private `local-ca.pem` or `local-leaf.pem` bundle lives in the
+data directory, never in the separate export directory. On Unix the
+bundle is owner-only (`0600`); on Windows it inherits the directory ACL.
+Use a private directory restricted to the service account. Never mount it
+in clients. CA mode reuses its CA but issues a new server certificate on
+startup for the requested names, valid for at most 30 days. Direct trust
+reuses the same leaf. Both persisted identities last 3,650 days and an
+expired or invalid bundle stops startup. Rotate trust explicitly; no
+automatic renewal runs while serving.
 
 ## Environment-only containers
 
