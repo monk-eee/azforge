@@ -34,16 +34,6 @@ impl Github {
         Ok(Self { size, number, skip })
     }
 
-    pub fn slice(&self, mut rows: Vec<Value>) -> (Vec<Value>, bool) {
-        let more = rows.len() > self.skip as usize + self.size as usize;
-        let rows = rows
-            .drain(..)
-            .skip(self.skip as usize)
-            .take(self.size as usize)
-            .collect();
-        (rows, more)
-    }
-
     pub fn reply(&self, base: &str, q: &Params, value: Value, more: bool) -> Reply {
         let mut response = json_response(value)?;
         let mut links = Vec::new();
@@ -85,6 +75,26 @@ pub fn cursor(q: &Params, key: &str, snapshot: &str) -> Result<usize, S> {
     offset.parse().map_err(|_| S::BAD_REQUEST)
 }
 
+pub async fn ref_page(
+    repo: &crate::git::Repo,
+    prefix: &str,
+    q: &Params,
+    key: &str,
+    size: usize,
+) -> Result<(crate::objects::RefPage, usize), S> {
+    let start = q
+        .get(key)
+        .map(|s| {
+            s.split_once('.')
+                .and_then(|(_, n)| n.parse().ok())
+                .ok_or(S::BAD_REQUEST)
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let page = crate::objects::refs(repo, prefix, start, size).await?;
+    cursor(q, key, &page.snapshot)?;
+    Ok((page, start.checked_add(size).ok_or(S::BAD_REQUEST)?))
+}
 pub fn explorer(mut value: Value, snapshot: &str, next: Option<usize>) -> Reply {
     if let Some(n) = next {
         value["nextCursor"] = format!("{snapshot}.{n}").into();

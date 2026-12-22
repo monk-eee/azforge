@@ -1,7 +1,7 @@
 use crate::blob::{self, Format};
 use crate::{
     Forge, Reply,
-    api::{self, Params, json_response},
+    api::{Params, json_response},
     browse,
     git::Repo,
     identity,
@@ -120,11 +120,6 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
             let prefix = percent_encoding::percent_decode_str(&raw)
                 .decode_utf8()
                 .map_err(|_| S::BAD_REQUEST)?;
-            let rows = api::refs(
-                repo,
-                q.get("filter").map_or(prefix.as_ref(), String::as_str),
-            )
-            .await?;
             let top = q
                 .get("$top")
                 .map_or("1000", String::as_str)
@@ -132,14 +127,22 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .ok()
                 .filter(|n| (1..=1000).contains(n))
                 .ok_or(S::BAD_REQUEST)?;
-            let fingerprint = crate::pages::fingerprint(
-                &serde_json::to_vec(&rows).map_err(|_| S::INTERNAL_SERVER_ERROR)?,
-            );
-            let start = crate::pages::cursor(q, "continuationToken", &fingerprint)?;
-            let next = start.checked_add(top).ok_or(S::BAD_REQUEST)?;
-            let more = next < rows.len();
-            let mut response = list(rows.into_iter().skip(start).take(top).collect())?;
-            if more {
+            let (page, next) = crate::pages::ref_page(
+                repo,
+                q.get("filter").map_or(prefix.as_ref(), String::as_str),
+                q,
+                "continuationToken",
+                top,
+            )
+            .await?;
+            let mut response = list(
+                page.rows
+                    .into_iter()
+                    .map(|(name, sha)| json!({"name":name,"objectId":sha}))
+                    .collect(),
+            )?;
+            if page.more {
+                let fingerprint = page.snapshot;
                 response.headers_mut().insert(
                     "x-ms-continuationtoken",
                     format!("{fingerprint}.{next}")
@@ -180,15 +183,34 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .text(&["rev-parse", "--verify", &format!("{sha}^{{tree}}")])
                 .await?;
             let recursive = q.get("recursive").is_some_and(|v| v == "true");
-            let entries: Vec<_> = browse::tree(repo, tree.trim(), "", recursive)
-                .await?
+            let snapshot = crate::pages::fingerprint(format!("{tree}:{recursive}").as_bytes());
+            let start = crate::pages::cursor(q, "continuationToken", &snapshot)?;
+            let top = q
+                .get("$top")
+                .map_or("1000", String::as_str)
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=1000).contains(n))
+                .ok_or(S::BAD_REQUEST)?;
+            let (rows, more) = browse::tree(repo, tree.trim(), "", recursive, start, top).await?;
+            let entries: Vec<_> = rows
                 .into_iter()
                 .map(|v| {
                     json!({"relativePath":v["path"],"objectId":v["sha"],
                         "gitObjectType":v["type"],"mode":v["mode"]})
                 })
                 .collect();
-            json_response(json!({"objectId":tree.trim(),"treeEntries":entries}))
+            let mut response =
+                json_response(json!({"objectId":tree.trim(),"treeEntries":entries}))?;
+            if more {
+                response.headers_mut().insert(
+                    "x-ms-continuationtoken",
+                    format!("{snapshot}.{}", start + top)
+                        .parse()
+                        .map_err(|_| S::INTERNAL_SERVER_ERROR)?,
+                );
+            }
+            Ok(response)
         }
         ["commits"] => {
             if q.keys().any(|key| {

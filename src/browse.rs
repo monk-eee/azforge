@@ -18,8 +18,6 @@ pub async fn resolve(repo: &Repo, reference: &str) -> Result<String, S> {
     crate::objects::resolve(repo, reference, None).await
 }
 
-pub use crate::objects::refs;
-
 pub struct Commit {
     pub sha: String,
     pub subject: String,
@@ -85,13 +83,20 @@ pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> R
     crate::objects::object(repo, sha, path, kind).await
 }
 
-pub async fn tree(repo: &Repo, sha: &str, path: &str, recursive: bool) -> Result<Vec<Value>, S> {
+pub async fn tree(
+    repo: &Repo,
+    sha: &str,
+    path: &str,
+    recursive: bool,
+    skip: usize,
+    size: usize,
+) -> Result<(Vec<Value>, bool), S> {
     let root = if path.is_empty() {
         sha.into()
     } else {
         object(repo, sha, path, "tree").await?
     };
-    crate::objects::tree(repo, &root, path, recursive).await
+    crate::objects::tree(repo, &root, path, recursive, skip, size).await
 }
 
 fn summary(r: &Repo, app: &crate::Forge) -> Value {
@@ -138,20 +143,19 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
     let repo = app.repos.iter().find(|r| r.id == id).ok_or(S::NOT_FOUND)?;
     let Query(params) = Query::<Params>::try_from_uri(req.uri()).map_err(|_| S::BAD_REQUEST)?;
     if op == "refs" {
-        let (branches, tags) = refs(repo).await?;
-        let snapshot = pages::fingerprint(
-            &serde_json::to_vec(&(id, &branches, &tags)).map_err(|_| S::INTERNAL_SERVER_ERROR)?,
-        );
-        let start = pages::cursor(&params, "cursor", &snapshot)?;
-        let end = start.saturating_add(100);
-        let total = branches.len() + tags.len();
-        let range = |len| start.min(len)..end.min(len);
-        let tag_range = start.saturating_sub(branches.len()).min(tags.len())
-            ..end.saturating_sub(branches.len()).min(tags.len());
+        let (page, end) = pages::ref_page(repo, "", &params, "cursor", 100).await?;
+        let (mut branches, mut tags) = (Vec::new(), Vec::new());
+        for (name, sha) in page.rows {
+            if let Some(name) = name.strip_prefix("refs/heads/") {
+                branches.push(json!({"name":name,"sha":sha}));
+            } else if let Some(name) = name.strip_prefix("refs/tags/") {
+                tags.push(json!({"name":name,"sha":sha}));
+            }
+        }
         return pages::explorer(
-            json!({"branches":branches[range(branches.len())],"tags":tags[tag_range]}),
-            &snapshot,
-            (end < total).then_some(end),
+            json!({"branches":branches,"tags":tags}),
+            &page.snapshot,
+            page.more.then_some(end),
         );
     }
     let sha = params
@@ -181,12 +185,11 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
             pages::explorer(json!({"commits":rows}), &snapshot, next)
         }
         "tree" => {
-            let rows = tree(repo, &sha, path, false).await?;
-            let end = start.saturating_add(100).min(rows.len());
+            let (rows, more) = tree(repo, &sha, path, false, start, 100).await?;
             pages::explorer(
-                json!({"entries":rows[start.min(end)..end]}),
+                json!({"entries":rows}),
                 &snapshot,
-                (end < rows.len()).then_some(end),
+                more.then(|| start + 100),
             )
         }
         "file" => {

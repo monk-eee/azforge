@@ -468,7 +468,7 @@ fn clone_large_negotiation_with_small_post_buffer() {
     let first = app
         .http
         .get(format!(
-            "{}/acme/site/_apis/git/repositories/docs/refs?$top=1",
+            "{}/acme/site/_apis/git/repositories/docs/refs?api-version=7.1&$top=1",
             app.git
         ))
         .bearer_auth("azforge-reader")
@@ -479,7 +479,7 @@ fn clone_large_negotiation_with_small_post_buffer() {
         .unwrap()
         .to_owned();
     let next = app.get(
-        &format!("/acme/site/_apis/git/repositories/docs/refs?$top=1&continuationToken={cursor}"),
+        &format!("/acme/site/_apis/git/repositories/docs/refs?api-version=7.1&$top=1&continuationToken={cursor}"),
         "azforge-reader",
         200,
     );
@@ -489,7 +489,7 @@ fn clone_large_negotiation_with_small_post_buffer() {
     let more = app.admin(&format!("/explorer/repos/az-site/refs?cursor={cursor}"));
     assert_ne!(refs["branches"][0], more["branches"][0]);
     let main = app.get(
-        "/acme/site/_apis/git/repositories/docs/items?path=README.md&$format=json",
+        "/acme/site/_apis/git/repositories/docs/items?api-version=7.1&path=README.md&$format=json",
         "azforge-reader",
         200,
     );

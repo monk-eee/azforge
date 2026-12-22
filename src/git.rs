@@ -121,10 +121,12 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
         recover(&dir).await?;
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
         let path = dir.clone();
-        let objects = exec::spawn_blocking(move || gix::ThreadSafeRepository::open(path))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+        let objects = exec::spawn_blocking(move || {
+            gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
         repos.push(Repo {
             id,
             route,

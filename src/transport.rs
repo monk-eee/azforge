@@ -177,9 +177,7 @@ impl Input {
             forward_prefix(reader, &mut stdin).await?
         };
         authorize.await?;
-        if let Some(last) = tail {
-            stdin.write_u8(last).await.map_err(|_| S::BAD_REQUEST)?;
-        }
+        stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)?;
         Ok(())
     }
 }
@@ -194,23 +192,29 @@ async fn read(input: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> Result<us
 async fn forward_prefix(
     mut input: impl AsyncRead + Unpin,
     stdin: &mut tokio::process::ChildStdin,
-) -> Result<Option<u8>, S> {
+) -> Result<Vec<u8>, S> {
     // Git can publish refs as soon as the pack checksum or delete-only flush
-    // arrives. Withhold its final byte until HTTP framing and gzip CRC are valid.
-    let mut buf = vec![0; 32 * 1024];
-    let mut held = 0;
+    // arrives. Withhold the final pipe buffer until HTTP framing and gzip
+    // CRC are valid, so even a small receive-pack goes to Git in one write.
+    const PIPE: usize = 32 * 1024;
+    let mut buf = vec![0; 2 * PIPE];
+    let mut held = 0usize;
     loop {
-        let n = read(&mut input, &mut buf[held..]).await?;
+        let n = read(&mut input, &mut buf[held..held + PIPE]).await?;
         if n == 0 {
-            return Ok((held != 0).then_some(buf[0]));
+            buf.truncate(held);
+            return Ok(buf);
         }
-        let end = n + held - 1;
-        stdin
-            .write_all(&buf[..end])
-            .await
-            .map_err(|_| S::BAD_REQUEST)?;
-        buf[0] = buf[end];
-        held = 1;
+        held += n;
+        if held > PIPE {
+            let send = held - PIPE;
+            stdin
+                .write_all(&buf[..send])
+                .await
+                .map_err(|_| S::BAD_REQUEST)?;
+            buf.copy_within(send..held, 0);
+            held = PIPE;
+        }
     }
 }
 

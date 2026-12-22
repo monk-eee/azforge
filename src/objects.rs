@@ -69,23 +69,49 @@ pub async fn resolve(
     .await
 }
 
-pub async fn refs(repo: &Repo) -> Result<(Vec<Value>, Vec<Value>), S> {
-    repo.read(|db| {
-        let mut branches = Vec::new();
-        let mut tags = Vec::new();
+pub struct RefPage {
+    pub rows: Vec<(String, String)>,
+    pub snapshot: String,
+    pub more: bool,
+}
+
+pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Result<RefPage, S> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::digest::{Context, SHA256};
+    let prefix = format!("refs/{prefix}");
+    let id = repo.id;
+    repo.read(move |db| {
+        let mut rows = Vec::new();
+        let mut index = 0;
+        let mut hash = Context::new(&SHA256);
+        hash.update(id.as_bytes());
+        hash.update(prefix.as_bytes());
         let platform = db.references().map_err(invalid)?;
         for row in platform.all().map_err(invalid)? {
             let mut row = row.map_err(invalid)?;
             let name = row.name().as_bstr().to_string();
-            if let Some(name) = name.strip_prefix("refs/heads/") {
-                let oid = row.try_id().ok_or(S::UNPROCESSABLE_ENTITY)?;
-                branches.push(json!({"name":name,"sha":oid.to_string()}));
-            } else if let Some(name) = name.strip_prefix("refs/tags/") {
-                let oid = row.peel_to_id().map_err(invalid)?;
-                tags.push(json!({"name":name,"sha":oid.to_string()}));
+            let tag = name.starts_with("refs/tags/");
+            if !name.starts_with(&prefix) || !(tag || name.starts_with("refs/heads/")) {
+                continue;
             }
+            let oid = row.try_id().ok_or(S::UNPROCESSABLE_ENTITY)?.detach();
+            hash.update(name.as_bytes());
+            hash.update(oid.as_slice());
+            if index >= start && rows.len() < take {
+                let sha = if tag {
+                    row.peel_to_id().map_err(invalid)?.to_string()
+                } else {
+                    oid.to_string()
+                };
+                rows.push((name, sha));
+            }
+            index += 1;
         }
-        Ok((branches, tags))
+        Ok(RefPage {
+            rows,
+            snapshot: URL_SAFE_NO_PAD.encode(hash.finish().as_ref()),
+            more: index > start.saturating_add(take),
+        })
     })
     .await
 }
@@ -122,7 +148,14 @@ pub async fn commit(repo: &Repo, sha: &str) -> Result<Value, S> {
     }).await
 }
 
-pub async fn tree(repo: &Repo, root: &str, path: &str, recursive: bool) -> Result<Vec<Value>, S> {
+pub async fn tree(
+    repo: &Repo,
+    root: &str,
+    path: &str,
+    recursive: bool,
+    mut skip: usize,
+    take: usize,
+) -> Result<(Vec<Value>, bool), S> {
     let oid = id(root)?;
     let path = path.to_owned();
     repo.read(move |db|{
@@ -132,6 +165,7 @@ pub async fn tree(repo: &Repo, root: &str, path: &str, recursive: bool) -> Resul
             let tree=db.find_object(oid).map_err(missing)?.peel_to_tree().map_err(missing)?;
             let mut children=Vec::new();
             for entry in tree.iter(){
+                if items.len()==take{return Ok((items,true));}
                 let entry=entry.map_err(invalid)?;
                 let mode=entry.mode();
                 if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE)}
@@ -139,11 +173,12 @@ pub async fn tree(repo: &Repo, root: &str, path: &str, recursive: bool) -> Resul
                 let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
                 let dir=mode.is_tree();
                 if recursive && dir {children.push((format!("{name}/"),entry.object_id()));}
+                if skip>0{skip-=1;continue;}
                 let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
                 items.push(json!({"path":full,"name":name,"kind":if dir{"dir"}else{"file"},"type":if dir{"tree"}else{"blob"},"mode":mode,"sha":entry.id().to_string()}));
             }
             pending.extend(children.into_iter().rev());
         }
-        Ok(items)
+        Ok((items,false))
     }).await
 }

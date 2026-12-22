@@ -158,19 +158,26 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         let name = percent_encoding::percent_decode_str(raw)
             .decode_utf8()
             .map_err(|_| S::BAD_REQUEST)?;
-        let single = op.starts_with("git/ref/");
-        let values: Vec<_> = refs(repo, &name)
-            .await?
+        if op.starts_with("git/ref/") {
+            let (kind, short) = name.split_once('/').ok_or(S::NOT_FOUND)?;
+            let namespace = match kind {
+                "heads" => "heads",
+                "tags" => "tags",
+                _ => return Err(S::NOT_FOUND),
+            };
+            let sha = crate::objects::resolve(repo, short, Some(namespace)).await?;
+            return json_response(
+                json!({"ref":format!("refs/{name}"),"object":{"type":"commit","sha":sha}}),
+            );
+        }
+        let result =
+            crate::objects::refs(repo, &name, page.skip as usize, page.size as usize).await?;
+        let items = result
+            .rows
             .into_iter()
-            .filter(|r| !single || r["name"] == format!("refs/{name}"))
-            .map(|r| json!({"ref":r["name"],"object":{"type":"commit","sha":r["objectId"]}}))
+            .map(|(name, sha)| json!({"ref":name,"object":{"type":"commit","sha":sha}}))
             .collect();
-        return if single {
-            json_response(values.into_iter().next().ok_or(S::NOT_FOUND)?)
-        } else {
-            let (items, more) = page.slice(values);
-            page.reply(&url, q, Value::Array(items), more)
-        };
+        return page.reply(&url, q, Value::Array(items), result.more);
     }
     if let Some(path) = op
         .strip_prefix("contents/")
@@ -191,10 +198,17 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
             }
         };
         let Some(object) = object else {
-            let entries = browse::tree(repo, &sha, path, false).await?;
             // The contents API returns up to 1,000 children per directory.
             let page = crate::pages::Github::new(q, 1000)?;
-            let (entries, more) = page.slice(entries);
+            let (entries, more) = browse::tree(
+                repo,
+                &sha,
+                path,
+                false,
+                page.skip as usize,
+                page.size as usize,
+            )
+            .await?;
             return page.reply(&url,q,Value::Array(entries.iter().map(|e|json!({"type":e["kind"],"path":e["path"],"name":e["name"],"sha":e["sha"]})).collect()),more);
         };
         return blob::reply(
@@ -222,9 +236,16 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         } else {
             browse::resolve(repo, &reference).await?
         };
-        let items = browse::tree(repo, &tree, "", q.contains_key("recursive")).await?;
         let page = crate::pages::Github::new(q, 100_000)?;
-        let (items, more) = page.slice(items);
+        let (items, more) = browse::tree(
+            repo,
+            &tree,
+            "",
+            q.contains_key("recursive"),
+            page.skip as usize,
+            page.size as usize,
+        )
+        .await?;
         return page.reply(
             &url,
             q,
@@ -233,38 +254,21 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         );
     }
     if op == "branches" {
-        let (branches, _) = browse::refs(repo).await?;
-        let (branches, more) = page.slice(branches);
+        let branches =
+            crate::objects::refs(repo, "heads/", page.skip as usize, page.size as usize).await?;
         return page.reply(
             &url,
             q,
             Value::Array(
-                branches
-                    .iter()
-                    .map(|b| json!({"name":b["name"],"commit":{"sha":b["sha"]}}))
+                branches.rows
+                    .into_iter()
+                    .map(|(name,sha)| json!({"name":name.trim_start_matches("refs/heads/"),"commit":{"sha":sha}}))
                     .collect(),
             ),
-            more,
+            branches.more,
         );
     }
     Err(S::NOT_FOUND)
-}
-
-pub async fn refs(repo: &Repo, prefix: &str) -> Result<Vec<Value>, S> {
-    let (branches, tags) = browse::refs(repo).await?;
-    let mut values = Vec::new();
-    for (kind, items) in [("heads", branches), ("tags", tags)] {
-        for item in items {
-            let name = format!(
-                "{kind}/{}",
-                item["name"].as_str().ok_or(S::INTERNAL_SERVER_ERROR)?
-            );
-            if name.starts_with(prefix) {
-                values.push(json!({"name":format!("refs/{name}"),"objectId":item["sha"]}))
-            }
-        }
-    }
-    Ok(values)
 }
 
 fn github_commits(commits: Vec<browse::Commit>) -> Vec<Value> {
