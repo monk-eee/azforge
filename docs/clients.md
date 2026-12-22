@@ -130,7 +130,8 @@ Larger pages aren't cached. Disconnecting drops the active Git stream.
 
 ## HTTPS
 
-HTTP is the default. To serve Git and REST together over HTTPS:
+HTTP is the default. Enabling HTTPS replaces HTTP for both Git and REST
+on the data port. The same instance can't serve both schemes at once.
 
 ```sh
 azforge serve --data-dir data --tls-generate --tls-export trust.pem \
@@ -158,6 +159,8 @@ and HTTP `Host` must agree. These checks do not replace authentication.
 
 If revocation checks require a reachable CRL or OCSP service for a local CA,
 add `--tls-self-signed` and trust the server certificate directly instead.
+Windows Git and curl with Schannel rejected the local CA but accepted
+the directly trusted certificate with revocation checks still enabled.
 Keep verification enabled; changing this certificate's names needs a new
 data directory and fresh export.
 

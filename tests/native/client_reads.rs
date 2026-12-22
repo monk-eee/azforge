@@ -98,7 +98,7 @@ fn since_filters_commit_time_before_paging_even_across_an_older_tip() {
 fn invalid_git_text_does_not_discard_other_rows() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
-    let data=b"commit refs/heads/odd\ncommitter V\xffl <val@example.invalid> 1700000001 +0000\ndata 2\nx\xff\nfrom refs/heads/main\nM 100644 inline odd\xff\ndata 1\nx\n";
+    let data=b"commit refs/heads/odd\ncommitter V\xffl <val@example.invalid> 1700000001 +0000\ndata 2\nx\xff\nfrom refs/heads/main\nM 100644 inline odd\xff\ndata 1\nx\nM 100644 inline odd\xef\xbf\xbd\ndata 1\ny\n";
     for store in ["gh-docs", "az-site"] {
         load(&dir.path().join(store), data);
     }
@@ -120,13 +120,18 @@ fn invalid_git_text_does_not_discard_other_rows() {
     assert_eq!(explorer["commits"][0]["subject"], "x�");
     assert_eq!(explorer["commits"][0]["author"], "V�l");
     let tree = app.admin(&format!("/explorer/repos/gh-docs/tree?sha={sha}"));
-    assert!(
-        tree["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["path"] == "odd�")
-    );
+    let matches: Vec<_> = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["path"] == "odd�")
+        .collect();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches.iter().filter(|e| e["lossy"] == true).count(), 1);
+    let file = app.admin(&format!(
+        "/explorer/repos/gh-docs/file?sha={sha}&path=odd%EF%BF%BD"
+    ));
+    assert_eq!(file["text"], "y");
 }
 
 #[test]
