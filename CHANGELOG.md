@@ -11,6 +11,10 @@
 
 - Unknown Git destinations return `404`. A push never creates a repository.
 
+- On Windows, Azforge needs Git for Windows 2.48.1 or newer and won't start
+  with an older one. Branch reads no longer go back to an older commit while
+  Git packs refs.
+
 Azforge's first release candidate runs local GitHub and Azure Repos
 fixtures over Git Smart HTTP. Use it with synthetic data only.
 
@@ -20,6 +24,8 @@ fixtures over Git Smart HTTP. Use it with synthetic data only.
 - Request scoped GitHub installation tokens with a fixture identity or
   signed RS256 App JWT. Azure service principals have separate project
   membership and repository permissions.
+- Keep GitHub reads available during grant-file replacement and name
+  damaged grant files with recovery instructions at startup.
 - Run standalone or register with Azuniverse, including after a host restart.
 - Accept compressed Git negotiations and stream clone and fetch responses
   across multiple pushes. Single-member gzip requests are limited to 8 MiB

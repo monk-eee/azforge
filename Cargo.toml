@@ -36,6 +36,9 @@ uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
 azuniverse-seed = "=0.3.0"
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 flate2 = "1"
 tokio = { version = "1", features = ["test-util"] }
