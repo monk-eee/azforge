@@ -29,6 +29,13 @@ Keep the version in `Cargo.toml` and the matching `## X.Y.Z` heading in
 `CHANGELOG.md` in sync. Once the container packaging is on the same revision,
 run the **Release** workflow manually for a non-publishing preview. Inspect
 the six native archives, SPDX inventory, `SHA256SUMS` and both Linux builds.
-Only a matching `vX.Y.Z` tag push publishes the GHCR image and GitHub release
-with provenance. Never tag as part of validation. Crates.io and a Homebrew
-tap are separate follow-ups, not part of 0.1.0.
+Linux binaries link inside Ubuntu 22.04. The workflow rejects GLIBC symbols
+above 2.35 and smoke-tests the extracted binaries on Debian 12 and Ubuntu
+22.04 and 24.04. It loads the same candidate OCI archive on native amd64 and
+arm64 runners and checks version, non-root startup, health and a real Git
+clone with networking disabled.
+
+Only a matching `vX.Y.Z` tag push publishes the tested image by version and
+the GitHub release with provenance. `latest` moves to that digest only after
+the release succeeds. Never tag as part of validation. Crates.io and a
+Homebrew tap are separate follow-ups, not part of 0.1.0.

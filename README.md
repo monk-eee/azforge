@@ -74,7 +74,10 @@ TLS hostname compatibility or downstream build success.
 
 The 0.1.0 release plan targets native archives for x86-64 and Arm64 on
 Linux, macOS and Windows, and a Linux image for both architectures at
-`ghcr.io/monk-eee/azforge`. The release workflow requires the container
+`ghcr.io/monk-eee/azforge`. Linux archives target glibc 2.35 or later.
+Unlike a direct `serve` invocation, the prebuilt container is intended for
+an isolated network and binds its Git port to all container interfaces.
+Do not expose it publicly. The release workflow requires the container
 packaging to be present before preview or publication. Crates.io publishing
 and a Homebrew tap are follow-ups. See the [changelog](CHANGELOG.md),
 [contributor guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
