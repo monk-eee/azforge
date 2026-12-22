@@ -33,6 +33,22 @@ after `--token-ttl-seconds` (1–3600, default 3600), on restart, or on
 `DELETE /installation/token` authenticated with that grant. The fixture
 App bearer is not an installation grant and cannot clone or push.
 
+App authentication also works at `/users/octo/installation` and
+`/orgs/octo/installation`. Other accounts return 404. Use an installation
+grant for `GET /rate_limit` (synthetic `rate`, `resources.core` and
+`resources.graphql`, not metered quotas). Under `/repos/octo/docs`:
+
+- `/git/ref/heads/main` returns a single ref; `/git/refs/heads/` an array.
+- `/contents` and `/contents/docs` list directories. Pass an entry's `sha`
+  to `/git/trees/{sha}` for directories or `/git/blobs/{sha}` for files.
+  Blob content is base64.
+- `/commits?sha=preview&per_page=1` returns the newest matching commit
+  (1–100 results, default 30). `/compare/main...preview` reports divergence,
+  up to 250 commits and the changed file names and statuses. More than 300
+  changed files returns 413.
+
+## Azure Repos reads
+
 Azure service principal `azforge-writer` (Bearer or Basic password) can
 push and read `/acme/site/_git/docs`; `azforge-reader` can only read.
 Neither can access `/acme/private/_git/docs`. Enumerate `/acme/_apis/projects`
@@ -44,11 +60,64 @@ Use only synthetic content. Never send credentials to external hosts.
 Azure repository reads under `/acme/site/_apis/git/repositories/docs`
 include `/refs`, `/commits` (`value[0].commitId`) and
 `/items?path=/README.md&includeContent=true&api-version=7.0` (`content`).
-Supply `api-version=7.0` or `7.1` on Azure REST requests.
+Supply `api-version` on Azure REST requests: `1.0-preview.1`, `2.0-preview`,
+`4.1`, `6.0`, `7.0` or `7.1`. Use these paths on the local fixture only.
+The legacy `Host: acme.visualstudio.com` header selects the same organization.
+Other `*.visualstudio.com` organizations are denied. Empty path segments
+are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
+
+`/acme/_apis/git/repositories` and `/defaultcollection/_apis/git/repositories`
+list only readable projects' repositories. Append `/{id}` or `/{name}`;
+if two readable projects contain `docs`, select by ID or scope to a project.
 Filter refs by prefix with `/refs?filter=heads/main&api-version=7.0`.
-Unsupported refs query parameters return 400.
+`/refs/heads` and `/refs/heads/main` also select by prefix. Unsupported
+refs query parameters return 400. `/trees/{sha}` exposes `treeEntries`
+with `relativePath`, `gitObjectType` and `objectId`.
+
+`/items?scopepath=/README.md&versionType=branch&version=preview&api-version=4.1`
+and `/blobs/{sha}?api-version=7.0` return bytes by default. Request
+`Accept: application/json`, `$format=json` or `includeContent=true` for
+JSON (UTF-8 item text, base64 blob content). `path`, `versionDescriptor.version`
+and `versionDescriptor.versionType` are also supported. Version types:
+`branch`, `tag` or `commit`.
+
 The fixed seed commits are `9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89`
 on `main` and `9845e2e061c0cf571858384c03b6b1f8ff8f403e` on `preview`.
+
+## Signed Azure requests
+
+Use a **synthetic local issuer only**. For example, with a local HTTPS key
+endpoint and a private test CA:
+
+```sh
+azforge serve --azure-issuer https://issuer.example.invalid \
+  --azure-jwks https://127.0.0.1:8443/keys --azure-ca-file test-ca.pem \
+  --azure-member appid:publisher:site:contribute \
+  --azure-member oid:viewer:site:read
+```
+
+Supply an issuer, key endpoint and at least one membership together.
+With these flags the Azure fixture labels stop working. Send a signed
+access token as Bearer or Basic (empty username, token as password) for
+both REST and Git. The server requires RS256, the exact issuer, unexpired
+`exp`, no future `nbf`, and `aud` containing the Azure DevOps resource
+`499b84ac-1321-427f-aa17-267ca6975798` or a repeatable `--azure-audience`
+value. Identity validation uses `azuniverse-identity` 0.3.0.
+
+Each `--azure-member` maps `appid`, `oid` or `sub` to `site` or `private`
+and `read` or `contribute`. Exact matches combine. A valid token without
+membership gets 403. Only explicit `contribute` permits Git pushes.
+Token roles do not grant access.
+
+No JWKS request is made by default. When enabled, the endpoint is pinned
+to loopback or a private HTTPS address at startup. HTTP requires loopback.
+Do not include credentials, a query or fragment. Redirects and proxies
+are disabled. For HTTPS, a PEM CA bundle (up to 64 KiB) replaces native
+trust roots only for this endpoint. Verification is always enabled.
+Startup requires a valid key set. Fetches have a three-second timeout and
+1 MiB limit. Rotate with a new `kid`: unknown IDs trigger a refresh, limited
+to one attempt per five seconds. Keys expire after five minutes; if refresh
+fails then, requests fail closed until keys are available again.
 
 ## Signed App requests
 
@@ -77,3 +146,12 @@ and Git. Repository scope and Azure authentication are unchanged.
 
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
+
+## Unsupported in 0.1.0
+
+Repository writes use Git only. Pull requests, issues, statuses, checks,
+hooks, REST repository writes and API-location discovery via `OPTIONS`
+are not implemented. In particular, `az devops project list` and
+`az repos list` require that discovery step and return 405. Use the
+documented REST reads instead. Provider errors are JSON with a `message`
+and GitHub `status` or Azure `typeKey`, not complete provider parity.

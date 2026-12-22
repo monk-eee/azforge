@@ -13,6 +13,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "native/identity.rs"]
+mod identity;
+#[path = "native/providers.rs"]
+mod providers;
 #[path = "native/regressions.rs"]
 mod regressions;
 
@@ -169,9 +173,12 @@ fn key_pair() -> (Vec<u8>, ring::signature::RsaKeyPair) {
 }
 
 fn signed_app(key: &ring::signature::RsaKeyPair, alg: &str, claims: &Value) -> String {
+    signed(key, json!({"typ":"JWT","alg":alg}), claims)
+}
+fn signed(key: &ring::signature::RsaKeyPair, header: Value, claims: &Value) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::{rand::SystemRandom, signature::RSA_PKCS1_SHA256};
-    let header = URL_SAFE_NO_PAD.encode(json!({"typ":"JWT","alg":alg}).to_string());
+    let header = URL_SAFE_NO_PAD.encode(header.to_string());
     let body = URL_SAFE_NO_PAD.encode(claims.to_string());
     let message = format!("{header}.{body}");
     let mut sig = vec![0; key.public().modulus_len()];
@@ -200,6 +207,11 @@ fn signed_app_lookup_issue_read_and_fail_closed() {
     let jwt = signed_app(&key, "RS256", &claims);
     let lookup = "/repos/octo/docs/installation";
     assert_eq!(app.get(lookup, &jwt, 200)["id"], 42);
+    for prefix in ["users", "orgs"] {
+        let path = format!("/{prefix}/octo/installation");
+        assert_eq!(app.get(&path, &jwt, 200)["id"], 42);
+        app.get(&path, "azforge-app", 401);
+    }
     let numeric = signed_app(&key, "RS256", &json!({"iss":12345,"iat":now,"exp":now+300}));
     assert_eq!(app.get(lookup, &numeric, 200)["id"], 42);
     let grant = app.issue_as(
@@ -291,6 +303,17 @@ fn invalid_or_partial_app_configuration_rejected_before_serving() {
 }
 
 fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
+    git_auth(
+        dir,
+        &format!(
+            "Basic {}",
+            STANDARD.encode(format!("x-access-token:{token}"))
+        ),
+        args,
+        success,
+    )
+}
+fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> String {
     let result = Command::new("git")
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -302,10 +325,7 @@ fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
         .env("GIT_CONFIG_KEY_0", "http.extraHeader")
         .env(
             "GIT_CONFIG_VALUE_0",
-            format!(
-                "Authorization: Basic {}",
-                STANDARD.encode(format!("x-access-token:{token}"))
-            ),
+            format!("Authorization: {authorization}"),
         )
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("NO_PROXY", "127.0.0.1")

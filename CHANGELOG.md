@@ -18,6 +18,12 @@ fixtures over Git Smart HTTP. Use it with synthetic data only.
   refs prefix filters and `--public-url` for clients behind a TLS proxy.
 - Keep readiness independent of the work queue, bound stalled requests
   and shutdown, and accept only loopback Host names on the admin listener.
+- Validate synthetic Azure access tokens against an opt-in local JWKS
+  with private CA support, rotation and explicit project grants.
+- Read legacy Azure collections, refs, items, trees and blobs. GitHub
+  supports account installation lookup, rate-limit metadata, refs,
+  directories, blobs, commit lists and comparisons. Errors use provider
+  JSON shapes. Azure CLI location discovery and REST writes remain unsupported.
 
 Native installations require Git on `PATH`. There is no upstream proxy,
 hosted-provider parity guarantee, SSH, LFS or built-in TLS termination.

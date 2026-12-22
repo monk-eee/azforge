@@ -65,15 +65,43 @@ async fn commit_id(repo: &Repo, sha: &str) -> Result<String, S> {
 }
 
 pub async fn commits(repo: &Repo, sha: &str) -> Result<Vec<Value>, S> {
+    Ok(history(repo, sha, 50)
+        .await?
+        .into_iter()
+        .map(|c| json!({"sha":c.sha,"subject":c.subject,"author":c.author,"date":c.date}))
+        .collect())
+}
+
+pub struct Commit {
+    pub sha: String,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+    pub tree: String,
+}
+
+pub async fn history(repo: &Repo, sha: &str, max: usize) -> Result<Vec<Commit>, S> {
     let log = repo
-        .text(&["log", "-50", "-z", "--format=%H%x00%s%x00%an%x00%aI", sha])
+        .text(&[
+            "log",
+            &format!("-{max}"),
+            "-z",
+            "--format=%H%x00%s%x00%an%x00%aI%x00%T",
+            sha,
+        ])
         .await?;
     let fields = log.split_terminator('\0').collect::<Vec<_>>();
     Ok(fields
-        .as_chunks::<4>()
+        .as_chunks::<5>()
         .0
         .iter()
-        .map(|c| json!({"sha":c[0],"subject":c[1],"author":c[2],"date":c[3]}))
+        .map(|c| Commit {
+            sha: c[0].into(),
+            subject: c[1].into(),
+            author: c[2].into(),
+            date: c[3].into(),
+            tree: c[4].into(),
+        })
         .collect())
 }
 

@@ -1,0 +1,249 @@
+use super::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::signature::RsaKeyPair;
+use std::{
+    io::Write,
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+};
+
+struct Issuer {
+    url: String,
+    address: std::net::SocketAddr,
+    body: Arc<Mutex<Value>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Issuer {
+    fn start(ca: &Path) -> Self {
+        let fixture = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        std::fs::write(ca, fixture.cert.pem()).unwrap();
+        #[allow(
+            deprecated,
+            reason = "Match the platform's ring-only TLS provider in the test issuer"
+        )]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![fixture.cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        fixture.signing_key.serialize_der(),
+                    )
+                    .into(),
+                )
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = Arc::new(Mutex::new(Value::Null));
+        let response = body.clone();
+        let worker = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let stream = conn.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let session = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(session, stream);
+                let mut reader = BufReader::new(&mut tls);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                assert_eq!(line, "GET /keys HTTP/1.1\r\n");
+                while !line.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                }
+                let body = response.lock().unwrap().to_string();
+                write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                tls.flush().unwrap();
+            }
+        });
+        Self {
+            url: format!("https://{address}/keys"),
+            address,
+            body,
+            worker: Some(worker),
+        }
+    }
+
+    fn publish(&self, kid: &str, key: &RsaKeyPair) {
+        use x509_parser::{prelude::FromDer, public_key::RSAPublicKey};
+        let (_, public) = RSAPublicKey::from_der(key.public().as_ref()).unwrap();
+        let n = URL_SAFE_NO_PAD.encode(public.modulus.strip_prefix(&[0]).unwrap_or(public.modulus));
+        let e = URL_SAFE_NO_PAD.encode(public.exponent);
+        *self.body.lock().unwrap() =
+            json!({"keys":[{"kty":"RSA","alg":"RS256","kid":kid,"n":n,"e":e}]});
+    }
+}
+
+impl Drop for Issuer {
+    fn drop(&mut self) {
+        let _ = TcpStream::connect(self.address);
+        if let Some(worker) = self.worker.take() {
+            assert!(worker.join().is_ok() || std::thread::panicking())
+        }
+    }
+}
+
+#[test]
+fn azure_signed_grants_private_ca_and_rotation() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let ca = dir.path().join("root.pem");
+    let issuer = Issuer::start(&ca);
+    let (_, key) = key_pair();
+    let (_, next) = key_pair();
+    issuer.publish("a", &key);
+    let app = Server::with_args(
+        &dir.path().join("store"),
+        None,
+        None,
+        &[
+            "--azure-issuer",
+            "https://issuer.example.invalid",
+            "--azure-audience",
+            "custom",
+            "--azure-jwks",
+            &issuer.url,
+            "--azure-ca-file",
+            ca.to_str().unwrap(),
+            "--azure-member",
+            "appid:viewer:site:read",
+            "--azure-member",
+            "sub:writer:site:contribute",
+            "--azure-member",
+            "oid:reviewer:private:read",
+        ],
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = json!({"iss":"https://issuer.example.invalid","exp":now+900,"nbf":now-1,"aud":"499b84ac-1321-427f-aa17-267ca6975798","appid":"viewer"});
+    let jwt = |key: &RsaKeyPair, kid: &str, patch: Value| {
+        let mut payload = claims.clone();
+        for (k, v) in patch.as_object().unwrap() {
+            payload[k] = v.clone()
+        }
+        signed(key, json!({"alg":"RS256","kid":kid}), &payload)
+    };
+    let projects = "/acme/_apis/projects?api-version=7.0";
+    let reader = jwt(&key, "a", json!({}));
+    let writer = jwt(
+        &key,
+        "a",
+        json!({"appid":"other","sub":"writer","aud":"custom"}),
+    );
+    let private = jwt(&key, "a", json!({"appid":"other","oid":"reviewer"}));
+    *issuer.body.lock().unwrap() = Value::Null;
+    assert_eq!(
+        app.get(projects, &private, 200)["value"][0]["name"],
+        "private"
+    );
+    assert_eq!(
+        app.get(
+            "/defaultcollection/_apis/git/repositories?api-version=7.0",
+            &private,
+            200
+        )["value"][0]["project"]["name"],
+        "private"
+    );
+    app.get(projects, "azforge-writer", 401);
+    app.get(
+        projects,
+        &jwt(&key, "a", json!({"appid":"unknown","roles":["contribute"]})),
+        403,
+    );
+    app.get(projects, &jwt(&next, "a", json!({})), 401);
+    for bad in [
+        json!({"iss":"elsewhere"}),
+        json!({"aud":"elsewhere"}),
+        json!({"exp":now-1}),
+        json!({"nbf":now+900}),
+        json!({"exp":null}),
+    ] {
+        app.get(projects, &jwt(&key, "a", bad), 401);
+    }
+    app.get(
+        "/acme/private/_apis/git/repositories?api-version=7.0",
+        &writer,
+        403,
+    );
+    app.get(
+        "/acme/private/_git/docs/info/refs?service=git-upload-pack",
+        &reader,
+        403,
+    );
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    let basic = |jwt: &str| format!("Basic {}", STANDARD.encode(format!(":{jwt}")));
+    assert_eq!(
+        app.http
+            .get(format!("{}{projects}", app.git))
+            .header("authorization", basic(&reader))
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    git_auth(
+        dir.path(),
+        &basic(&reader),
+        &["clone", &url, "reader"],
+        true,
+    );
+    let local = dir.path().join("reader");
+    git_auth(&local, &format!("Bearer {reader}"), &["fetch"], true);
+    let push = ["push", "origin", "HEAD:refs/heads/test"];
+    git_auth(&local, &basic(&reader), &push, false);
+    git_auth(&local, &basic(&writer), &push, true);
+    issuer.publish("b", &next);
+    app.get(projects, &jwt(&next, "b", json!({})), 200);
+    app.get(projects, &reader, 401);
+}
+
+#[test]
+fn incomplete_or_nonlocal_azure_configuration_fails_closed() {
+    for args in [
+        vec!["--azure-issuer", "local"],
+        vec!["--azure-member", "oid:reader:site:read"],
+        vec![
+            "--azure-issuer",
+            "local",
+            "--azure-jwks",
+            "http://192.0.2.1/keys",
+            "--azure-member",
+            "appid:reader:site:read",
+        ],
+        vec![
+            "--azure-issuer",
+            "local",
+            "--azure-jwks",
+            "http://127.0.0.1/keys",
+            "--azure-member",
+            "sub:id:site:owner",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_azforge"))
+            .args([
+                "serve",
+                "--shutdown-on-stdin-eof",
+                "--port",
+                "0",
+                "--admin-port",
+                "0",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+}

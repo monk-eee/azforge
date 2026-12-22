@@ -1,8 +1,10 @@
 mod api;
 mod app_jwt;
 mod auth;
+mod azure;
 mod browse;
 mod git;
+mod identity;
 mod transport;
 
 use axum::{
@@ -48,10 +50,13 @@ enum Cli {
         /// Exact synthetic GitHub App ID or client ID
         #[arg(long, requires = "github_app_public_key")]
         github_app_issuer: Option<String>,
+        #[command(flatten)]
+        azure: identity::Options,
     },
 }
 
 struct Forge {
+    identity: Option<identity::Identity>,
     app_key: Option<app_jwt::AppKey>,
     clock: Arc<dyn azuniverse_clock::Clock>,
     ttl: u32,
@@ -65,17 +70,26 @@ type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
-    match tokio::time::timeout(Duration::from_secs(45), api::handle(&app, req)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(StatusCode::UNAUTHORIZED)) => (
-            StatusCode::UNAUTHORIZED,
-            [("www-authenticate", "Basic realm=\"Azforge\"")],
-            Json(json!({"message":"Unauthorized"})),
-        )
-            .into_response(),
-        Ok(Err(s)) => s.into_response(),
-        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    let azure = azure::route(req.uri().path());
+    let status = match tokio::time::timeout(Duration::from_secs(45), api::handle(&app, req)).await {
+        Ok(Ok(r)) => return r,
+        Ok(Err(s)) => s,
+        Err(_) => StatusCode::REQUEST_TIMEOUT,
+    };
+    let message = status.canonical_reason().unwrap_or("Request failed");
+    let body = if azure {
+        json!({"$id":"1","innerException":null,"message":message,"typeKey":"VssServiceException","typeName":"Microsoft.VisualStudio.Services.Common.VssServiceException","errorCode":0,"eventId":0})
+    } else {
+        json!({"message":message,"status":status.as_str()})
+    };
+    let mut response = (status, Json(body)).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            "www-authenticate",
+            axum::http::HeaderValue::from_static("Basic realm=\"Azforge\""),
+        );
     }
+    response
 }
 
 async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
@@ -141,6 +155,7 @@ async fn main() -> io::Result<()> {
         token_ttl_seconds,
         github_app_public_key,
         github_app_issuer,
+        azure,
         ..
     } = Cli::parse();
     let app_key = match (github_app_public_key, github_app_issuer) {
@@ -148,6 +163,8 @@ async fn main() -> io::Result<()> {
         (None, None) => None,
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
+    let clock = Arc::new(azuniverse_clock::SystemClock);
+    let identity = azure.load(clock.clone()).await?;
     let disposable = if data_dir.is_none() {
         Some(tempfile::tempdir()?)
     } else {
@@ -180,7 +197,8 @@ async fn main() -> io::Result<()> {
     let admin = format!("http://{}", admin_listener.local_addr()?);
     let app = Arc::new(Forge {
         app_key,
-        clock: Arc::new(azuniverse_clock::SystemClock),
+        clock,
+        identity,
         ttl: token_ttl_seconds,
         git: git.clone(),
         public_url: public_url.unwrap_or_else(|| git.clone()),

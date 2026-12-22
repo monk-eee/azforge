@@ -1,0 +1,212 @@
+use super::*;
+
+#[test]
+fn github_account_lookup_limits_and_unknown_routes() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let grant = app.token(json!({"repositories":["other"]}));
+    for prefix in ["users", "orgs"] {
+        let lookup = format!("/{prefix}/octo/installation");
+        assert_eq!(app.get(&lookup, "azforge-app", 200)["id"], 42);
+        app.get(&lookup, &grant, 401);
+        app.get(
+            &format!("/{prefix}/missing/installation"),
+            "azforge-app",
+            404,
+        );
+    }
+    let rate = app
+        .http
+        .get(format!("{}/rate_limit", app.git))
+        .header("authorization", format!("token {grant}"))
+        .send()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert!(rate["rate"]["remaining"].is_number());
+    assert_eq!(rate["rate"], rate["resources"]["core"]);
+    assert!(rate["resources"]["graphql"]["reset"].is_number());
+    app.get("/rate_limit", "azforge-app", 401);
+    app.get("/repos/octo/docs/git/refs/heads", &grant, 403);
+    for path in [
+        "/unknown",
+        "/repos/octo/other/issues",
+        "/repos/absent/other",
+    ] {
+        let response = app
+            .http
+            .get(format!("{}{path}", app.git))
+            .bearer_auth(&grant)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        let body = response.json::<Value>().unwrap();
+        assert_eq!(body["message"], "Not Found");
+        assert!(body.get("typeKey").is_none());
+    }
+}
+
+#[test]
+fn github_reads_subtrees_commits_and_comparison() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let token = app.token(json!({}));
+    let read = |path: &str| app.get(&format!("/repos/octo/docs/{path}"), &token, 200);
+    let preview = read("git/ref/heads/preview");
+    assert_eq!(preview["ref"], "refs/heads/preview");
+    assert_eq!(read("git/refs/heads/pre"), json!([preview]));
+    let commits = read("commits?sha=preview&per_page=1");
+    assert_eq!(commits.as_array().unwrap().len(), 1);
+    assert_eq!(commits[0]["sha"], preview["object"]["sha"]);
+    assert_eq!(commits[0]["commit"]["message"], "Preview");
+    app.get("/repos/octo/docs/commits?sha=main&per_page=0", &token, 400);
+    let contents = read("contents");
+    let docs = &contents[1];
+    assert_eq!(docs["type"], "dir");
+    let tree = read(&format!("git/trees/{}", docs["sha"].as_str().unwrap()));
+    let file = &read("contents/docs?ref=main")[0];
+    assert_eq!(tree["tree"][0]["sha"], file["sha"]);
+    assert_eq!(file["path"], "docs/index.md");
+    let blob = read(&format!("git/blobs/{}", file["sha"].as_str().unwrap()));
+    assert_eq!(blob["content"], STANDARD.encode("# Documentation"));
+    let diff = read("compare/main...preview");
+    assert_eq!(diff["status"], "ahead");
+    assert_eq!(diff["ahead_by"], 1);
+    assert_eq!(diff["commits"][0]["sha"], preview["object"]["sha"]);
+    assert_eq!(diff["files"][0]["filename"], "README.md");
+    assert_eq!(read("compare/preview...main")["status"], "behind");
+    assert_eq!(read("compare/main...main")["status"], "identical");
+}
+
+#[test]
+fn azure_legacy_hosts_versions_and_errors() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let projects = "/defaultcollection/_apis//projects";
+    for version in [
+        "1.0-preview.1",
+        "2.0-preview",
+        "4.1",
+        "6.0",
+        "7.0",
+        "7.1",
+        "7.2",
+    ] {
+        let response = app
+            .http
+            .get(format!("{}{projects}?api-version={version}", app.git))
+            .header("host", "acme.visualstudio.com:443")
+            .bearer_auth("azforge-reader")
+            .send()
+            .unwrap();
+        if version == "7.2" {
+            assert_eq!(response.status(), 400);
+            assert_eq!(
+                response.json::<Value>().unwrap()["typeKey"],
+                "VssServiceException"
+            );
+        } else {
+            assert_eq!(response.status(), 200);
+            let result = response.json::<Value>().unwrap();
+            assert_eq!(result["count"], 1);
+            assert_eq!(result["value"][0]["name"], "site");
+        }
+    }
+    for path in [
+        "/defaultcollection/_apis//projects?api-version=7.0",
+        "/acme/site/_git/docs/info/refs?service=git-upload-pack",
+    ] {
+        let response = app
+            .http
+            .get(format!("{}{path}", app.git))
+            .header("host", "elsewhere.visualstudio.com")
+            .bearer_auth("azforge-writer")
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    app.get(
+        "/acme//site/_git/docs/info/refs?service=git-upload-pack",
+        "azforge-reader",
+        404,
+    );
+    app.get(
+        "/defaultcollection/private/_apis//git/repositories?api-version=7.0",
+        "azforge-writer",
+        403,
+    );
+}
+
+#[test]
+fn azure_collection_reads_share_git_objects() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let base = "/defaultcollection/_apis//git/repositories";
+    let read = |path: &str| {
+        app.get(
+            &format!("{base}{path}?api-version=4.1"),
+            "azforge-reader",
+            200,
+        )
+    };
+    let repos = read("");
+    assert_eq!(repos["count"], 1);
+    let id = repos["value"][0]["id"].as_str().unwrap();
+    assert_eq!(read(&format!("/{id}")), read("/docs"));
+    let sha = read("/docs/refs/heads/main")["value"][0]["objectId"].clone();
+    assert_eq!(sha, read("/docs/commits")["value"][0]["commitId"]);
+    assert_eq!(read("/docs/refs/heads")["count"], 2);
+    assert_eq!(read("/docs/refs/")["count"], 2);
+    let tree = read(&format!("/{id}/trees/{}", sha.as_str().unwrap()));
+    let entry = &tree["treeEntries"][0];
+    assert_eq!(entry["relativePath"], "README.md");
+    assert_eq!(entry["gitObjectType"], "blob");
+    let blob = entry["objectId"].as_str().unwrap();
+    let raw = |path: &str| {
+        app.http
+            .get(format!("{}{base}/docs/{path}", app.git))
+            .bearer_auth("azforge-reader")
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .unwrap()
+    };
+    assert_eq!(
+        raw(&format!("blobs/{blob}?api-version=1.0-preview.1")),
+        "# Azforge\n"
+    );
+    assert_eq!(
+        raw(
+            "items?scopepath=/README.md&versionType=Branch&version=preview&api-version=2.0-preview"
+        ),
+        "# Preview\n"
+    );
+    assert_eq!(
+        raw(&format!(
+            "items?path=/README.md&versionDescriptor.versionType=commit&versionDescriptor.version={}&api-version=6.0",
+            sha.as_str().unwrap()
+        )),
+        "# Azforge\n"
+    );
+    let item = app.get(
+        &format!("{base}/docs/items?path=/README.md&api-version=7.1&$format=json"),
+        "azforge-reader",
+        200,
+    );
+    assert_eq!(item["objectId"], blob);
+    let json = app
+        .http
+        .get(format!(
+            "{}{base}/docs/blobs/{blob}?api-version=7.0",
+            app.git
+        ))
+        .header("accept", "application/json; charset=utf-8")
+        .bearer_auth("azforge-reader")
+        .send()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(json["content"], STANDARD.encode("# Azforge\n"));
+}

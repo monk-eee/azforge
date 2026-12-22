@@ -39,28 +39,29 @@ pub fn credential(headers: &HeaderMap, installation_route: bool) -> Result<Strin
     Err(S::UNAUTHORIZED)
 }
 
-pub fn azure(token: &str, project: &str, write: bool) -> Result<(), S> {
-    let can_write = match token {
-        "azforge-writer" => true,
-        "azforge-reader" => false,
-        _ => return Err(S::UNAUTHORIZED),
-    };
-    if project != "site" || write && !can_write {
-        return Err(S::FORBIDDEN);
-    }
-    Ok(())
-}
-
 pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Result<(), S> {
     if let Some(project) = repo.project {
-        return azure(token, project, write);
+        return crate::identity::access(app, token)
+            .await?
+            .allows(project, write)
+            .then_some(())
+            .ok_or(S::FORBIDDEN);
     }
+    installation(app, token, Some(repo.number), write).await
+}
+
+pub async fn installation(
+    app: &Forge,
+    token: &str,
+    repo: Option<u32>,
+    write: bool,
+) -> Result<(), S> {
     let tokens = app.tokens.lock().await;
     let grant = tokens.get(token).ok_or(S::UNAUTHORIZED)?;
     if grant.expires <= OffsetDateTime::from(app.clock.now()) {
         return Err(S::UNAUTHORIZED);
     }
-    if !grant.repos.contains(&repo.number) || write && !grant.write {
+    if repo.is_some_and(|n| !grant.repos.contains(&n)) || write && !grant.write {
         return Err(S::FORBIDDEN);
     }
     Ok(())
@@ -187,6 +188,7 @@ mod tests {
         let root = tempfile::tempdir_in(".").unwrap();
         let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
         let app = Forge {
+            identity: None,
             app_key: None,
             clock: clock.clone(),
             ttl: 1,
