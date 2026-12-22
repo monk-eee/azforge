@@ -14,6 +14,42 @@ and `source` image default to loopback. The data port serves an empty
 `GET /readyz`; the private `/health` probe and admin port 10071 remain on
 container loopback. Never publish admin.
 
+## Consumer configuration limits
+
+`config-env/v1` accepts short literal identifiers on a pack-native service
+with a locked image. For example, in a consumer's **exported** copy, change
+the pack's `requires` list and append `configEnv` at component level, **not**
+under `runtime`:
+
+```yaml
+# pack.yaml
+requires: [http-cases/v1, suite-job/v1, config-env/v1]
+```
+
+```yaml
+# components/azforge.yaml
+configEnv:
+  AZFORGE_IN_MEMORY: "true"
+```
+
+`fstop pack check "$OUTPUT/source/fstop" --json` passed with this switch
+(source digest `21a7af468f1f8695a8b9511a76f2561d793c7bfbc1e9e2cac96b2141430f3fcd`).
+This checks the source, **not** a locked plan or runtime injection. The tested
+CLI SHA-256 was `1a4961cf4a2b9f63b68f85135476153a90901cc921650b75485da408c47068bd`.
+An older CLI without `config-env/v1` rejected `configEnv`.
+
+**The signed Azure and split-origin setup cannot be expressed by this
+adapter.** With `config-env/v1`, individual checks rejected URL values for
+`AZFORGE_GITHUB_PUBLIC_URL`, `AZFORGE_AZURE_PUBLIC_URL`, `AZFORGE_AZURE_ISSUER`
+and `AZFORGE_AZURE_JWKS`, a path for `AZFORGE_AZURE_CA_FILE`, and even a
+single colon-delimited `AZFORGE_AZURE_MEMBER` grant. The diagnostic was
+`configEnv values must be short literal identifiers, not credentials, paths, URLs or substitutions.`
+Neither `env` nor `environment` is a component or runtime field. The
+`container` adapter offers `artifact`, `readiness`, `namespaceInput` and
+`fixtureKey`, not command overrides or arbitrary environment injection.
+Keep the provider pack on its default fixture. The [stock image proof](../docs/compatibility.md#signed-azure-and-one-stock-image)
+uses direct Podman configuration, not an FSTOP deployment.
+
 ## Offline handoff
 
 Export the declared files and sibling suite together. The installed FSTOP

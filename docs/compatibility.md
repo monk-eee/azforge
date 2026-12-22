@@ -122,7 +122,53 @@ clone after pushing 42 distinct branch tips, and a single-branch clone with
 upload larger than the 8 MiB request limit is not supported. It also checks
 `Authorization: token` with a synthetic GitHub installation grant.
 
-### Private DNS and TLS fixture
+### Signed Azure and one stock image
+
+[issuer-proof.py](../scripts/issuer-proof.py) uses the published Azguard
+0.2.0 image, not a test signer. Before going offline, pull
+`ghcr.io/monk-eee/azguard@sha256:1386df55cc521d7f61dc51cf80f2010c83031c32da76ade51e88726ae083f6b2`
+and prepare a trusted Linux amd64 client image with Python 3, Git, curl,
+OpenSSL 3, gh and coreutils. Use Podman with internal-network DNS. From the
+integrated checkout, set `CLIENT` to that local image and `IMAGE` to the
+unmodified `prebuilt` image. Run either mode:
+
+```sh
+uv run --offline --no-project scripts/issuer-proof.py --binary target/release/azforge --client-image "$CLIENT"
+uv run --offline --no-project scripts/issuer-proof.py --image "$IMAGE" --client-image "$CLIENT"
+```
+
+Both modes seed a disposable issuer with random synthetic client secrets.
+The client calls `/{tenant}/oauth2/v2.0/token` with `client_credentials`
+and the Azure DevOps resource's `.default` scope. It requests
+`/defaultcollection/_apis//projects` on `acme.visualstudio.com` without
+normalizing the path. Git receives an empty Basic username and the issued
+token. The writer pushes, then a fresh reader clone and REST items must
+match its commit and bytes. Missing credentials, fixture labels and a wrong
+audience must return 401. A nonmember, private REST and Git reads, and
+a reader push must return 403.
+
+`--binary` starts a Linux executable with explicit flags. `--image` leaves
+the image's entrypoint and command intact. It first starts a separate
+negative case with only `AZFORGE_AZURE_ISSUER`, requiring exit 2. The
+positive case runs **one** Azforge instance with these environment inputs:
+
+| Variable | Synthetic value |
+| --- | --- |
+| `AZFORGE_GITHUB_PUBLIC_URL` | `https://github.com` |
+| `AZFORGE_AZURE_PUBLIC_URL` | `https://dev.azure.com` |
+| `AZFORGE_AZURE_ISSUER` | `http://127.0.0.1:10050/{tenant}/v2.0` |
+| `AZFORGE_AZURE_JWKS` | `http://127.0.0.1:10050/{tenant}/discovery/v2.0/keys` |
+| `AZFORGE_AZURE_MEMBER` | `appid:{writer}:site:contribute,oid:{reader}:site:read` |
+
+The proof supplies the tenant and per-run IDs. The containers share a
+disposable network namespace for loopback-only JWKS. No ports are published.
+All four provider hosts resolve privately to the TLS fixture. The client
+requires curl to reject the untrusted certificate before loading the
+ephemeral CA for curl, Git and gh. Both clone URLs come from discovery;
+there are no URL rewrites. GitHub uses a fixture App and an installation
+grant. This is not interactive Entra sign-in or an FSTOP-managed launch.
+
+### Earlier two-instance DNS and TLS fixture
 
 Run the following topology only inside a disposable `--internal` network
 with no external route. Do not change host DNS, host trust or client
@@ -179,7 +225,9 @@ README bytes recovered through REST and fresh Git clones on both starts.
 | Check | Evidence and limit |
 | --- | --- |
 | GitHub | Installation lookup, scoped `contents:write` issuance, discovered clone URL, commit and contents reads, Git and local preview passed. Signed mode rejected the default fixture label on both starts and accepted the synthetic RS256 App JWT. |
-| Azure Repos | Both project-list forms, repository discovery, writer Git, commits and items reads, and local preview passed. No Entra sign-in. |
+| Azure Repos, fixture mode | Both project-list forms, repository discovery, writer Git, commits and items reads, and local preview passed with fixture labels. |
+| Azure Repos, signed mode | Linux amd64 `e5451ed`, Azguard 0.2.0, Git 2.39.5 and curl 7.88.1: project versions `1.0-preview.1`, `2.0-preview`, `4.1` and `7.0` passed. Empty-username Basic push, reader clone and REST recovered `ee0e0d193d5da67495e6182f28dab1a22d8f7362`; all seven denial checks passed. |
+| Stock image, environment only | With only `AZFORGE_AZURE_ISSUER`, `e5451ed` kept running; `d57a463` exited 2. With complete settings, one Linux amd64 `prebuilt` container from `d57a463` and packaging `95aaec4` passed all seven denials, the four project versions, private DNS, curl 7.88.1 exit 60 without the CA, and trusted `gh api repos/octo/docs` (gh 2.23.0, ID 101). Git 2.39.5 push, fresh clone and REST agreed on Azure `4e45eec31283b25c36b4f83af1a50ba3c8570a93` and GitHub `fa2d0acc596f1ada8f6ccfea5d7fad99226b8e9a`. This was a local debug binary packaged without command overrides, not a released image. |
 | Browser handoff | Both `push` commands passed. The admin explorer file API returned the exact heading at the reported commit. This is not a browser test. |
 | Startup | On both starts, private health returned `status: ok`. Anonymous curl requests for both Smokey paths returned `401`, `application/json` and `message: Unauthorized`. This tests wire behavior, not Smokey execution or schema validation. |
 | Linux packaging | Podman 6.2.1, Linux amd64, product `0800195`: the prebuilt release smoke passed as `65534:65534`. With no external network and a read-only root, fresh clones recovered GitHub `e10b676bcbf1e45dd977b6d29b373f48b860e8a2` and Azure `50d3385784bcc0aa0916be00b5d88b9928887278` plus the pushed bytes after a named-volume restart. No arm64 result claimed. |

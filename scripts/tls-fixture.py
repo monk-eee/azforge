@@ -9,7 +9,7 @@ import socket
 import ssl
 import subprocess
 
-HOSTS = ("api.github.com", "github.com", "dev.azure.com")
+HOSTS = ("api.github.com", "github.com", "dev.azure.com", "acme.visualstudio.com")
 LIMIT = 8 * 1024 * 1024
 
 
@@ -28,7 +28,7 @@ class Forward(BaseHTTPRequestHandler):
         if not 0 <= size <= LIMIT or self.headers.get("Transfer-Encoding"):
             return self.send_error(413)
         headers = {k: v for k, v in self.headers.items()
-                   if k.lower() in ("authorization", "accept", "content-type", "user-agent")}
+                   if k.lower() in ("authorization", "accept", "content-type", "user-agent", "host")}
         conn = http.client.HTTPConnection(self.server.backends[self.headers["Host"]], 10070, timeout=30)
         try:
             conn.request(self.command, self.path, self.rfile.read(size), headers)
@@ -55,7 +55,7 @@ def main():
     os.chdir("/proof")
     os.umask(0o077)
     backends = {
-        host: socket.gethostbyname("azforge-proof-azure" if host == "dev.azure.com"
+        host: socket.gethostbyname("azforge-proof-azure" if host in ("dev.azure.com", "acme.visualstudio.com")
                                    else "azforge-proof-github")
         for host in HOSTS
     }
@@ -71,6 +71,7 @@ def main():
     openssl("x509", "-req", "-days", "1", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-in", "server.csr", "-extfile", "extensions", "-out", "server.pem")
     Path("ca.key").unlink()
+    Path("ca.pem").chmod(0o644)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("server.pem", "server.key")
     Path("server.key").unlink()
