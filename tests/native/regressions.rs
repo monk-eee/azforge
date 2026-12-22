@@ -889,6 +889,12 @@ fn clone_large_negotiation_with_small_post_buffer() {
     drop(Server::start(&store, None));
     // Seed many distinct tips offline rather than timing a 1,500-ref push.
     import(&store.join("az-site"), true, 1500, "refs/heads/main");
+    git(
+        &store.join("az-site"),
+        "",
+        &["--git-dir=.", "pack-refs", "--all"],
+        true,
+    );
     let app = Server::start(&store, None);
     let url = format!("{}/acme/site/_git/docs", app.git);
     let first = app
