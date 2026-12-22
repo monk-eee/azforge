@@ -646,7 +646,7 @@ def main():
     run.add_argument("--old", type=Path, help="an earlier azforge binary to compare with")
     run.add_argument("--old-name", default="Old", help="what to call it in the report")
     run.add_argument("--server-arg", action="append", default=[], help="extra `azforge serve` argument")
-    run.add_argument("--work", type=Path, required=True, help="scratch and results; large needs 25 GiB free")
+    run.add_argument("--work", type=Path, required=True, help="scratch and results; large needs 15 GiB free")
     run.add_argument("--data", type=Path, help="where generated repositories are cached (default: --work)")
     run.add_argument("--place", default="this machine", help="where this ran, for the report")
     run.add_argument("--datasets", nargs="+", choices=PLANS, default=["small", "many-refs", "medium"])
