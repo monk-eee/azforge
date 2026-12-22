@@ -889,6 +889,16 @@ fn clone_large_negotiation_with_small_post_buffer() {
     drop(Server::start(&store, None));
     // Seed many distinct tips offline rather than timing a 1,500-ref push.
     import(&store.join("az-site"), true, 1500, "refs/heads/main");
+    let bare = store.join("az-site");
+    git(
+        &bare,
+        "",
+        &["--git-dir=.", "tag", "-a", "preview", "main", "-m", "fern"],
+        true,
+    );
+    let tip = |name: &str| git(&bare, "", &["--git-dir=.", "rev-parse", name], true);
+    let main_sha = tip("refs/heads/main");
+    let preview_sha = tip("refs/heads/preview");
     git(
         &store.join("az-site"),
         "",
@@ -920,6 +930,33 @@ fn clone_large_negotiation_with_small_post_buffer() {
     let cursor = refs["nextCursor"].as_str().unwrap();
     let more = app.admin(&format!("/explorer/repos/az-site/refs?cursor={cursor}"));
     assert_ne!(refs["branches"][0], more["branches"][0]);
+    assert!(
+        refs["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["name"] != "preview")
+    );
+    assert_eq!(
+        app.admin("/explorer/repos/az-site/refs?branch=preview"),
+        json!({"branches":[{"name":"preview","sha":preview_sha}],"tags":[]})
+    );
+    assert_eq!(
+        app.admin("/explorer/repos/az-site/refs?tag=preview"),
+        json!({"branches":[],"tags":[{"name":"preview","sha":main_sha}]})
+    );
+    assert_eq!(
+        app.admin("/explorer/repos/az-site/refs?tag=main"),
+        json!({"branches":[],"tags":[]})
+    );
+    for query in ["branch=main&tag=preview", "branch=main&cursor=stale"] {
+        let response = app
+            .http
+            .get(format!("{}/explorer/repos/az-site/refs?{query}", app.admin))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
     let main = app.get(
         "/acme/site/_apis/git/repositories/docs/items?api-version=7.1&path=README.md&$format=json",
         "azforge-reader",

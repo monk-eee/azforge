@@ -32,6 +32,10 @@ are display-only synthetic summaries, not grants. Render all repository
 content as text. Use non-2xx responses for invalid, missing, oversized or
 unsupported content. No upstream requests or provider administration.
 
+To find one ref without walking every page, add `?branch=main` or `?tag=v1`
+to `/explorer/repos/{id}/refs`. Use one name and no cursor. A missing
+name returns two empty arrays. Annotated tags return the commit ID.
+
 `/explorer/repos?q=fern` finds names containing `fern` anywhere in
 `owner/repo` or `organization/project/repo`, ignoring case. Each page
 lists up to 100 repositories in configuration order, GitHub first.

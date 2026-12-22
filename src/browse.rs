@@ -246,8 +246,25 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
         .ok_or(S::NOT_FOUND)?;
     let repo = app.repos.by_id(id).ok_or(S::NOT_FOUND)?;
     if op == "refs" {
-        let (page, end) = pages::ref_page(repo, "", &params, "cursor", 100).await?;
         let (mut branches, mut tags) = (Vec::new(), Vec::new());
+        let exact = match (params.get("branch"), params.get("tag")) {
+            (Some(name), None) => Some((name, "heads", &mut branches)),
+            (None, Some(name)) => Some((name, "tags", &mut tags)),
+            (None, None) => None,
+            _ => return Err(S::BAD_REQUEST),
+        };
+        if let Some((name, namespace, rows)) = exact {
+            if name.is_empty() || params.contains_key("cursor") {
+                return Err(S::BAD_REQUEST);
+            }
+            match crate::objects::resolve(repo, name, Some(namespace)).await {
+                Ok(sha) => rows.push(json!({"name":name,"sha":sha})),
+                Err(S::NOT_FOUND) => {}
+                Err(status) => return Err(status),
+            }
+            return crate::api::json_response(json!({"branches":branches,"tags":tags}));
+        }
+        let (page, end) = pages::ref_page(repo, "", &params, "cursor", 100).await?;
         for (name, sha) in page.rows {
             if let Some(name) = name.strip_prefix("refs/heads/") {
                 branches.push(json!({"name":name,"sha":sha}));
