@@ -1,6 +1,6 @@
-use std::{io::Read, time::Duration};
+use std::{io, time::Duration};
 
-use crate::git::LIMIT;
+use async_compression::tokio::bufread::GzipDecoder;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -10,18 +10,19 @@ use axum::{
     response::Response,
 };
 use azuniverse_runtime::{Shutdown, exec};
-use flate2::bufread::GzDecoder;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::{
     net::TcpListener,
     sync::watch,
     time::{Instant, timeout_at},
 };
+use tokio_util::io::StreamReader;
 
 pub async fn local_admin(req: Request, next: Next) -> Result<Response, S> {
     let mut hosts = req.headers().get_all("host").iter();
@@ -130,7 +131,12 @@ pub async fn bounded(body: Body, limit: usize) -> Result<Bytes, S> {
     Ok(Bytes::from(bytes))
 }
 
-pub async fn git_body(headers: &HeaderMap, body: Body) -> Result<Bytes, S> {
+pub struct Input {
+    body: Body,
+    gzip: bool,
+}
+
+pub fn git_body(headers: &HeaderMap, body: Body) -> Result<Input, S> {
     let mut encodings = headers.get_all("content-encoding").iter();
     let encoding = encodings
         .next()
@@ -142,30 +148,70 @@ pub async fn git_body(headers: &HeaderMap, body: Body) -> Result<Bytes, S> {
         return Err(S::UNSUPPORTED_MEDIA_TYPE);
     }
     if encoding.eq_ignore_ascii_case("identity") {
-        return bounded(body, LIMIT).await;
+        return Ok(Input { body, gzip: false });
     }
     if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
         return Err(S::UNSUPPORTED_MEDIA_TYPE);
     }
-    let bytes = bounded(body, LIMIT).await?;
-    tokio::task::spawn_blocking(move || {
-        let mut decoded = Vec::new();
-        let mut decoder = GzDecoder::new(bytes.as_ref());
-        decoder
-            .by_ref()
-            .take(LIMIT as u64 + 1)
-            .read_to_end(&mut decoded)
+    Ok(Input { body, gzip: true })
+}
+
+// Only idle peers time out; no total deadline applies to pack generation or transfer.
+pub const IDLE: Duration = Duration::from_secs(300);
+
+impl Input {
+    pub async fn forward(
+        self,
+        mut stdin: tokio::process::ChildStdin,
+        authorize: impl Future<Output = Result<(), S>>,
+    ) -> Result<(), S> {
+        let reader = StreamReader::new(self.body.into_data_stream().map_err(io::Error::other));
+        let tail = if self.gzip {
+            let mut decoded = GzipDecoder::new(reader);
+            let tail = forward_prefix(&mut decoded, &mut stdin).await?;
+            if read(&mut decoded.into_inner(), &mut [0]).await? != 0 {
+                return Err(S::BAD_REQUEST);
+            }
+            tail
+        } else {
+            forward_prefix(reader, &mut stdin).await?
+        };
+        authorize.await?;
+        if let Some(last) = tail {
+            stdin.write_u8(last).await.map_err(|_| S::BAD_REQUEST)?;
+        }
+        Ok(())
+    }
+}
+
+async fn read(input: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> Result<usize, S> {
+    tokio::time::timeout(IDLE, input.read(buf))
+        .await
+        .map_err(|_| S::REQUEST_TIMEOUT)?
+        .map_err(|_| S::BAD_REQUEST)
+}
+
+async fn forward_prefix(
+    mut input: impl AsyncRead + Unpin,
+    stdin: &mut tokio::process::ChildStdin,
+) -> Result<Option<u8>, S> {
+    // Git can publish refs as soon as the pack checksum or delete-only flush
+    // arrives. Withhold its final byte until HTTP framing and gzip CRC are valid.
+    let mut buf = vec![0; 32 * 1024];
+    let mut held = 0;
+    loop {
+        let n = read(&mut input, &mut buf[held..]).await?;
+        if n == 0 {
+            return Ok((held != 0).then_some(buf[0]));
+        }
+        let end = n + held - 1;
+        stdin
+            .write_all(&buf[..end])
+            .await
             .map_err(|_| S::BAD_REQUEST)?;
-        if decoded.len() > LIMIT {
-            return Err(S::PAYLOAD_TOO_LARGE);
-        }
-        if !decoder.into_inner().is_empty() {
-            return Err(S::BAD_REQUEST);
-        }
-        Ok(decoded.into())
-    })
-    .await
-    .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+        buf[0] = buf[end];
+        held = 1;
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +220,10 @@ mod tests {
     use std::io;
 
     #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "A failed connection or worker must fail this test"
+    )]
     fn connections_run_on_distinct_arty_workers() {
         use azuniverse_runtime::{BootOptions, boot};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

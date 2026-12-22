@@ -14,7 +14,7 @@ pub fn json_response(value: Value) -> Reply {
     Ok(Json(value).into_response())
 }
 
-pub async fn handle(app: &Forge, req: Request) -> Reply {
+pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     if req.method() == Method::GET && req.uri().path() == "/readyz" {
         return Ok(S::OK.into_response());
     }
@@ -29,13 +29,6 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
             .strip_prefix("/repos/octo/")
             .is_some_and(|rest| !matches!(rest.split_once('/'), Some((_, "installation"))));
     let token = auth::credential(&parts.headers, installation_route)?;
-    let permit = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        app.slots.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| S::SERVICE_UNAVAILABLE)?
-    .map_err(|_| S::SERVICE_UNAVAILABLE)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
     for repo in &app.repos {
@@ -59,9 +52,15 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
                 _ => return Err(S::NOT_FOUND),
             };
             auth::authorize(app, repo, &token, write).await?;
-            let bytes = transport::git_body(&parts.headers, body).await?;
-            auth::authorize(app, repo, &token, write).await?;
-            return repo.rpc(write, advertise, bytes, permit).await;
+            let input = transport::git_body(&parts.headers, body)?;
+            let v2 = !write
+                && parts
+                    .headers
+                    .get("git-protocol")
+                    .is_some_and(|v| v == "version=2");
+            return repo
+                .rpc(write, advertise, v2, input, app.clone(), token)
+                .await;
         }
     }
     if method == Method::DELETE && path == "/installation/token" {
@@ -72,6 +71,7 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     }
     if method == Method::POST && path == "/app/installations/42/access_tokens" {
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
+        // Token options are parsed as a single JSON object, not a Git stream.
         let bytes = transport::bounded(body, 16384).await?;
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
         return auth::issue(app, &bytes).await;

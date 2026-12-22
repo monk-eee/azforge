@@ -101,7 +101,7 @@ fn cumulative_pack_size_does_not_break_clone() {
     let token = "azforge-writer";
     git(dir.path(), token, &["clone", &url, "writer"], true);
     let work = dir.path().join("writer");
-    let mut bytes = vec![0; 5 * 1024 * 1024];
+    let mut bytes = vec![0; 9 * 1024 * 1024];
     use ring::rand::SecureRandom;
     for name in ["first.bin", "second.bin"] {
         ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
@@ -224,6 +224,24 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
         .output()
         .unwrap();
     assert!(pack.status.success());
+    // Complete Git payload, but no HTTP chunk terminator. The request has
+    // not finished even though Git could already verify the pack.
+    let line = format!(
+        "{} {tip} refs/heads/incomplete\0report-status\n",
+        "0".repeat(40)
+    );
+    let mut payload = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
+    payload.extend(&pack.stdout);
+    let mut cut = stalled(
+        &app.git,
+        &format!(
+            "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            payload.len()
+        ),
+    );
+    cut.write_all(&payload).unwrap();
+    cut.write_all(b"\r\n").unwrap();
+    drop(cut);
     let mut refs = vec![];
     for n in 0..64 {
         let name = format!("refs/heads/cut-{n}");
@@ -253,6 +271,13 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
         refs.push(format!("+main:{name}"));
     }
     drop(app);
+    assert!(!repo.join("refs/heads/incomplete").exists());
+    assert!(!std::fs::read_dir(repo.join("objects")).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("incoming-")
+    }));
     let app = Server::start(&store, None);
     git(&repo, "", &["--git-dir=.", "fsck", "--strict"], true);
     let url = format!("{}/acme/site/_git/docs", app.git);
@@ -530,7 +555,7 @@ fn real_git_fetch_with_local_history() {
 }
 
 #[test]
-fn rejected_compression_is_bounded() {
+fn accepts_single_gzip_member_and_rejects_trailing_data() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);
     let url = format!("{}/acme/site/_git/docs/git-upload-pack", app.git);
@@ -560,7 +585,7 @@ fn rejected_compression_is_bounded() {
     )
     .unwrap();
     let body = encoder.finish().unwrap();
-    for (encoding, status) in [("gzip", 413), ("x-gzip", 413), ("unsupported", 415)] {
+    for (encoding, status) in [("gzip", 400), ("x-gzip", 400), ("unsupported", 415)] {
         let response = app
             .http
             .post(&url)

@@ -17,10 +17,7 @@ use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{
-    net::TcpListener,
-    sync::{Mutex, Semaphore},
-};
+use tokio::{net::TcpListener, sync::Mutex};
 
 #[derive(Parser)]
 #[command(version)]
@@ -141,18 +138,15 @@ struct Forge {
     azure_public_url: String,
     repos: Vec<git::Repo>,
     tokens: Mutex<auth::Tokens>,
-    slots: Arc<Semaphore>,
 }
 type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
     let azure = azure::route(req.uri().path());
-    let status = match tokio::time::timeout(Duration::from_secs(180), api::handle(&app, req)).await
-    {
-        Ok(Ok(r)) => return r,
-        Ok(Err(s)) => s,
-        Err(_) => StatusCode::REQUEST_TIMEOUT,
+    let status = match api::handle(&app, req).await {
+        Ok(r) => return r,
+        Err(s) => s,
     };
     let message = status.canonical_reason().unwrap_or("Request failed");
     let body = if azure {
@@ -284,7 +278,6 @@ async fn serve(cli: Cli) -> io::Result<()> {
         azure_public_url: azure_public_url.unwrap_or(fallback),
         repos,
         tokens: Mutex::default(),
-        slots: Arc::new(Semaphore::new(4)),
     });
     let stop = Shutdown::new();
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
@@ -312,13 +305,8 @@ async fn serve(cli: Cli) -> io::Result<()> {
         transport::serve(listener, service, stop.clone()),
         transport::serve(admin_listener, admin_router, stop.clone())
     )?;
-    // No new requests can start. Keep the data lock until detached pushes
-    // finish their 20-second Git deadline and any lock recovery.
-    tokio::time::timeout(Duration::from_secs(25), async {
-        for repo in &app.repos {
-            repo.drain_push().await;
-        }
-    })
-    .await?;
+    for repo in &app.repos {
+        repo.drain_push().await;
+    }
     Ok(())
 }

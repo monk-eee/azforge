@@ -212,10 +212,6 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
     if req.method() != Method::GET {
         return Err(S::METHOD_NOT_ALLOWED);
     }
-    let _slot = app
-        .slots
-        .try_acquire()
-        .map_err(|_| S::SERVICE_UNAVAILABLE)?;
     let path = req.uri().path();
     if path == "/explorer/repos" {
         let repos: Vec<_> = app.repos.iter().map(|r| summary(r, &app)).collect();
