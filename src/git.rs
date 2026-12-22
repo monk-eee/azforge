@@ -632,11 +632,6 @@ impl Repo {
             v2,
         )
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-        #[cfg(target_os = "linux")]
-        if writer {
-            // This is only a throughput hint, not a requirement on the host.
-            let _ = rustix::pipe::fcntl_setpipe_size(&stdin, 1024 * 1024);
-        }
         // One default Linux pipe holds only a single pack write. A larger
         // pipe lets Git run ahead while Hyper drains the bounded queue.
         #[cfg(target_os = "linux")]
