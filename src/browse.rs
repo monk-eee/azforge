@@ -39,9 +39,7 @@ impl Default for History {
             plain: Semaphore::new(4),
             // Native walks spend part of their lifetime starting Git and
             // waiting on pipes. Allow overlap without unbounded processes.
-            slots: Semaphore::new(
-                (2 * std::thread::available_parallelism().map_or(2, usize::from)).clamp(4, 16),
-            ),
+            slots: Semaphore::new((2 * *crate::CPUS).clamp(4, 16)),
             needs_graph: AtomicBool::new(true),
         }
     }
