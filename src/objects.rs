@@ -1,13 +1,13 @@
 use crate::git::Repo;
 use axum::http::StatusCode as S;
 use azuniverse_runtime::exec;
-use gix::refs::packed::Buffer;
+use gix::refs::{file::loose::Reference, packed::Buffer};
 use gix::{ObjectId, Repository, object::Kind};
 use serde_json::{Value, json};
 use std::{
     io,
-    path::Path,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 fn missing<T>(_: T) -> S {
@@ -93,6 +93,7 @@ fn id(hex: &str) -> Result<ObjectId, S> {
 
 // Git replaces packed-refs atomically. Successive files may have identical
 // timestamps, so gix's mtime-only cache cannot distinguish all generations.
+// Keeping the file open stops its ID being reused.
 struct Generation {
     file: same_file::Handle,
     buffer: Buffer,
@@ -118,14 +119,10 @@ fn changed() -> gix::Error {
 
 impl PackedRefs {
     fn current(&self, db: &Repository) -> gix::Result<Option<Arc<Generation>>> {
-        let mut cache = self
-            .0
-            .lock()
-            .map_err(|_| gix::Error::from_error(io::Error::other("packed ref cache poisoned")))?;
         let Some(file) = packed_file(db)? else {
-            *cache = None;
             return Ok(None);
         };
+        let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.as_ref().is_none_or(|g| g.file != file) {
             let buffer = db.refs.open_packed_buffer()?.ok_or_else(changed)?;
             *cache = Some(Arc::new(Generation { file, buffer }));
@@ -134,44 +131,30 @@ impl PackedRefs {
     }
 }
 
-// Git publishes packed-refs before pruning loose files. Discard the whole
-// scan (including its cursor hash) if either source moved during the read.
-fn ref_snapshot<T>(
-    db: &Repository,
-    cache: &PackedRefs,
-    scan: impl Fn(Option<&Buffer>) -> gix::Result<T>,
-) -> Result<T, ReadError> {
+fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
     for _ in 0..4 {
-        let page = cache.current(db).and_then(|before| {
-            let result = scan(before.as_ref().map(|g| &g.buffer))?;
-            if before.as_ref().map(|g| &g.file) != packed_file(db)?.as_ref() {
-                return Err(changed());
-            }
-            Ok(result)
-        });
-        match page {
+        match read() {
             Err(e)
                 if e.downcast_any_ref::<io::Error>().is_some_and(|err| {
                     matches!(
                         err.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::Interrupted
                     ) || cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied
-                }) =>
-            {
-                continue;
-            }
+                }) => {}
             result => return result.map_err(ReadError::Git),
         }
     }
-    eprintln!("Git reference snapshot unstable during maintenance");
+    eprintln!("Git references kept changing during a read");
     Err(S::SERVICE_UNAVAILABLE.into())
 }
 
+// Git publishes packed-refs before pruning loose files, so a loose value is
+// current and packed-refs opened after a loose miss is at least as new.
 fn exact_ref(
     db: &Repository,
     exact: &str,
-    packed: Option<&Buffer>,
-    canonicalize: impl FnOnce(&Path) -> io::Result<std::path::PathBuf>,
+    packed: &PackedRefs,
+    canonicalize: impl FnOnce(&Path) -> io::Result<PathBuf>,
 ) -> gix::Result<Option<ObjectId>> {
     #[cfg(windows)]
     if exact.contains(['<', '>', '|', '"'])
@@ -180,67 +163,53 @@ fn exact_ref(
                 || part.encode_utf16().count() > 255
         })
     {
-        return packed_ref(packed, exact);
+        return packed_ref(db, packed, exact);
     }
-    // A filesystem lookup may return a differently cased loose ref. gix
-    // reports the spelling it was asked for, not the spelling on disk.
-    match db.refs.try_find_loose(exact) {
-        Ok(Some(r)) if r.name.as_bstr() == exact => {
-            let path = r.name.to_path()?;
-            let stored = canonicalize(&db.git_dir().join(path)).map_err(gix::Error::from_error)?;
-            if stored.ends_with(path) {
-                return Ok(r.target.try_id().map(ToOwned::to_owned));
+    let path = db.git_dir().join(exact);
+    match std::fs::read(&path) {
+        Ok(content) => {
+            let stored = canonicalize(&path).map_err(gix::Error::from_error)?;
+            if stored.ends_with(exact) {
+                let name = exact.try_into().map_err(gix::Error::from_error)?;
+                let found = Reference::try_from_path(name, &content, db.object_hash())?;
+                return Ok(found.target.try_id().map(ToOwned::to_owned));
             }
-            // On Windows a replaced file can canonicalize under $Extend\$Deleted.
-            // Only a real case-only twin permits consulting the packed value.
+            // Filesystems can open a ref under another spelling (case, Unicode
+            // form, a trailing dot). That ref isn't ours, but any other path is
+            // a file Git replaced: Windows moves those under $Extend\$Deleted.
             let root = db
                 .git_dir()
                 .canonicalize()
                 .map_err(gix::Error::from_error)?;
-            let relative = stored.strip_prefix(root).map_err(|_| changed())?;
-            if relative.to_string_lossy().replace('\\', "/").to_lowercase() != exact.to_lowercase()
+            let other = stored.strip_prefix(root).map_err(|_| changed())?;
+            let other = other.to_string_lossy().replace('\\', "/");
+            if !other.starts_with("refs/")
+                || <&gix::refs::FullNameRef>::try_from(other.as_str()).is_err()
             {
                 return Err(changed());
             }
         }
         Err(e)
-            if !e.downcast_any_ref::<std::io::Error>().is_some_and(|io| {
-                io.kind() == std::io::ErrorKind::InvalidFilename
-                    || cfg!(windows) && matches!(io.raw_os_error(), Some(87 | 123 | 206))
-            }) =>
-        {
-            return Err(e);
-        }
-        #[cfg(windows)]
-        Ok(_) => {
-            // gix treats permission denied (including delete-pending files)
-            // as a loose miss on Windows. Don't hide a live file in that case.
-            match db.git_dir().join(exact).metadata() {
-                Ok(meta) if meta.is_file() => return Err(changed()),
-                Err(e)
-                    if !matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound
-                            | io::ErrorKind::NotADirectory
-                            | io::ErrorKind::InvalidFilename
-                    ) =>
-                {
-                    return Err(gix::Error::from_error(e));
-                }
-                _ => {}
-            }
-        }
-        _ => {}
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::IsADirectory
+                    | io::ErrorKind::InvalidFilename
+            ) || cfg!(windows)
+                && (matches!(e.raw_os_error(), Some(87 | 123 | 206)) || path.is_dir()) => {}
+        Err(e) => return Err(gix::Error::from_error(e)),
     }
-    packed_ref(packed, exact)
+    packed_ref(db, packed, exact)
 }
 
 // Packed names need not be representable as files on this machine.
-fn packed_ref(packed: Option<&Buffer>, exact: &str) -> gix::Result<Option<ObjectId>> {
-    let Some(packed) = packed else {
+fn packed_ref(db: &Repository, packed: &PackedRefs, exact: &str) -> gix::Result<Option<ObjectId>> {
+    let Some(packed) = packed.current(db)? else {
         return Ok(None);
     };
     Ok(packed
+        .buffer
         .try_find(exact)?
         .filter(|r| r.name.as_bstr() == exact)
         .map(|r| r.target()))
@@ -261,8 +230,8 @@ fn superseded_loose_path_retries_instead_of_returning_an_older_pack() {
     fs::write(root.join(name), format!("{current}\n")).unwrap();
     let cache = PackedRefs::default();
     let first = Cell::new(true);
-    let result = ref_snapshot(&db, &cache, |packed| {
-        exact_ref(&db, name, packed, |path| {
+    let result = retry(|| {
+        exact_ref(&db, name, &cache, |path| {
             if first.replace(false) {
                 let removed = root.join("$Deleted");
                 fs::rename(path, &removed)?;
@@ -274,9 +243,7 @@ fn superseded_loose_path_retries_instead_of_returning_an_older_pack() {
         })
     });
     assert_eq!(result.ok().flatten().unwrap().to_string(), next);
-    let unstable = ref_snapshot(&db, &cache, |packed| {
-        exact_ref(&db, name, packed, |_| root.join("$Deleted").canonicalize())
-    });
+    let unstable = retry(|| exact_ref(&db, name, &cache, |_| root.join("$Deleted").canonicalize()));
     assert!(matches!(
         unstable,
         Err(ReadError::Request(S::SERVICE_UNAVAILABLE))
@@ -297,7 +264,7 @@ pub async fn resolve(
             if name.contains(['\\', '\0']) {
                 return Err(S::NOT_FOUND.into());
             }
-            ref_snapshot(db, &cache, |packed| {
+            retry(|| {
                 for k in ["heads", "tags"]
                     .into_iter()
                     .filter(|k| namespace.is_none_or(|ns| ns == *k))
@@ -306,7 +273,7 @@ pub async fn resolve(
                     if <&gix::refs::FullNameRef>::try_from(exact.as_str()).is_err() {
                         continue;
                     }
-                    if let Some(id) = exact_ref(db, &exact, packed, Path::canonicalize)? {
+                    if let Some(id) = exact_ref(db, &exact, &cache, Path::canonicalize)? {
                         return Ok(Some(id));
                     }
                 }
@@ -346,8 +313,10 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
         let _guard = &guard;
-        ref_snapshot(db, &cache, |packed| {
+        retry(|| {
             use gix::prelude::ReferenceExt;
+            let before = cache.current(db)?;
+            let packed = before.as_ref().map(|g| &g.buffer);
             let mut rows = Vec::new();
             let mut index = 0;
             let mut hash = Context::new(&SHA256);
@@ -379,6 +348,11 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
                     rows.push((name, sha.to_string()));
                 }
                 index += 1;
+            }
+            // Loose files may have been packed and pruned during the walk.
+            // Discard the page, including its cursor hash.
+            if before.as_ref().map(|g| &g.file) != packed_file(db)?.as_ref() {
+                return Err(changed());
             }
             Ok(RefPage {
                 rows,

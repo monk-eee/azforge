@@ -89,12 +89,14 @@ fn exact_refs_preserve_spelling_and_find_packed_only_names() {
     let mut packed = String::new();
     for kind in ["heads", "tags"] {
         fs::create_dir_all(repo.join(format!("refs/{kind}/Group"))).unwrap();
-        fs::write(
-            repo.join(format!("refs/{kind}/Group/Loose")),
-            format!("{head}\n"),
-        )
-        .unwrap();
-        for name in ["Group/loose", "aux", "a|b", &long, "zz\"q"] {
+        for name in ["Group/Loose", "Caf\u{e9}"] {
+            fs::write(
+                repo.join(format!("refs/{kind}/{name}")),
+                format!("{head}\n"),
+            )
+            .unwrap();
+        }
+        for name in ["Group./packed", "Group/loose", "aux", "a|b", &long, "zz\"q"] {
             packed.push_str(&format!("{other} refs/{kind}/{name}\n"));
         }
     }
@@ -104,6 +106,10 @@ fn exact_refs_preserve_spelling_and_find_packed_only_names() {
     for (kind, query, rows) in [("heads", "branch", "branches"), ("tags", "tag", "tags")] {
         for (name, sha) in [
             ("Group/Loose", Some(&head)),
+            ("Group./Loose", None),
+            ("Group./packed", Some(&other)),
+            ("Caf\u{e9}", Some(&head)),
+            ("Cafe\u{301}", None),
             ("GROUP/Loose", None),
             ("Group/LOOSE", None),
             ("Group/loose", Some(&other)),
