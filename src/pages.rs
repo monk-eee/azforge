@@ -140,6 +140,14 @@ pub async fn text(body: axum::body::Body, snapshot: &str, start: usize, key: &st
         Err(e) if more && e.error_len().is_none() => {
             std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)?
         }
+        Err(_) if key == "diff" => {
+            let text = String::from_utf8_lossy(&bytes);
+            return explorer(
+                serde_json::json!({(key):text}),
+                snapshot,
+                more.then_some(start + bytes.len()),
+            );
+        }
         Err(_) => return Err(S::UNSUPPORTED_MEDIA_TYPE),
     };
     if text.contains('\0') {

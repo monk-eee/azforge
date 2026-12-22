@@ -17,7 +17,9 @@ async function github(octokit, baseUrl) {
   phase = "App installation";
   const grant = await octokit.auth({ type: "installation" });
   assert.equal(grant.installationId, 42);
-  assert.equal((await api.get(repo)).data.full_name, "octo/docs");
+  const { data: metadata } = await api.get(repo);
+  assert.equal(metadata.full_name, "octo/docs");
+  assert.equal(metadata.owner.type, "Organization");
   phase = "getContent";
   const file = await api.getContent({ ...repo, ref: "preview", path: "README.md" });
   assert.equal(Buffer.from(file.data.content, "base64").toString(), "# Preview\n");
@@ -29,6 +31,7 @@ async function github(octokit, baseUrl) {
   phase = "compareCommits";
   const { data: diff } = await api.compareCommits({ ...repo, base: "main", head: "preview" });
   assert.equal(diff.base_commit.sha, parent);
+  assert.equal(diff.html_url, `${baseUrl}/octo/docs/compare/main...preview`);
   assert.equal(diff.commits[0].sha, tip.sha);
   assert.equal(diff.files[0].status, "modified");
   phase = "listCommits";
@@ -53,6 +56,7 @@ async function azure(base) {
   const history = await api.getCommitsBatch({ itemVersion: preview }, "docs", "site");
   assert.equal(history.length, 2);
   const [tip, parent] = history.map(c => c.commitId);
+  assert.equal(history[0].remoteUrl, `${base}/acme/site/_git/docs/commit/${tip}`);
   assert.equal(history[0].parents[0], parent);
   phase = "compareVersion";
   // compareVersion starts the walk; itemVersion is the excluded history.

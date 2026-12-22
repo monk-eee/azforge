@@ -17,6 +17,8 @@ use std::{
 mod bare;
 #[path = "native/catalog.rs"]
 mod catalog;
+#[path = "native/client_reads.rs"]
+mod client_reads;
 #[path = "native/identity.rs"]
 mod identity;
 #[path = "native/import.rs"]

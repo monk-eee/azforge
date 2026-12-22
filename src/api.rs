@@ -129,7 +129,7 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
             let full_name = format!("{}/{}", repo.owner, repo.name);
             return json_response(
                 json!({"id":repo.number,"name":repo.name,"full_name":full_name,
-                "owner":{"login":repo.owner,"html_url":format!("{}/{}",app.github_public_url,repo.owner)},
+                "owner":{"login":repo.owner,"type":"Organization","html_url":format!("{}/{}",app.github_public_url,repo.owner)},
                 "permissions":{"admin":false,"maintain":false,"push":access==Some(auth::Access::Write),"triage":false,"pull":access.is_some()},
                 "private":true,"archived":false,"html_url":format!("{}/{full_name}",app.github_public_url),
                 "default_branch":repo.default_branch,"clone_url":format!("{}{}",app.github_public_url,repo.route)}),
@@ -165,36 +165,37 @@ fn installation(app: &Forge, owner: &str, headers: &axum::http::HeaderMap, token
     )
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct Filters {
+    pub author: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+}
+
 pub fn history_filters(
     author: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
-) -> Result<Vec<String>, S> {
+) -> Result<Filters, S> {
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-    let mut args = Vec::new();
-    if let Some(author) = author {
-        if author.is_empty() || author.contains(['\r', '\n', '\0', '<', '>']) {
+    if author.is_some_and(|a| a.is_empty() || a.contains(['\r', '\n', '\0', '<', '>'])) {
+        return Err(S::BAD_REQUEST);
+    }
+    let parse = |value: &str| {
+        let instant = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| S::BAD_REQUEST)?;
+        if !(1970..=2099).contains(&instant.year()) {
             return Err(S::BAD_REQUEST);
         }
-        args.extend(["--fixed-strings".into(), "--regexp-ignore-case".into()]);
-        if author.contains('@') {
-            args.push(format!("--author=<{author}>"))
-        } else {
-            args.push(format!("--author={author} <"));
-            args.push(format!("--author=<{author}@"));
-            args.push(format!("--author=+{author}@users.noreply.github.com>"));
-        }
-    }
-    for (key, value) in [("since-as-filter", since), ("until", until)] {
-        if let Some(value) = value {
-            let instant = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| S::BAD_REQUEST)?;
-            if !(1970..=2099).contains(&instant.year()) {
-                return Err(S::BAD_REQUEST);
-            }
-            args.push(format!("--{key}=@{}", instant.unix_timestamp()));
-        }
-    }
-    Ok(args)
+        Ok(instant)
+    };
+    Ok(Filters {
+        author: author.map(str::to_ascii_lowercase),
+        since: since
+            .map(parse)
+            .transpose()?
+            .map(|t| t.unix_timestamp() + i64::from(t.nanosecond() != 0)),
+        until: until.map(parse).transpose()?.map(|t| t.unix_timestamp()),
+    })
 }
 
 async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) -> Reply {
@@ -202,7 +203,7 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
         "{}{prefix}/repos/{}/{}/{op}",
         app.github_api_public_url, repo.owner, repo.name
     );
-    let page = crate::pages::Github::new(q, 30)?;
+    let page = crate::pages::Github::new(q, if op.starts_with("commits/") { 300 } else { 30 })?;
     if op == "commits" {
         if q.keys().any(|key| {
             !matches!(
@@ -283,10 +284,14 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
         let object = if path.is_empty() {
             None
         } else {
-            match browse::object(repo, &sha, path, "blob").await {
-                Ok(id) => Some(id),
-                Err(S::UNSUPPORTED_MEDIA_TYPE) => None,
-                Err(error) => return Err(error),
+            match browse::entry(repo, &sha, path).await? {
+                (id, "commit") => {
+                    return json_response(
+                        json!({"type":"submodule","path":path,"name":path.rsplit('/').next(),"sha":id,"size":0,"download_url":null}),
+                    );
+                }
+                (_, "tree") => None,
+                (id, _) => Some(id),
             }
         };
         let Some(object) = object else {
@@ -321,7 +326,6 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
             repo,
             commit.parents.first().map(String::as_str),
             &commit.sha,
-            false,
             page.skip,
             page.size,
         )
@@ -448,13 +452,13 @@ async fn compare(app: &Forge, repo: &Repo, range: &str, q: &Params, url: &str) -
     commits.reverse();
     // Compare exposes the first 300 changed files on the first page only.
     let files = if page.skip == 0 {
-        crate::changes::files(repo, Some(common.trim()), &head, false, 0, 300)
+        crate::changes::files(repo, Some(common.trim()), &head, 0, 300)
             .await?
             .rows
     } else {
         Vec::new()
     };
     page.reply(url,q,
-        json!({"status":status,"ahead_by":ahead,"behind_by":behind,"total_commits":ahead,"commits":commits,"base_commit":{"sha":base},"merge_base_commit":{"sha":common.trim()},"files":files}),
+        json!({"html_url":format!("{}/{}/{}/compare/{range}",app.github_public_url,repo.owner,repo.name),"status":status,"ahead_by":ahead,"behind_by":behind,"total_commits":ahead,"commits":commits,"base_commit":{"sha":base},"merge_base_commit":{"sha":common.trim()},"files":files}),
         ahead)
 }

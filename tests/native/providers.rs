@@ -488,11 +488,13 @@ fn provider_links_filters_and_git_denials() {
         json!([])
     );
     let root=app.get("/acme/site/_apis/git/repositories/docs/items?version=preview&versionType=bRaNcH&api-version=7.1","azforge-reader",200);
+    assert_eq!(root["count"], 1);
+    let root = &root["value"][0];
     assert_eq!(root["isFolder"], true);
     assert_eq!(root["path"], "/");
     assert_eq!(root["gitObjectType"], "tree");
     for (route, credential, reason) in [
-        ("octo/other.git", token.as_str(), "GitHub:"),
+        ("octo/other.git", token.as_str(), "Repository not found."),
         ("acme/private/_git/docs", "azforge-reader", "TF401019"),
     ] {
         let diagnostics = git(

@@ -190,7 +190,7 @@ pub async fn read(
         let bytes = crate::transport::bounded(body, 50_000 * 64).await?;
         let batch = serde_json::from_slice(&bytes).map_err(|_| S::BAD_REQUEST)?;
         crate::auth::authorize(app, repo, token, false).await?;
-        return crate::changes::batch(repo, q, batch).await;
+        return crate::changes::batch(app, repo, q, batch).await;
     }
     let json_requested = q
         .get("$format")
@@ -209,7 +209,7 @@ pub async fn read(
             });
     match rest {
         [] => json_response(metadata(app, repo)),
-        ["commits", id] if browse::is_sha(id) => crate::changes::commit(repo, id, q).await,
+        ["commits", id] if browse::is_sha(id) => crate::changes::commit(app, repo, id, q).await,
         ["commits", id, "changes"] if browse::is_sha(id) => {
             crate::changes::commit_changes(repo, id, q).await
         }
@@ -267,20 +267,64 @@ pub async fn read(
                 .or(q.get("scopepath"))
                 .or(q.get("scopePath"))
                 .map_or("", String::as_str)
-                .trim_start_matches('/');
-            if path.is_empty() {
+                .trim_matches('/');
+            let (object, kind) = if path.is_empty() {
                 let tree = repo
                     .text(&["rev-parse", "--verify", &format!("{sha}^{{tree}}")])
                     .await?;
-                return json_response(
-                    json!({"objectId":tree.trim(),"commitId":sha,"gitObjectType":"tree","path":"/","isFolder":true}),
-                );
+                (tree.trim().to_owned(), "tree")
+            } else {
+                browse::entry(repo, &sha, path).await?
+            };
+            let mut item = json!({"objectId":object,"commitId":sha,"gitObjectType":kind,"path":format!("/{path}")});
+            if kind == "tree" {
+                item["isFolder"] = true.into();
+                if q.contains_key("path") {
+                    return json_response(item);
+                }
+                let mut entries = vec![item];
+                let level = q.get("recursionLevel").map(|v| v.to_ascii_lowercase());
+                let recursive = match level.as_deref() {
+                    None | Some("none" | "0") => return list(entries),
+                    Some("onelevel" | "1") => false,
+                    Some("full" | "120") => true,
+                    _ => return Err(S::BAD_REQUEST),
+                };
+                let snapshot =
+                    crate::pages::fingerprint(format!("items:{sha}:{path}:{recursive}").as_bytes());
+                let start = crate::pages::cursor(q, "continuationToken", &snapshot)?;
+                if start != 0 {
+                    entries.clear();
+                }
+                let (rows, total) = browse::tree(repo, &sha, path, recursive, start, 1000).await?;
+                let next = start.saturating_add(rows.len());
+                for row in rows {
+                    let mut child = json!({"path":format!("/{}",row["path"].as_str().ok_or(S::INTERNAL_SERVER_ERROR)?),"commitId":sha,"gitObjectType":row["type"],"objectId":row["sha"]});
+                    if row["type"] == "tree" {
+                        child["isFolder"] = true.into();
+                    }
+                    entries.push(child);
+                }
+                let mut response = list(entries)?;
+                if next < total {
+                    response.headers_mut().insert(
+                        "x-ms-continuationtoken",
+                        format!("{snapshot}.{next}")
+                            .parse()
+                            .map_err(|_| S::INTERNAL_SERVER_ERROR)?,
+                    );
+                }
+                return Ok(response);
             }
-            let object = browse::object(repo, &sha, path, "blob").await?;
+            if kind == "commit" {
+                return if q.contains_key("path") {
+                    json_response(item)
+                } else {
+                    list(vec![item])
+                };
+            }
             let format = if json_requested {
-                Format::Text(
-                    json!({"objectId":object,"commitId":sha,"gitObjectType":"blob","path":format!("/{path}")}),
-                )
+                Format::Text(item)
             } else {
                 Format::Raw
             };
@@ -377,7 +421,7 @@ pub async fn read(
             )?;
             let commits =
                 browse::filtered(repo, &sha, top, skip, filter("itemPath")?, &filters).await?;
-            list(commits.iter().map(browse::Commit::azure).collect())
+            list(commits.iter().map(|c| c.azure(app, repo)).collect())
         }
         _ => Err(S::NOT_FOUND),
     }

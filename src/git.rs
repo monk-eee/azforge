@@ -603,7 +603,7 @@ impl Repo {
         )
         .await
         .map_err(|_| S::NOT_FOUND)?;
-        String::from_utf8(bytes).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     pub async fn rpc(
         &self,

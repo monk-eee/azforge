@@ -60,7 +60,12 @@ clone, or a repository that borrows objects from another one.
 Keep the source still during import. A read-only mount works. Azforge reads
 the refs and streams reachable objects into its own store, without using
 your Git settings, hooks or remotes. Submodule entries stay in the tree;
-Azforge doesn't fetch the other repositories. Progress goes to stderr.
+GitHub contents show `submodule`, while Git trees and Azure items show
+`commit` with the recorded Gitlink SHA. Azforge never fetches them.
+Invalid UTF-8 in commit authors, messages and filenames is displayed
+as U+FFFD (`�`). These names aren't reversible; use Git to access the
+original bytes. Binary file content still needs a raw or base64 read.
+Progress goes to stderr.
 If you stop it, start again with the same arguments. After a successful
 import, you can remove the source. Later pushes change only the managed copy.
 
@@ -115,6 +120,12 @@ and commits default to 30 entries. Use `per_page` (up to 100) and `page`
 to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
 `continuationToken` with the same filter. `$top` accepts up to 1,000 refs.
 For Azure commits, use `$skip` and `$top`.
+
+The first filtered GitHub history page counts matching commits for the
+exact `last` link. Other pages share that count for the same commit SHA,
+path and filters. Each repository retains up to 1,024 counts and small pages
+combined, enough for a 500-file build within a 2 MiB log-text budget.
+Larger pages aren't cached. Disconnecting drops the active Git stream.
 
 ## Environment-only containers
 
@@ -204,9 +215,13 @@ grant for `GET /rate_limit` (synthetic `rate`, `resources.core` and
   Blob content is base64.
 - `/commits?sha=preview&per_page=1` returns the newest matching commit
   (1–100 results, default 30). Filter by `path`, `author`, `since` and
-  `until` (RFC 3339). Author matching uses local Git author names and
-  email addresses, not an upstream account directory. `/commits/preview`
-  includes parents, author, committer and a page of changed `files`.
+  `until` (RFC 3339). Match the whole author email or synthetic login
+  (the email local part, or `login` in `id+login@users.noreply.github.com`),
+  ignoring ASCII case. There is no upstream account lookup. Azure also
+  accepts the exact display name. Time filters use the committer date,
+  including when a parent has a later timestamp than its child.
+  `/commits/preview` includes parents, author, committer and up to 300
+  changed `files` per page by default; explicit `per_page` is 1–100.
   `/compare/main...preview` reports divergence and pages through commits
   (default 250), with the first 300 file names and statuses on page one.
 
@@ -247,7 +262,10 @@ JSON (UTF-8 item text, base64 blob content). `path`, `versionDescriptor.version`
 and `versionDescriptor.versionType` are also supported. Version types:
 `branch`, `tag` or `commit`, in any case, or SDK values `0`, `1` or `2`
 respectively. Omit `path` and `scopePath`
-to get the root tree item at the selected version.
+to get a list containing the root tree at the selected version. `path=/`
+returns the root item directly. Add `recursionLevel=OneLevel` or `Full`
+to an item list to enumerate descendants, following `x-ms-continuationtoken`
+as `continuationToken` for directories with more than 1,000 entries.
 
 Append `api-version=7.1` to these repository-relative requests:
 
@@ -258,7 +276,7 @@ Append `api-version=7.1` to these repository-relative requests:
 - `POST /commitsBatch` accepts `{"ids":["<commit SHA>"]}` or a history
   query with `itemVersion`, optional `compareVersion` and `itemPath`.
   With both versions, walk from `compareVersion`, excluding the history
-  reachable from `itemVersion`.
+  reachable from `itemVersion`, as described by [Microsoft's batch query](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/commits/get-commits-batch?view=azure-devops-rest-7.1#request-body).
   For example, `{"itemVersion":{"version":"preview","versionType":"branch"}}`.
   Use `$skip` and `$top` to page through `value`.
 - `GET /diffs/commits?baseVersion=main&targetVersion=preview` returns
