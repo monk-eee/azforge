@@ -68,6 +68,38 @@ Azguard served a nonempty key set, explicitly restarting the same
 container passed the [two-provider proof](../docs/compatibility.md#signed-azure-and-one-stock-image).
 Have the host gate startup or restart the failed process after readiness.
 
+### Synthetic pack check
+
+For the offline graph, the exported consumer pack included a second
+container component `identity` with artifact `issuer-image`, output
+`identity` (`identity-v1`, port 10050) and an HTTP case for the seeded
+tenant's OIDC discovery path. That case expected status 200, a JSON object
+and the `discovery_sha256` emitted by `issuer-proof.py --derived-image`.
+The `requires` and `wiring` declarations above connected the two components.
+An unwired input failed `pack check` with `Unsatisfied required input azforge.identity.`
+
+Use the [offline handoff](#offline-handoff) below on the consumer export.
+Set `AZFORGE_IMAGE` and `AZFORGE_REV` to the **derived** manifest and recipe
+revision, substitute the consumer's repository for the Azforge repository,
+and include these additional arguments in `pack stage`:
+
+```sh
+--image "issuer-image=$ISSUER_IMAGE" --platform issuer-image=linux/amd64 \
+--repo issuer-image=https://github.com/monk-eee/azguard --rev "issuer-image=$ISSUER_REV"
+```
+
+The synthetic export passed `pack check`, `pack stage`, locked `pack check`
+and `pack compose` with local derived manifest
+`sha256:e16d659eeb72a4d8c45f05da4a0b2fe7b0630ca1e62c6e0997bb285135fa4c1c`,
+Azguard 0.2.0 and Smokey 0.1.1. The staged pack digest was
+`2fbc8d6afb816cdaf9d9c17fd3bb6dc2cee11da1b7f51c29315e75140637f597`.
+The resulting `azforge` service used that exact image and
+`depends_on.identity.condition: service_healthy`. This is **graph evidence
+only**. The generated probe used HTTP discovery, not HTTPS JWKS, and the
+plan did not supply a trust volume or seed the issuer. The consumer must
+provide those before managed execution. The separate Podman test mounted
+the CA and ran the real clients; no FSTOP launch or approval is implied.
+
 ## What config-env/v1 supports
 
 `config-env/v1` accepts short literal identifiers on a pack-native service
