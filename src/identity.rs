@@ -124,6 +124,7 @@ impl Options {
         if let Some(path) = self.azure_ca_file {
             let file = tokio::fs::File::open(path).await?;
             let mut pem = Vec::new();
+            // A private test CA bundle is parsed in memory, unlike streamed Git traffic.
             if !file.metadata().await?.is_file()
                 || url.scheme() != "https"
                 || file.take(65537).read_to_end(&mut pem).await? > 65536
@@ -179,6 +180,7 @@ async fn fetch(client: &Client, url: &Url) -> io::Result<KeySet> {
         return Err(failure());
     }
     let mut bytes = Vec::new();
+    // The validator parses a complete key set. Enforce its size before buffering.
     while let Some(chunk) = response.chunk().await.map_err(|_| failure())? {
         if chunk.len() > MAX_JWKS_BYTES - bytes.len() {
             return Err(failure());

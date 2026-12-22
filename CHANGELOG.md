@@ -2,6 +2,8 @@
 
 ## 0.1.0
 
+- Unknown Git destinations return `404`. A push never creates a repository.
+
 Azforge's first release candidate runs local GitHub and Azure Repos
 fixtures over Git Smart HTTP. Use it with synthetic data only.
 

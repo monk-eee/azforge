@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub struct Grant {
-    repos: Vec<u32>,
+    repos: std::collections::HashSet<u64>,
     write: bool,
     expires: OffsetDateTime,
 }
@@ -40,7 +40,7 @@ pub fn credential(headers: &HeaderMap, installation_route: bool) -> Result<Strin
 }
 
 pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Result<(), S> {
-    if let Some(project) = repo.project {
+    if let Some(project) = repo.project.as_deref() {
         return crate::identity::access(app, token)
             .await?
             .allows(project, write)
@@ -53,7 +53,7 @@ pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Re
 pub async fn installation(
     app: &Forge,
     token: &str,
-    repo: Option<u32>,
+    repo: Option<u64>,
     write: bool,
 ) -> Result<(), S> {
     let tokens = app.tokens.lock().await;
@@ -86,7 +86,7 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Id {
-    Number(u32),
+    Number(u64),
     Text(String),
 }
 #[derive(Deserialize, Default)]
@@ -108,7 +108,7 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
         other => other,
     };
     let req: Request = serde_json::from_slice(body).map_err(|_| S::UNPROCESSABLE_ENTITY)?;
-    let installed = app.repos.iter().filter(|r| r.project.is_none());
+    let installed = app.repos.rows().iter().filter(|r| r.project.is_none());
     let repos = match (req.repositories, req.repository_ids) {
         (None, None) => installed.map(|r| r.number).collect(),
         (Some(names), None) if !names.is_empty() => names
@@ -116,11 +116,11 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
             .map(|name| {
                 installed
                     .clone()
-                    .find(|r| r.name == name)
+                    .find(|r| r.name == *name)
                     .map(|r| r.number)
                     .ok_or(S::FORBIDDEN)
             })
-            .collect::<Result<Vec<_>, _>>()?,
+            .collect::<Result<_, _>>()?,
         (None, Some(ids)) if !ids.is_empty() => ids
             .into_iter()
             .map(|id| {
@@ -137,13 +137,15 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
                     .map(|r| r.number)
                     .ok_or(S::FORBIDDEN)
             })
-            .collect::<Result<Vec<_>, _>>()?,
+            .collect::<Result<_, _>>()?,
         _ => return Err(S::UNPROCESSABLE_ENTITY),
     };
     let write = matches!(req.permissions.contents, Access::Write);
     let mut tokens = app.tokens.lock().await;
     let now = OffsetDateTime::from(app.clock.now());
     tokens.retain(|_, g| g.expires > now);
+    // Each live grant occupies memory until expiry or revocation. Keep the
+    // grant table bounded without evicting another client's valid token.
     if tokens.len() >= 1024 {
         return Err(S::TOO_MANY_REQUESTS);
     }
@@ -187,7 +189,8 @@ mod tests {
     async fn cached_token_expires_at_exact_boundary() {
         let root = tempfile::tempdir_in(".").unwrap();
         let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
-        let app = Forge {
+        let app = Arc::new(Forge {
+            stop: azuniverse_runtime::Shutdown::new(),
             identity: None,
             app_key: None,
             clock: clock.clone(),
@@ -197,10 +200,7 @@ mod tests {
             azure_public_url: "http://127.0.0.1".into(),
             repos: crate::git::seed(root.path()).await.unwrap(),
             tokens: Default::default(),
-            slots: Arc::new(tokio::sync::Semaphore::new(1)),
-            uploads: tokio::sync::Semaphore::new(1),
-            downloads: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
+        });
         let grant = issue(&app, br#"{"repositories":["docs"]}"#).await.unwrap();
         let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

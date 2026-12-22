@@ -31,3 +31,13 @@ against its first parent, or the empty tree for a root commit. Permissions
 are display-only synthetic summaries, not grants. Render all repository
 content as text. Use non-2xx responses for invalid, missing, oversized or
 unsupported content. No upstream requests or provider administration.
+
+For repositories, refs, commits, trees, files and diffs, pass `nextCursor` back as
+`cursor` with the same URL and query parameters. Stop when `nextCursor`
+is absent. Keep the original commit SHA to stay on the same snapshot
+even if a branch moves. If refs change between pages, the next request
+returns 409. Start again without the cursor.
+
+Pages contain up to 100 refs (branches then tags), 50 commits, 100 tree
+entries or 256 KiB of UTF-8. Concatenate text or diff chunks exactly,
+without adding newlines. A page can end in the middle of a line.
