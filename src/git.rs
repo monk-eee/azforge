@@ -28,6 +28,7 @@ pub struct Repo {
     dir: PathBuf,
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     pub(crate) ref_files: Arc<RwLock<()>>,
+    pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
@@ -226,6 +227,7 @@ async fn open(
         dir,
         objects: Arc::new(objects),
         ref_files: Arc::default(),
+        packed_refs: Arc::default(),
         store_lock,
         push: Arc::default(),
         transfers: Arc::default(),
@@ -502,6 +504,82 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
         return Err(io::Error::other(format!("git {} failed", args[0])));
     }
     Ok(result)
+}
+
+// Older versions replace and delete files in a way Windows refuses while
+// gix has a pack mapped, so they can't repack.
+#[cfg(windows)]
+const OLDEST: [u32; 3] = [2, 48, 1];
+
+#[cfg(windows)]
+fn version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.strip_prefix("git version ")?.split('.').map(|part| {
+        let end = part.find(|c: char| !c.is_ascii_digit());
+        part[..end.unwrap_or(part.len())].parse().ok()
+    });
+    Some([
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ])
+}
+
+#[cfg(windows)]
+pub async fn require_supported() -> io::Result<()> {
+    let [major, minor, patch] = OLDEST;
+    let needed = format!("Azforge needs Git for Windows {major}.{minor}.{patch} or newer");
+    let here = Path::new(".");
+    let output = run(here, &["version"], &[]).await.map_err(|e| {
+        io::Error::other(if e.kind() == io::ErrorKind::NotFound {
+            format!("{needed}, but there is no git.exe on PATH")
+        } else {
+            format!("{needed}, but asking Git for its version failed: {e}")
+        })
+    })?;
+    let text = String::from_utf8_lossy(&output);
+    let text = text.trim();
+    let Some(found) = version(text) else {
+        return Err(io::Error::other(format!(
+            "{needed}, but the version it reported can't be read: {text:?}"
+        )));
+    };
+    if found >= OLDEST {
+        return Ok(());
+    }
+    let place = run(here, &["--exec-path"], &[]).await.unwrap_or_default();
+    Err(io::Error::other(format!(
+        "{needed}, but found {text} ({}). Older versions can't tidy up a repository while Azforge has it open",
+        String::from_utf8_lossy(&place).trim()
+    )))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn git_versions_compare_as_numbers() {
+    let supported = |text: &str| version(&format!("git version {text}")).map(|v| v >= OLDEST);
+    for text in [
+        "2.48.1",
+        "2.48.1.windows.1",
+        "2.48.1.vfs.0.0",
+        "2.49.0-rc1",
+        "2.100.0",
+        "3.0",
+    ] {
+        assert_eq!(supported(text), Some(true), "{text}");
+    }
+    for text in [
+        "2.5.0",
+        "2.47.1.windows.1",
+        "2.48.0",
+        "2.48.0.windows.1",
+        "1.99.9",
+    ] {
+        assert_eq!(supported(text), Some(false), "{text}");
+    }
+    for text in ["", "two", "2", "2.", "99999999999.1"] {
+        assert_eq!(supported(text), None, "{text}");
+    }
+    assert_eq!(version("2.48.1"), None);
 }
 
 async fn pump(

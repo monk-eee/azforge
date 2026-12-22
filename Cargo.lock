@@ -383,6 +383,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "winapi-util",
  "x509-parser",
 ]
 
