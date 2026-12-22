@@ -42,7 +42,7 @@ pub(crate) fn plain(meta: &std::fs::Metadata) -> bool {
 }
 
 // Resolve existing parents even when the data directory is about to be created.
-fn location(path: &Path) -> io::Result<PathBuf> {
+fn location(path: &Path, reject_links: bool) -> io::Result<PathBuf> {
     let mut full = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
@@ -58,7 +58,7 @@ fn location(path: &Path) -> io::Result<PathBuf> {
             _ => full.push(component),
         }
         match std::fs::symlink_metadata(&full) {
-            Ok(meta) if !plain(&meta) => {
+            Ok(meta) if reject_links && !plain(&meta) => {
                 return Err(io::Error::other("links are not allowed in import paths"));
             }
             Ok(_) => full = full.canonicalize()?,
@@ -94,8 +94,8 @@ pub fn recover(root: &Path) -> io::Result<()> {
 impl Source {
     pub fn check(&self, root: &Path) -> io::Result<()> {
         let (Self::Folder(path) | Self::Bare(path)) = self;
-        let input = location(path)?;
-        let store = location(root)?;
+        let input = location(path, true)?;
+        let store = location(root, false)?;
         if store.starts_with(&input) || input.starts_with(&store) {
             return Err(io::Error::other(
                 "source and data directory must not overlap",
