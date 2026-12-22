@@ -81,6 +81,8 @@ azforge serve --data-dir ./azforge-data
 ```
 
 Don't point it at a Git repository you care about.
+Azforge streams large pushes and clones. If you need to cap disk use,
+set a quota on the directory.
 
 ## Install without a container
 
@@ -107,6 +109,7 @@ Or build it from a checkout with `cargo run --locked -- serve`.
 [Azuniverse](https://github.com/monk-eee/azuniverse) has a Git explorer for the
 repositories, commits, files and diffs. Set `AZUNIVERSE_ADMIN_URL` to your local
 Azuniverse address before starting Azforge and it shows up there. It's optional.
+If you're building your own viewer, see the [explorer API](docs/explorer.md).
 
 ## What it doesn't do
 

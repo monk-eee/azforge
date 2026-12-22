@@ -8,11 +8,17 @@ real tokens.
 
 - `git clone`, `fetch` and `push` work as normal. What you push shows up straight
   away in the GitHub or Azure Repos API.
+- Large repositories work too. Git transfers stream in both directions, so you
+  don't need to split a large push into smaller ones.
 - Test access properly: read-only and write tokens, expired tokens, and projects
   you aren't allowed into.
 - Use the built-in logins, or have Azforge check signed GitHub App requests and
   Azure tokens from a local issuer such as Azguard.
-- One container serves both. Everything can be set with environment variables.
+- One container serves both. Set the public addresses and sign-in options
+  with environment variables.
+
+**Benchmarks pending:** Add the measured clone and push times alongside plain
+Git before publishing.
 
 ### Try it
 

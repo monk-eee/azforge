@@ -60,8 +60,9 @@ prints `# Azforge`, the contents of `README.md` on `main`.
 ## Environment variables
 
 If you can't change the container's start command, set the options in its
-environment. Every `serve` flag has a matching variable. A flag wins over
-the variable. Run `azforge serve --help` for the full list.
+environment. A flag wins over the matching variable. For example, the
+release image starts with `--bind 0.0.0.0`, so setting `AZFORGE_BIND`
+alone won't change it. Run `azforge serve --help` for the full list.
 
 | Set this | When you need to |
 | --- | --- |
@@ -77,8 +78,9 @@ credentials, query or fragment. Changing the advertised address doesn't
 set up DNS or HTTPS. Route both names to Azforge and have your client trust
 the proxy's test certificate. The explorer still uses the local address.
 
-Azforge won't start if you misspell an `AZFORGE_*` name, change its case or leave a sign-in
-setting blank, even if it contains only spaces. Remove unused settings.
+Azforge won't start if you misspell an `AZFORGE_*` name, change its case
+or leave a sign-in setting blank, even if it contains only spaces.
+Remove unused settings.
 Blank ports and public URLs are ignored. Use `true` or `false` for switches.
 
 ## Signed App requests
@@ -156,15 +158,16 @@ For these `GET` requests, start with `/repos/octo/docs` or `/repos/octo/other`.
 | Nothing | Repository details and `clone_url`. |
 | `/branches` | Branch names and commit IDs. |
 | `/git/ref/{ref}` or `/git/refs/{prefix}` | One ref or a list of matching refs. Use `heads/main` for the main branch. |
-| `/commits` | History from `sha` (default `main`). Filter by `path` before paging with `page` (starts at 1) and `per_page` (1–100, default 30). |
+| `/commits` | History from `sha` (default `main`). Filter by `path` to see changes to one file. |
 | `/commits/{ref}` | Commit ID, message and tree ID. Encode slashes in branch names as `%2F`. |
 | `/compare/{base}...{head}` | How far ahead or behind, up to 250 commits by default and the first 300 changed file names on page one. |
 | `/contents` or `/contents/{path}` | Directory entries or a base64 file. Use `ref` to choose a revision. |
 | `/git/trees/{sha}` | Commit tree or subtree. Add `recursive=1` to include children. |
 | `/git/blobs/{sha}` | Base64 file contents. |
 
-Follow `rel="next"` in the `Link` header to get the next page. Branches and
-commits default to 30 entries. Use `per_page` to request up to 100.
+Follow the URL marked `rel="next"` in the `Link` header. Branches and
+commits default to 30 entries per page. For a long comparison, set
+`per_page` (1–100) on the first request to keep the page size the same.
 
 ## Azure Repos API
 
@@ -189,8 +192,9 @@ For the next requests, start with the repository address, such as
 | `/blobs/{sha}` | A file selected by object ID. |
 
 For refs and trees, use `$top` to request up to 1,000 entries. If you get an
-`x-ms-continuationtoken` header, repeat the request with its value as
-`continuationToken`. If the refs changed, start again after a `409`.
+`x-ms-continuationtoken` header, repeat the same request with its value as
+`continuationToken`. If refs change between pages, `409` means you need to
+start again without the token.
 
 Items and blobs return bytes. Request `Accept: application/json`, `$format=json`
 or `includeContent=true` for JSON with UTF-8 item text or base64 blob content.
