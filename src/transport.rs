@@ -231,43 +231,36 @@ async fn forward_prefix(
     mut input: impl AsyncRead + Unpin,
     stdin: &mut tokio::process::ChildStdin,
 ) -> Result<Vec<u8>, S> {
-    // Continue reading the socket while Git drains its pipe. Both futures
-    // are scoped to the upload, including cancellation on shutdown.
-    const PIPE: usize = 64 * 1024;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-    let receive = async move {
-        let mut held = Vec::new();
-        loop {
-            let mut chunk = Vec::with_capacity(PIPE);
-            while chunk.len() < PIPE {
-                let n = tokio::time::timeout(IDLE, input.read_buf(&mut chunk))
-                    .await
-                    .map_err(|_| S::REQUEST_TIMEOUT)?
-                    .map_err(|_| S::BAD_REQUEST)?;
-                if n == 0 {
-                    // Keep the checksum or delete-only flush out of Git
-                    // until framing, gzip CRC and authorization all pass.
-                    if held.is_empty() {
-                        return Ok(chunk);
-                    }
-                    held.extend_from_slice(&chunk);
-                    return Ok(held);
-                }
+    // Git can publish refs as soon as the pack checksum or delete-only flush
+    // arrives. Withhold the final pipe buffer until HTTP framing and gzip
+    // CRC are valid, so even a small receive-pack goes to Git in one write.
+    const PIPE: usize = 32 * 1024;
+    let mut current = vec![0; PIPE];
+    let mut held = Vec::new();
+    let mut filled = 0;
+    loop {
+        let n = read(&mut input, &mut current[filled..]).await?;
+        if n == 0 {
+            current.truncate(filled);
+            if held.is_empty() {
+                return Ok(current);
             }
-            if !held.is_empty() {
-                tx.send(held).await.map_err(|_| S::BAD_REQUEST)?;
+            held.extend_from_slice(&current);
+            return Ok(held);
+        }
+        filled += n;
+        if filled == PIPE {
+            if held.is_empty() {
+                held.resize(PIPE, 0);
+            } else {
+                stdin.write_all(&held).await.map_err(|_| S::BAD_REQUEST)?;
             }
-            held = chunk;
+            // Keep the checksum back without shifting 32 KiB for each
+            // fragmented HTTP read. Only full buffers cross the pipe.
+            std::mem::swap(&mut current, &mut held);
+            filled = 0;
         }
-    };
-    let forward = async {
-        while let Some(chunk) = rx.recv().await {
-            stdin.write_all(&chunk).await.map_err(|_| S::BAD_REQUEST)?;
-        }
-        Ok::<_, S>(())
-    };
-    let (tail, ()) = tokio::try_join!(receive, forward)?;
-    Ok(tail)
+    }
 }
 
 #[cfg(test)]

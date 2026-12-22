@@ -404,7 +404,7 @@ async fn pump(
     writer: bool,
 ) -> io::Result<()> {
     loop {
-        let mut chunk = Vec::with_capacity(128 * 1024);
+        let mut chunk = Vec::with_capacity(64 * 1024);
         let n = stdout.read_buf(&mut chunk).await?;
         if n == 0 {
             return Ok(());
@@ -648,21 +648,9 @@ impl Repo {
             v2,
         )
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-        #[cfg(target_os = "linux")]
-        if writer {
-            // This is only a throughput hint, not a requirement on the host.
-            let _ = rustix::pipe::fcntl_setpipe_size(&stdin, 1024 * 1024);
-        }
-        // One default Linux pipe holds only a single pack write. A larger
-        // pipe lets Git run ahead while Hyper drains the bounded queue.
-        #[cfg(target_os = "linux")]
-        if !advertise && !writer {
-            // The kernel or container may restrict pipe growth. The default
-            // remains usable, including under per-user pipe memory pressure.
-            let _ = rustix::pipe::fcntl_setpipe_size(&stdout, 1024 * 1024);
-        }
-        let (tx, rx) = mpsc::channel(if writer || advertise { 4 } else { 8 });
-        let task = exec::spawn_balanced(async move {
+        // Allow the pipe to run ahead while Hyper flushes a socket write.
+        let (tx, rx) = mpsc::channel(4);
+        let task = exec::spawn(async move {
             let _transfer = transfer;
             let mut guard = None;
             let mut stdout = stdout;
