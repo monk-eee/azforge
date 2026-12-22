@@ -26,7 +26,10 @@ use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, RwLock},
+};
 
 #[derive(Parser)]
 #[command(version)]
@@ -160,7 +163,8 @@ struct Forge {
     github_api_public_url: String,
     azure_public_url: String,
     repos: catalog::Catalog,
-    tokens: Arc<Mutex<auth::Tokens>>,
+    tokens: Arc<RwLock<auth::Tokens>>,
+    token_writer: Arc<Mutex<()>>,
     token_file: Option<PathBuf>,
 }
 type Shared = Arc<Forge>;
@@ -374,7 +378,8 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         github_public_url: github_public_url.unwrap_or_else(|| fallback.clone()),
         azure_public_url: azure_public_url.unwrap_or(fallback),
         repos,
-        tokens: Arc::new(Mutex::new(tokens)),
+        tokens: Arc::new(RwLock::new(tokens)),
+        token_writer: Default::default(),
         token_file,
     });
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
