@@ -1,12 +1,4 @@
-use std::{
-    collections::VecDeque,
-    io::Read,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{io::Read, time::Duration};
 
 use crate::git::LIMIT;
 use axum::{
@@ -17,7 +9,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use azuniverse_runtime::Shutdown;
+use azuniverse_runtime::{Shutdown, exec};
 use flate2::bufread::GzDecoder;
 use futures_util::StreamExt;
 use hyper::server::conn::http1;
@@ -27,7 +19,7 @@ use hyper_util::{
 };
 use tokio::{
     net::TcpListener,
-    task::{AbortHandle, JoinSet},
+    sync::watch,
     time::{Instant, timeout_at},
 };
 
@@ -63,34 +55,20 @@ async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut(
 }
 
 pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std::io::Result<()> {
-    let mut jobs = JoinSet::new();
-    let mut pending: VecDeque<(Arc<AtomicBool>, AbortHandle)> = VecDeque::new();
+    let (drain, open) = watch::channel(());
     loop {
         tokio::select! {
             () = stop.wait() => break,
-            Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
             (stream, _) = accept(|| listener.accept()) => {
-                pending.retain(|(claimed, job)| !job.is_finished() && !claimed.load(Ordering::Relaxed));
-                if jobs.len() >= 128 {
-                    // Reclaim only connections that have not submitted a
-                    // request. A slow header cannot starve the ready probe.
-                    let Some((claimed, job)) = pending.pop_front() else { continue };
-                    if claimed.swap(true, Ordering::Relaxed) { continue }
-                    job.abort();
-                    jobs.join_next().await;
-                }
-                let claimed = Arc::new(AtomicBool::new(false));
-                let mark = claimed.clone();
-                let admission = axum::middleware::from_fn(move |req: Request, next: Next| {
-                    mark.store(true, Ordering::Relaxed);
-                    next.run(req)
-                });
-                let service = TowerToHyperService::new(router.clone().layer(admission));
+                let service = TowerToHyperService::new(router.clone());
                 let stopping = stop.clone();
-                let job = jobs.spawn(async move {
+                let guard = open.clone();
+                drop(exec::spawn_balanced(async move {
+                    let _guard = guard;
                     let connection = http1::Builder::new()
                         .timer(TokioTimer::new())
                         .half_close(true)
+                        // Before headers finish, there is no request to drain on shutdown.
                         .header_read_timeout(Duration::from_secs(5))
                         .serve_connection(TokioIo::new(stream), service);
                     tokio::pin!(connection);
@@ -101,20 +79,13 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                             let _ = connection.await;
                         }
                     }
-                });
-                pending.push_back((claimed, job));
+                }));
             }
         }
     }
     drop(listener);
-    if tokio::time::timeout(Duration::from_secs(3), async {
-        while jobs.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        jobs.shutdown().await;
-    }
+    drop(open);
+    drain.closed().await;
     Ok(())
 }
 
@@ -201,6 +172,40 @@ pub async fn git_body(headers: &HeaderMap, body: Body) -> Result<Bytes, S> {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn connections_run_on_distinct_arty_workers() {
+        use azuniverse_runtime::{BootOptions, boot};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let workers = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = Router::new().route(
+                "/",
+                axum::routing::get(|| async { std::thread::current().name().unwrap().to_owned() }),
+            );
+            let stop = Shutdown::new();
+            let server = exec::spawn(serve(listener, router, stop.clone()));
+            let mut workers = std::collections::HashSet::new();
+            for _ in 0..4 {
+                let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+                sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                sock.read_to_string(&mut response).await.unwrap();
+                workers.insert(response.split_once("\r\n\r\n").unwrap().1.to_owned());
+            }
+            stop.trigger();
+            server.await.unwrap().unwrap();
+            workers
+        })
+        .unwrap();
+        assert!(workers.iter().all(|w| w.starts_with("forge-test-async-")));
+        if std::thread::available_parallelism().unwrap().get() > 1 {
+            assert!(workers.len() > 1);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn transient_accept_failure_backs_off_then_recovers() {

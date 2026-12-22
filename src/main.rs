@@ -13,7 +13,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use azuniverse_runtime::{Shutdown, shutdown_on_signal};
+use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
@@ -221,8 +221,14 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
         .await;
 }
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
+    let cli = cli();
+    boot::disable_seismograph_recording();
+    boot::block_on_with(&BootOptions::new("azforge"), |_| serve(cli))
+        .map_err(|e| io::Error::other(e.to_string()))?
+}
+
+async fn serve(cli: Cli) -> io::Result<()> {
     let Cli::Serve {
         port,
         admin_port,
@@ -237,7 +243,7 @@ async fn main() -> io::Result<()> {
         github_app_issuer,
         azure,
         ..
-    } = cli();
+    } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
         (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
         (None, None) => None,
