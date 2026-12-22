@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import statistics
 import subprocess
 import sys
@@ -40,12 +41,12 @@ import syscalls
 HERE = Path(__file__).parent
 CLIENT_TIMEOUT = 1800
 FULL = ["startup", "clone", "cold-clone", "shallow", "fetch", "push-small", "push-all", "pack",
-        "parallel-clone", "parallel-pack", "clone-while-pushing", "slow-client", "history", "rest"]
+        "parallel-clone", "parallel-pack", "clone-while-pushing", "slow-client", "clone-https", "history", "rest"]
 # "rest-commit" is the part of "rest" that reads path history.
 CHOICES = [*FULL, "rest-commit"]
 PLANS = {
     "small": dict(reps=7, scenarios=["startup", "clone", "shallow", "fetch", "push-small", "push-all",
-                                     "parallel-clone", "history", "rest"], parallel=[1, 4, 16, 32]),
+                                     "parallel-clone", "clone-https", "history", "rest"], parallel=[1, 4, 16, 32]),
     "medium": dict(reps=5, scenarios=FULL, parallel=[1, 4, 16, 32]),
     "large": dict(reps=3, scenarios=["startup", "clone", "cold-clone", "shallow", "fetch", "push-small",
                                      "push-all", "pack", "parallel-pack", "history", "rest"], parallel=[1, 4, 16]),
@@ -61,8 +62,10 @@ class WindowClosed(Exception):
 class Target:
     """One running server with a disposable copy of the dataset."""
 
-    def __init__(self, bench, kind, home):
-        self.bench, self.kind, self.home = bench, kind, home
+    def __init__(self, bench, kind, home, tls=None):
+        self.bench, self.kind, self.home, self.tls = bench, kind, home, tls
+        # OpenSSL on Windows too: its own TLS wants a revocation server for this certificate.
+        self.settings = {"http.sslBackend": "openssl", "http.sslCAInfo": str(tls[0])} if tls else {}
         self.root = bench.work / "run" / f"{kind}-{time():.6f}"
         shutil.copytree(bench.template, self.root)
         remove(self.root / "gh-docs")
@@ -75,8 +78,10 @@ class Target:
         if self.kind not in self.bench.builds:
             args = [sys.executable, str(HERE / "baseline.py"), "--root", str(self.root)]
             args += ["--check-objects"] if self.kind == "checked" else []
+            args += ["--tls", *map(str, self.tls)] if self.tls else []
         else:
             args = self.bench.command(self.kind, self.root)
+            args += ["--tls-cert", str(self.tls[0]), "--tls-key", str(self.tls[1])] if self.tls else []
         self.log = open(self.bench.work / f"{self.kind}.log", "ab")
         begin = monotonic()
         self.process = self.tree.spawn([*self.bench.wrap, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
@@ -88,12 +93,13 @@ class Target:
         self.port = int(self.url.rsplit(":", 1)[1])
         self.token = None
         if self.kind in self.bench.builds:
-            urlopen(f"{self.url}/readyz", timeout=30).read()
+            trust = ssl.create_default_context(cafile=self.tls[0]) if self.tls else None
+            urlopen(f"{self.url}/readyz", timeout=30, context=trust).read()
             self.startup = monotonic() - begin
             request = Request(f"{self.url}/app/installations/42/access_tokens", method="POST",
                               data=b'{"permissions":{"contents":"write"}}',
                               headers={"Authorization": "Bearer azforge-app"})
-            self.token = json.load(urlopen(request, timeout=30))["token"]
+            self.token = json.load(urlopen(request, timeout=30, context=trust))["token"]
         else:
             self.startup = monotonic() - begin
         self.docs, self.other = f"{self.url}/octo/docs.git", f"{self.url}/octo/other.git"
@@ -235,7 +241,7 @@ class Bench:
         self.tally(row)
         self.results.write(json.dumps(row) + "\n")
         self.results.flush()
-        brief = {key: row[key] for key in ("n", "seconds", "median", "p50_ms", "rps", "server_cores", "private_mib", "total_mib",
+        brief = {key: row[key] for key in ("n", "seconds", "median", "typical_ms", "p50_ms", "rps", "server_cores", "private_mib", "total_mib",
                                            "other_cores", "error") if row.get(key) is not None}
         print(f"{self.info['name']:9} {scenario:20} {system:8} {brief}", flush=True)
 
@@ -245,7 +251,8 @@ class Bench:
 
     def client(self, tree, args, target, cwd=None):
         begin = monotonic()
-        process = tree.spawn(["git", *args], cwd=cwd, env=client_env(target and target.token),
+        process = tree.spawn(["git", *args], cwd=cwd,
+                             env=client_env(target and target.token, target and target.settings),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             _, error = process.communicate(timeout=CLIENT_TIMEOUT)
@@ -447,16 +454,80 @@ class Bench:
             finally:
                 clients.close()
             return (command if system == "plain" else ask)(target, branch) if pushed["ok"] else pushed
+
+        files = self.source_files()
+
+        def each(system, n):
+            """Ask for every file once, so no answer can come from memory."""
+            target = Target(self, system, self.home)
+            try:
+                if system == "new":
+                    end = monotonic() + 60
+                    while monotonic() < end and not any(
+                            p.is_file() for p in (target.root / "gh-docs" / "objects" / "info").rglob("*graph*")):
+                        sleep(0.05)
+                    sleep(1)
+
+                def one(index):
+                    results = []
+                    connection = None if system == "plain" else Connection(("127.0.0.1", target.port))
+                    for name in files[index::n]:
+                        begin = monotonic()
+                        if connection:
+                            status, _ = connection.fetch(get(
+                                target.port, f"/repos/octo/docs/commits?path={name}&per_page=1", target.token))
+                        else:
+                            git(["log", "-1", "--format=%H%n%s%n%an%n%aI%n%T", "main", "--", name], cwd=target.root / "gh-docs")
+                            status = 200
+                        results.append((status, monotonic() - begin))
+                    if connection:
+                        connection.close()
+                    return results
+                begin = monotonic()
+                with ThreadPoolExecutor(n) as pool:
+                    done = [row for rows in pool.map(one, range(n)) for row in rows]
+                seconds = monotonic() - begin
+                errors = Counter(f"HTTP {status}" for status, _ in done if status != 200)
+                return dict(n=n, ok=not errors, seconds=seconds, error=dict(errors) or None, files=len(done),
+                            typical_ms=round(statistics.median(taken for _, taken in done) * 1000, 2))
+            finally:
+                target.close()
         self.turns("history-first", reps, first)
         self.turns("history-after-push", reps, after_push)
+        for n in (1, 16, 64):
+            self.turns("history-each", min(reps, 3), lambda system, n=n: each(system, n), n=n)
+
+    def source_files(self):
+        files = git(["ls-tree", "-r", "--name-only", "main", "src/"], cwd=self.home / "repo.git").splitlines()
+        return files[::max(1, len(files) // 500)][:500]
+
+    def clone_https(self, reps):
+        """The same clone with both servers encrypting, using one certificate."""
+        supported = subprocess.run([str(self.builds["new"].resolve()), "serve", "--help"], capture_output=True, text=True)
+        if "--tls-cert" not in supported.stdout or not shutil.which("openssl"):
+            print("no HTTPS test: it needs openssl and a build with --tls-cert", flush=True)
+            return
+        pair = (self.work / "run" / "cert.pem", self.work / "run" / "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                        "-days", "30", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                        "-keyout", str(pair[1]), "-out", str(pair[0])], check=True, capture_output=True)
+        pair[1].chmod(0o600)
+        usual, self.targets = self.targets, {}
+        try:
+            for kind in ("plain", "new"):
+                self.targets[kind] = Target(self, kind, self.home, pair)
+            self.single("clone-https", reps, lambda c, t, _: self.clone(c, t), systems=("plain", "new"))
+        finally:
+            for target in self.targets.values():
+                target.close()
+            self.targets = usual
 
     def rest(self, reps, seconds=5):
         """Time reads through the API, and the Git command that fetches the same data."""
         info = self.info
         base = "/repos/octo/docs"
         log = ["log", "-1", "--format=%H%n%s%n%an%n%aI%n%T", "main", "--"]
-        files = git(["ls-tree", "-r", "--name-only", "main", "src/"], cwd=self.home / "repo.git").splitlines()
-        files = files[::max(1, len(files) // 500)][:500]
+        files = self.source_files()
 
         def file(paths):
             return [(f"contents/{path}", ["cat-file", "blob", f"main:{path}"]) for path in paths]
@@ -611,7 +682,7 @@ class Bench:
                     self.single(scenario, reps, self.push_small, self.push_client)
                 elif scenario == "rest":
                     self.rest(reps)
-                elif scenario in ("fetch", "push-all", "history"):
+                elif scenario in ("fetch", "push-all", "clone-https", "history"):
                     getattr(self, scenario.replace("-", "_"))(reps)
         finally:
             for target in self.targets.values():

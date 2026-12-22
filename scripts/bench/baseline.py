@@ -8,6 +8,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 from threading import Thread
@@ -105,6 +106,16 @@ class Handler(BaseHTTPRequestHandler):
 
     do_GET = do_POST = serve
 
+    def finish(self):
+        super().finish()
+        if isinstance(self.connection, ssl.SSLSocket):
+            # The response ends with the connection, so end it the way TLS clients expect.
+            try:
+                self.connection.settimeout(5)
+                self.connection.unwrap()
+            except OSError:
+                pass
+
 
 class Server(ThreadingHTTPServer):
     request_queue_size = 512
@@ -118,13 +129,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--check-objects", action="store_true", help="verify every pushed object")
+    parser.add_argument("--tls", nargs=2, metavar=("CERT", "KEY"), help="serve HTTPS")
     args = parser.parse_args()
     server = Server(("127.0.0.1", 0), Handler)
     server.root = args.root
     server.settings = {"receive.fsckObjects": "true"} if args.check_objects else {}
     core = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip())
     server.backend = str(core / ("git-http-backend.exe" if WINDOWS else "git-http-backend"))
-    print(json.dumps({"git": f"http://127.0.0.1:{server.server_port}"}), flush=True)
+    if args.tls:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*args.tls)
+        # Leave the handshake to each connection's own thread.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    print(json.dumps({"git": f"{'https' if args.tls else 'http'}://127.0.0.1:{server.server_port}"}), flush=True)
     Thread(target=server.serve_forever, daemon=True).start()
     sys.stdin.read()
 
