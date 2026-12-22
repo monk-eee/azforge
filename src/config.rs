@@ -206,13 +206,17 @@ fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
     for group in cfg.github {
         let owner = group.owner;
         account(&owner)?;
-        if !owners.insert(owner.to_ascii_lowercase())
-            || !installations.insert(group.installation)
+        if !owners.insert(owner.to_ascii_lowercase()) {
+            return Err(io::Error::other(format!(
+                "only one GitHub App installation per owner is supported: {owner}"
+            )));
+        }
+        if !installations.insert(group.installation)
             || group.installation == 0
             || group.repositories.is_empty()
         {
             return Err(io::Error::other(format!(
-                "duplicate or empty owner {owner} or invalid installation {}",
+                "empty repository list or duplicate or invalid installation for {owner}: {}",
                 group.installation
             )));
         }

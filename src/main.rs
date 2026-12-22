@@ -363,6 +363,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     println!("{}", json!({"admin":admin,"git":git}));
     tokio::try_join!(
         shutdown_on_signal(stop.clone(), shutdown_on_stdin_eof),
+        auth::reap(&app, stop.clone()),
         async {
             announce(stop.clone(), admin, git, port).await;
             Ok(())

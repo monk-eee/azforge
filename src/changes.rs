@@ -96,8 +96,11 @@ async fn raw(
         .map_err(std::io::Error::other);
     let fields = StreamReader::new(stream).split(0);
     Ok(Box::pin(stream::try_unfold(
-        (fields, target.to_owned()),
-        move |(mut fields, target)| async move {
+        (fields, target.to_owned(), None),
+        move |(mut fields, target, pending)| async move {
+            if let Some(source) = pending {
+                return Ok(Some((source, (fields, target, None))));
+            }
             let Some(header) = field(&mut fields).await? else {
                 return Ok(None);
             };
@@ -110,7 +113,7 @@ async fn raw(
                 return Err(err);
             };
             let first = field(&mut fields).await?.ok_or(err)?;
-            let (name, status, kind) = match code.as_bytes().first() {
+            let (mut name, status, kind) = match code.as_bytes().first() {
                 Some(b'A') => ("Add", "added", "add"),
                 Some(b'D') => ("Delete", "removed", "delete"),
                 Some(b'R') => ("Rename", "renamed", "rename"),
@@ -126,20 +129,40 @@ async fn raw(
             } else {
                 (new, after)
             };
+            let mut pending = None;
             let mut row = if azure {
-                let object = match *mode {
+                let object = |mode: &str| match mode {
                     "040000" => "tree",
                     "160000" => "commit",
                     _ => "blob",
                 };
-                let mut item = json!({"path":format!("/{file}"),"objectId":id,"gitObjectType":object,"commitId":target});
-                if object == "tree" {
-                    item["isFolder"] = true.into();
+                let item = |path: &str, mode: &str, deleted: bool| {
+                    let mut item = json!({"path":format!("/{path}"),"gitObjectType":object(mode),"commitId":target});
+                    if !deleted {
+                        item["objectId"] = json!(id)
+                    }
+                    if object(mode) == "tree" {
+                        item["isFolder"] = true.into()
+                    }
+                    if kind != "add" {
+                        item["originalObjectId"] = json!(before)
+                    }
+                    item
+                };
+                if kind == "rename" {
+                    // Azure pages and counts the source deletion independently.
+                    pending = Some((
+                        "Delete, SourceRename",
+                        json!({"changeType":"delete, sourceRename","item":item(&first,old,true)}),
+                    ));
                 }
-                if kind != "add" {
-                    item["originalObjectId"] = json!(before);
-                }
-                json!({"changeType":kind,"item":item})
+                let change = if kind == "rename" && before != after {
+                    name = "Edit, Rename";
+                    "edit, rename"
+                } else {
+                    kind
+                };
+                json!({"changeType":change,"item":item(&file,mode,kind=="delete")})
             } else {
                 json!({"filename":file,"status":status,"sha":id})
             };
@@ -150,7 +173,7 @@ async fn raw(
                     row["previous_filename"] = first.into();
                 }
             }
-            Ok(Some(((name, row), (fields, target))))
+            Ok(Some(((name, row), (fields, target, pending))))
         },
     )))
 }
@@ -237,9 +260,8 @@ async fn azure_changes(
             }
             out.extend_from_slice(b"],\"changeCounts\":");
             serde_json::to_writer(&mut out, &counts)?;
-            if diff {
-                out.extend_from_slice(b",\"allChangesIncluded\":");
-                serde_json::to_writer(&mut out, &(n <= range.end))?;
+            if diff && n <= range.end {
+                out.extend_from_slice(b",\"allChangesIncluded\":true");
             }
             out.push(b'}');
             Ok(Some((out, None)))
@@ -294,8 +316,8 @@ pub async fn diff(repo: &Repo, q: &Params) -> Reply {
         .map(|v| v.to_ascii_lowercase())
         .as_deref()
     {
-        Some("true") => true,
-        Some("false") | None => false,
+        Some("true") | None => true,
+        Some("false") => false,
         _ => return Err(S::BAD_REQUEST),
     };
     let counts = repo

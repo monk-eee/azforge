@@ -14,7 +14,7 @@ pub fn route(path: &str) -> bool {
     if matches!(parts.next(), Some("repos" | "users" | "orgs" | "app")) {
         return false;
     }
-    parts.next() == Some("_apis") || matches!(parts.next(), Some("_apis" | "_git"))
+    matches!(parts.next(), Some("_apis" | "_git")) || matches!(parts.next(), Some("_apis" | "_git"))
 }
 
 pub fn canonical_path<'a>(
@@ -44,6 +44,11 @@ pub fn canonical_path<'a>(
         .strip_suffix(".visualstudio.com")
         .map(|org| directory.host_org(org).ok_or(S::FORBIDDEN))
         .transpose()?;
+    if let Some(org) = legacy
+        && tail.starts_with("_git/")
+    {
+        return Ok(format!("/{org}{path}").into());
+    }
     if first.eq_ignore_ascii_case("defaultcollection") {
         let org = legacy
             .or_else(|| directory.only_org())
@@ -64,6 +69,58 @@ fn metadata(app: &Forge, repo: &Repo) -> Value {
 }
 fn list(values: Vec<Value>) -> Reply {
     json_response(json!({"count":values.len(),"value":values}))
+}
+
+async fn tree_list(
+    repo: &Repo,
+    tree: &str,
+    scope: Option<(String, &str, Value)>,
+    recursive: bool,
+) -> Reply {
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    use tokio::io::AsyncBufReadExt;
+    let mode = if recursive { "-rtz" } else { "-z" };
+    let data = repo
+        .stream(&["ls-tree", mode, tree])
+        .await?
+        .into_data_stream()
+        .map_err(std::io::Error::other);
+    let entries = tokio_util::io::StreamReader::new(data).split(0);
+    let (context, root, shape) = match scope {
+        Some((sha, path, root)) => (
+            Some((
+                sha,
+                if path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    format!("/{path}/")
+                },
+            )),
+            Some(Ok(root)),
+            crate::api::List::Items,
+        ),
+        None => (None, None, crate::api::List::Tree(tree.to_owned())),
+    };
+    let rows = stream::try_unfold((entries, context), |(mut entries, context)| async move {
+        let Some(bytes) = entries.next_segment().await? else {
+            return Ok(None);
+        };
+        let invalid = || std::io::Error::other("invalid Git tree entry");
+        let line = String::from_utf8_lossy(&bytes);
+        let (header, name) = line.split_once('\t').ok_or_else(invalid)?;
+        let (mode, tail) = header.split_once(' ').ok_or_else(invalid)?;
+        let (kind, id) = tail.split_once(' ').ok_or_else(invalid)?;
+        let mut child = if let Some((sha, prefix)) = &context {
+            json!({"path":format!("{prefix}{name}"),"commitId":sha,"gitObjectType":kind,"objectId":id})
+        } else {
+            json!({"relativePath":name,"objectId":id,"gitObjectType":kind,"mode":mode})
+        };
+        if context.is_some() && kind == "tree" {
+            child["isFolder"] = true.into();
+        }
+        Ok(Some((child, (entries, context))))
+    });
+    crate::api::whole_list(stream::iter(root).chain(rows), shape).await
 }
 
 // Resource IDs are the stable operation identifiers used by Azure DevOps Git clients.
@@ -282,39 +339,14 @@ pub async fn read(
                 if q.contains_key("path") {
                     return json_response(item);
                 }
-                let mut entries = vec![item];
                 let level = q.get("recursionLevel").map(|v| v.to_ascii_lowercase());
                 let recursive = match level.as_deref() {
-                    None | Some("none" | "0") => return list(entries),
+                    None | Some("none" | "0") => return list(vec![item]),
                     Some("onelevel" | "1") => false,
                     Some("full" | "120") => true,
                     _ => return Err(S::BAD_REQUEST),
                 };
-                let snapshot =
-                    crate::pages::fingerprint(format!("items:{sha}:{path}:{recursive}").as_bytes());
-                let start = crate::pages::cursor(q, "continuationToken", &snapshot)?;
-                if start != 0 {
-                    entries.clear();
-                }
-                let (rows, total) = browse::tree(repo, &sha, path, recursive, start, 1000).await?;
-                let next = start.saturating_add(rows.len());
-                for row in rows {
-                    let mut child = json!({"path":format!("/{}",row["path"].as_str().ok_or(S::INTERNAL_SERVER_ERROR)?),"commitId":sha,"gitObjectType":row["type"],"objectId":row["sha"]});
-                    if row["type"] == "tree" {
-                        child["isFolder"] = true.into();
-                    }
-                    entries.push(child);
-                }
-                let mut response = list(entries)?;
-                if next < total {
-                    response.headers_mut().insert(
-                        "x-ms-continuationtoken",
-                        format!("{snapshot}.{next}")
-                            .parse()
-                            .map_err(|_| S::INTERNAL_SERVER_ERROR)?,
-                    );
-                }
-                return Ok(response);
+                return tree_list(repo, &object, Some((sha, path, item)), recursive).await;
             }
             if kind == "commit" {
                 return if q.contains_key("path") {
@@ -343,34 +375,7 @@ pub async fn read(
                 .text(&["rev-parse", "--verify", &format!("{sha}^{{tree}}")])
                 .await?;
             let recursive = q.get("recursive").is_some_and(|v| v == "true");
-            let snapshot = crate::pages::fingerprint(format!("{tree}:{recursive}").as_bytes());
-            let start = crate::pages::cursor(q, "continuationToken", &snapshot)?;
-            let top = q
-                .get("$top")
-                .map_or("1000", String::as_str)
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=1000).contains(n))
-                .ok_or(S::BAD_REQUEST)?;
-            let (rows, total) = browse::tree(repo, tree.trim(), "", recursive, start, top).await?;
-            let entries: Vec<_> = rows
-                .into_iter()
-                .map(|v| {
-                    json!({"relativePath":v["path"],"objectId":v["sha"],
-                        "gitObjectType":v["type"],"mode":v["mode"]})
-                })
-                .collect();
-            let mut response =
-                json_response(json!({"objectId":tree.trim(),"treeEntries":entries}))?;
-            if total > start.saturating_add(top) {
-                response.headers_mut().insert(
-                    "x-ms-continuationtoken",
-                    format!("{snapshot}.{}", start + top)
-                        .parse()
-                        .map_err(|_| S::INTERNAL_SERVER_ERROR)?,
-                );
-            }
-            Ok(response)
+            tree_list(repo, tree.trim(), None, recursive).await
         }
         ["commits"] => {
             if q.keys().any(|key| {

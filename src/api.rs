@@ -14,6 +14,64 @@ pub fn json_response(value: Value) -> Reply {
     Ok(Json(value).into_response())
 }
 
+pub enum List {
+    Refs,
+    Items,
+    Tree(String),
+}
+
+// Neither Azure Items/Trees nor GitHub matching references defines a cursor.
+// Serialize only the next chunk; send Azure's count after the final row.
+pub async fn whole_list(
+    rows: impl futures_util::Stream<Item = std::io::Result<Value>> + Send + 'static,
+    shape: List,
+) -> Reply {
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    let prefix = match &shape {
+        List::Items => b"{\"value\":[".to_vec(),
+        List::Refs => vec![b'['],
+        List::Tree(sha) => format!("{{\"objectId\":\"{sha}\",\"treeEntries\":[").into_bytes(),
+    };
+    let count_items = matches!(shape, List::Items);
+    let tree = matches!(shape, List::Tree(_));
+    let chunks = stream::try_unfold(
+        Some((Box::pin(rows), 0usize, prefix)),
+        move |state| async move {
+            let Some((mut rows, mut count, mut out)) = state else {
+                return Ok::<_, std::io::Error>(None);
+            };
+            while let Some(row) = rows.try_next().await? {
+                if count > 0 {
+                    out.push(b',')
+                }
+                serde_json::to_writer(&mut out, &row)?;
+                count += 1;
+                if out.len() >= 32 * 1024 {
+                    return Ok(Some((out, Some((rows, count, Vec::new())))));
+                }
+            }
+            out.push(b']');
+            if count_items {
+                out.extend_from_slice(format!(",\"count\":{count}}}").as_bytes())
+            } else if tree {
+                out.push(b'}');
+            }
+            Ok(Some((out, None)))
+        },
+    );
+    let mut chunks = Box::pin(chunks);
+    let first = chunks
+        .next()
+        .await
+        .ok_or(S::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        [("content-type", "application/json")],
+        axum::body::Body::from_stream(stream::once(async { Ok(first) }).chain(chunks)),
+    )
+        .into_response())
+}
+
 pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     let publication = req
         .extensions()
@@ -57,7 +115,17 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
             "git-upload-pack" => false,
             _ => return Err(S::NOT_FOUND),
         };
-        auth::authorize(app, repo, &token, write).await?;
+        match auth::authorize(app, repo, &token, write).await {
+            Err(S::NOT_FOUND) if repo.project.is_none() => {
+                return Ok((S::FORBIDDEN, "Repository not found.\n").into_response());
+            }
+            Err(S::FORBIDDEN) if write && repo.project.is_none() => {
+                return Ok(
+                    (S::FORBIDDEN, "Write access to repository not granted.\n").into_response()
+                );
+            }
+            result => result?,
+        }
         let input = transport::git_body(
             &parts.headers,
             body,
@@ -83,8 +151,12 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     {
         let id = id.parse().map_err(|_| S::NOT_FOUND)?;
         crate::app_jwt::authorize(app, &parts.headers, &token, id)?;
-        // Token options are parsed as a single JSON object, not a Git stream.
-        let bytes = transport::bounded(body, 500 * 1024).await?;
+        // Allow 500 JSON-escaped names plus permissions. Reject oversized
+        // selectors as validation errors, not Git payload errors.
+        let bytes = match transport::bounded(body, auth::REPOSITORY_LIMIT * 1024).await {
+            Err(S::PAYLOAD_TOO_LARGE) => return auth::oversized_request(),
+            result => result?,
+        };
         crate::app_jwt::authorize(app, &parts.headers, &token, id)?;
         return auth::issue(app, id, &bytes).await;
     }
@@ -242,6 +314,7 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
     if let Some(raw) = op
         .strip_prefix("git/ref/")
         .or_else(|| op.strip_prefix("git/refs/"))
+        .or_else(|| op.strip_prefix("git/matching-refs/"))
     {
         let name = percent_encoding::percent_decode_str(raw)
             .decode_utf8()
@@ -258,14 +331,12 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
                 json!({"ref":format!("refs/{name}"),"object":{"type":"commit","sha":sha}}),
             );
         }
-        let result =
-            crate::objects::refs(repo, &name, page.skip as usize, page.size as usize).await?;
+        let result = crate::objects::refs(repo, &name, 0, usize::MAX).await?;
         let items = result
             .rows
             .into_iter()
-            .map(|(name, sha)| json!({"ref":name,"object":{"type":"commit","sha":sha}}))
-            .collect();
-        return page.reply(&url, q, Value::Array(items), result.total);
+            .map(|(name, sha)| json!({"ref":name,"object":{"type":"commit","sha":sha}}));
+        return whole_list(futures_util::stream::iter(items.map(Ok)), List::Refs).await;
     }
     if let Some(path) = op
         .strip_prefix("contents/")

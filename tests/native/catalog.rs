@@ -107,7 +107,7 @@ fn independent_app_issuers_and_grants_survive_only_matching_configuration() {
     assert!(tokens.iter().all(|token| !store.contains(token)));
     let app = launch(root.path(), &config);
     app.get("/repos/FERN/guide", &tokens[0], 200);
-    app.get("/repos/FERN/guide", &tokens[1], 403);
+    app.get("/repos/FERN/guide", &tokens[1], 404);
     assert_eq!(
         app.http
             .delete(format!("{}/installation/token", app.git))
@@ -150,7 +150,7 @@ fn metadata_grant_never_grants_contents_and_route_case_preserves_scope() {
     assert_eq!(meta["permissions"]["pull"], false);
     assert_eq!(meta["permissions"]["push"], false);
     app.get("/repos/OCTO/Docs/commits", token, 403);
-    app.get("/repos/OCTO/Other", token, 403);
+    app.get("/repos/OCTO/Other", token, 404);
     deny_git(&app, "/Octo/DOCS.git", token);
     let read = app.token(json!({"repositories":["dOcs"],"permissions":{"contents":"read"}}));
     git(
@@ -259,7 +259,7 @@ fn installations_and_git_are_scoped_to_the_owner() {
         &format!("/git/trees/{sha}"),
         &format!("/git/blobs/{blob}"),
     ] {
-        app.get(&format!("/repos/fern/guide{route}"), &garden, 403);
+        app.get(&format!("/repos/fern/guide{route}"), &garden, 404);
     }
     app.get(
         &format!("/repos/garden/guide/git/blobs/{blob}"),
@@ -360,6 +360,18 @@ fn projects_resolve_by_org_or_legacy_host() {
 fn bad_catalog_and_unknown_grants_are_startup_errors() {
     let root = tempfile::tempdir_in(".").unwrap();
     let file = root.path().join("azforge.toml");
+    fs::write(&file, CONFIG.replace("owner=\"garden\"", "owner=\"FeRn\"")).unwrap();
+    let duplicate = Server::command()
+        .arg("--config")
+        .arg(&file)
+        .arg("--shutdown-on-stdin-eof")
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr)
+            .contains("one GitHub App installation per owner")
+    );
     for value in ["", "  "] {
         for setting in ["AZFORGE_CONFIG", "AZFORGE_CONIFG"] {
             assert!(
