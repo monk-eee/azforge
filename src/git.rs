@@ -99,7 +99,12 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
     ] {
         let dir = root.join(id);
         if !fs::try_exists(&dir).await? {
-            let staging = tempfile::Builder::new().prefix(".seed-").tempdir_in(root)?;
+            let root = root.to_owned();
+            let staging = exec::spawn_blocking(move || {
+                tempfile::Builder::new().prefix(".seed-").tempdir_in(root)
+            })
+            .await
+            .map_err(io::Error::other)??;
             run(
                 staging.path(),
                 &["init", "--bare", "--initial-branch=main", "--template="],
@@ -109,6 +114,7 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
             run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
             fs::write(staging.path().join("azforge-fixture"), id).await?;
             fs::rename(staging.path(), &dir).await?;
+            let _ = staging.keep();
         }
         let marker = dir.join("azforge-fixture");
         if !fs::symlink_metadata(&dir).await?.is_dir()

@@ -261,17 +261,43 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
         s.write_all(&body).unwrap();
         drop(s);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !repo.join(&name).exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{name} never committed"
-            );
+        // Background maintenance may pack the ref before we observe its
+        // loose file. Check its published target, not the storage format.
+        let path = format!(
+            "/acme/site/_apis/git/repositories/docs/refs?api-version=7.1&filter=heads/cut-{n}"
+        );
+        while app.get(&path, "azforge-reader", 200)["value"][0]["objectId"] != tip {
+            if std::time::Instant::now() >= deadline {
+                assert_eq!(
+                    git(
+                        &repo,
+                        "",
+                        &["--git-dir=.", "rev-parse", "--verify", &name],
+                        true
+                    ),
+                    tip
+                );
+                panic!("{name} never became visible through the API");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         refs.push(format!("+main:{name}"));
     }
     drop(app);
-    assert!(!repo.join("refs/heads/incomplete").exists());
+    assert!(
+        !Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "--git-dir=.",
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/incomplete"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(!std::fs::read_dir(repo.join("objects")).unwrap().any(|e| {
         e.unwrap()
             .file_name()

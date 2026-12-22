@@ -144,6 +144,8 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
     let mut tokens = app.tokens.lock().await;
     let now = OffsetDateTime::from(app.clock.now());
     tokens.retain(|_, g| g.expires > now);
+    // Each live grant occupies memory until expiry or revocation. Keep the
+    // grant table bounded without evicting another client's valid token.
     if tokens.len() >= 1024 {
         return Err(S::TOO_MANY_REQUESTS);
     }
