@@ -1,0 +1,79 @@
+name: Benchmark
+
+# Manual only. It takes hours of runner time, so it must not run on pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      reps:
+        description: Repetitions per test (blank for the defaults)
+        required: false
+        type: string
+  # Needed until this file reaches the default branch.
+  push:
+    branches: [perf/benchmark]
+    paths: [".github/workflows/benchmark.yml", "scripts/bench/*.py", "src/**", "Cargo.lock"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: small and many refs
+            key: small
+            datasets: small many-refs
+          - name: medium
+            key: medium
+            datasets: medium
+          - name: large
+            key: large
+            datasets: large
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      WORK: ${{ github.workspace }}/target/bench
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo build --release --locked
+      - name: Describe the machine
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo
+            echo "\`$(git rev-parse --short HEAD)\` on $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')),"
+            echo "$(free -g | awk '/^Mem/ {print $2}') GiB memory, $(git --version), kernel $(uname -r)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h .
+      - name: Measure
+        env:
+          DATASETS: ${{ matrix.datasets }}
+          REPS: ${{ inputs.reps }}
+        run: |
+          mkdir -p "$WORK"
+          # shellcheck disable=SC2086
+          python3 -u scripts/bench/bench.py run --server target/release/azforge --work "$WORK" \
+            --label "$(git rev-parse --short HEAD)" --datasets $DATASETS ${REPS:+--reps "$REPS"}
+      - name: Summarise
+        if: always()
+        run: |
+          python3 scripts/bench/bench.py report --work "$WORK" >> "$GITHUB_STEP_SUMMARY"
+          df -h .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: benchmark-${{ matrix.key }}
+          path: |
+            target/bench/results.jsonl
+            target/bench/azforge.log
+            target/bench/data/*/meta.json
