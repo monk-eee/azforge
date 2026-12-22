@@ -19,6 +19,9 @@ pub fn json_response(value: Value) -> Reply {
 }
 
 pub async fn handle(app: &Forge, req: Request) -> Reply {
+    if req.method() == Method::GET && req.uri().path() == "/readyz" {
+        return Ok(S::OK.into_response());
+    }
     let token = auth::credential(req.headers())?;
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();

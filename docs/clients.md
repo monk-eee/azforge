@@ -3,7 +3,9 @@
 Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults
 10070/10071; omit DIR flag for disposable state). First stdout line is JSON:
 `{"git":"http://127.0.0.1:1234","admin":"http://127.0.0.1:5678"}`.
-Admin `GET /health` returns 200 when ready. For isolated containers only,
+Admin `GET /health` returns 200 when ready. A container startup probe may
+use data `GET /readyz` without credentials (200, empty body); this does
+not expose admin health details or grant repository access. For isolated containers only,
 `--bind 0.0.0.0` exposes the data listener; admin stays loopback.
 Terminate TLS at an isolated trusted proxy; retain client certificate checks.
 

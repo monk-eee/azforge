@@ -451,6 +451,17 @@ fn push_fetch_clone_rest_and_restart() {
 fn distinct_grants_rechecked_on_every_protocol() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);
+    let probe = app.http.get(format!("{}/readyz", app.git)).send().unwrap();
+    assert_eq!(probe.status(), 200);
+    assert!(probe.bytes().unwrap().is_empty());
+    for path in [
+        "/health",
+        "/explorer/repos",
+        "/repos/octo/docs/installation",
+    ] {
+        let denied = app.http.get(format!("{}{path}", app.git)).send().unwrap();
+        assert_eq!(denied.status(), 401);
+    }
     let lookup = "/repos/octo/docs/installation";
     assert_eq!(app.get(lookup, "azforge-app", 200)["id"], 42);
     app.get(lookup, "azforge-writer", 401);
