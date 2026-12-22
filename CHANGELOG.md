@@ -11,6 +11,10 @@
 
 - Unknown Git destinations return `404`. A push never creates a repository.
 
+- On Windows, Azforge needs Git for Windows 2.48.1 or newer and won't start
+  with an older one. Branch reads no longer go back to an older commit while
+  Git packs refs.
+
 Azforge's first release candidate runs local GitHub and Azure Repos
 fixtures over Git Smart HTTP. Use it with synthetic data only.
 
