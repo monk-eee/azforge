@@ -638,6 +638,9 @@ impl Repo {
                     repo.maintenance(&["maintenance", "run", "--auto", "--task=pack-refs"])
                         .await?;
                 }
+                // This can write a commit graph too. Two writers at once make
+                // one of them fail.
+                let _turn = repo.indexing.lock().await;
                 repo.maintenance(&["maintenance", "run", "--auto"]).await
             }
             .await;
@@ -658,16 +661,16 @@ impl Repo {
         let repo = self.clone();
         drop(exec::spawn(async move {
             let _guard = repo.transfers.clone().read_owned().await;
-            // Whoever holds the turn looks again after releasing it, so a
-            // push that arrives meanwhile isn't missed.
             while repo.history.needs_graph() {
-                let Ok(_turn) = repo.indexing.try_lock() else {
-                    return;
-                };
                 let _core = tokio::select! {
                     biased;
                     () = repo.background_stop.wait() => return,
                     core = INDEX_CORES.acquire() => core,
+                };
+                // Whoever holds the turn looks again after releasing it, so a
+                // push that arrives meanwhile isn't missed.
+                let Ok(_turn) = repo.indexing.try_lock() else {
+                    return;
                 };
                 if repo.history.take_needs_graph() && repo.write_index().await.is_err() {
                     repo.history.changed();
