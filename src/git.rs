@@ -86,6 +86,8 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
 
 pub async fn seed(root: &Path) -> io::Result<crate::catalog::Catalog> {
     use futures_util::{StreamExt, TryStreamExt};
+    let definitions = crate::catalog::samples();
+    let catalog = crate::catalog::Catalog::index(&definitions)?;
     let path = root.to_owned();
     let store_lock = Arc::new(
         exec::spawn_blocking(move || lock_store(&path))
@@ -93,12 +95,12 @@ pub async fn seed(root: &Path) -> io::Result<crate::catalog::Catalog> {
             .map_err(io::Error::other)??,
     );
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let rows = futures_util::stream::iter(crate::catalog::samples())
+    let rows = futures_util::stream::iter(definitions)
         .map(|definition| open(root, definition, store_lock.clone()))
         .buffered(workers)
         .try_collect()
         .await?;
-    crate::catalog::Catalog::new(rows)
+    Ok(catalog.attach(rows))
 }
 
 async fn open(

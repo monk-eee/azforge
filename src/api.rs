@@ -31,8 +31,7 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     let token = auth::credential(&parts.headers, installation_route)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
-    if let Some((route, tail)) = crate::catalog::git_request(path) {
-        let repo = app.repos.route(route).ok_or(S::NOT_FOUND)?;
+    if let Some((repo, tail)) = crate::catalog::git_request(&app.repos, path)? {
         let advertise = tail == "/info/refs" && method == Method::GET;
         let service = if advertise {
             q.get("service").ok_or(S::BAD_REQUEST)?.as_str()
