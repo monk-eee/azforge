@@ -1,0 +1,14 @@
+[package]
+name = "azforge"
+version = "0.1.0"
+edition = "2024"
+description = "Local GitHub and Azure Repos emulation backed by Git"
+repository = "https://github.com/monk-eee/azforge"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
