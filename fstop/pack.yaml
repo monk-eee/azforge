@@ -1,0 +1,11 @@
+apiVersion: fstop.dev/v1
+kind: Pack
+name: azforge
+version: 0.1.0
+components:
+  - components/azforge.yaml
+  - components/smokey.yaml
+smokey:
+  suite: ../smokey/suite.yaml
+  profile: local
+  quickProbeTag: quick-probe

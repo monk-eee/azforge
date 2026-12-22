@@ -1,0 +1,11 @@
+apiVersion: fstop.dev/v1
+kind: Component
+name: azforge
+driver: service/v1
+image: localhost/azforge:0.1.0
+args: [serve]
+ports:
+  - name: git
+    containerPort: 10070
+    protocol: http
+    private: true
