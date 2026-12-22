@@ -2,9 +2,12 @@ mod api;
 mod app_jwt;
 mod auth;
 mod azure;
+mod blob;
 mod browse;
 mod git;
 mod identity;
+mod objects;
+mod pages;
 mod transport;
 
 use axum::{
@@ -13,14 +16,11 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use azuniverse_runtime::{Shutdown, shutdown_on_signal};
+use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{
-    net::TcpListener,
-    sync::{Mutex, Semaphore},
-};
+use tokio::{net::TcpListener, sync::Mutex};
 
 #[derive(Parser)]
 #[command(version)]
@@ -132,6 +132,7 @@ fn env_name(long: &str) -> String {
 }
 
 struct Forge {
+    stop: Shutdown,
     identity: Option<identity::Identity>,
     app_key: Option<app_jwt::AppKey>,
     clock: Arc<dyn azuniverse_clock::Clock>,
@@ -141,18 +142,15 @@ struct Forge {
     azure_public_url: String,
     repos: Vec<git::Repo>,
     tokens: Mutex<auth::Tokens>,
-    slots: Arc<Semaphore>,
 }
 type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
     let azure = azure::route(req.uri().path());
-    let status = match tokio::time::timeout(Duration::from_secs(180), api::handle(&app, req)).await
-    {
-        Ok(Ok(r)) => return r,
-        Ok(Err(s)) => s,
-        Err(_) => StatusCode::REQUEST_TIMEOUT,
+    let status = match api::handle(&app, req).await {
+        Ok(r) => return r,
+        Err(s) => s,
     };
     let message = status.canonical_reason().unwrap_or("Request failed");
     let body = if azure {
@@ -221,8 +219,22 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
         .await;
 }
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
+    let cli = cli();
+    // Create and destroy the disposable directory on the caller thread,
+    // outside the worker pool and only after Git and its open files close.
+    let Cli::Serve { data_dir, .. } = &cli;
+    let disposable = data_dir.is_none().then(tempfile::tempdir).transpose()?;
+    let root = data_dir
+        .clone()
+        .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
+        .ok_or_else(|| io::Error::other("missing data directory"))?;
+    boot::disable_seismograph_recording();
+    boot::block_on_with(&BootOptions::new("azforge"), |_| serve(cli, root))
+        .map_err(|e| io::Error::other(e.to_string()))?
+}
+
+async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     let Cli::Serve {
         port,
         admin_port,
@@ -230,14 +242,13 @@ async fn main() -> io::Result<()> {
         public_url,
         github_public_url,
         azure_public_url,
-        data_dir,
         shutdown_on_stdin_eof,
         token_ttl_seconds,
         github_app_public_key,
         github_app_issuer,
         azure,
         ..
-    } = cli();
+    } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
         (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
         (None, None) => None,
@@ -245,14 +256,6 @@ async fn main() -> io::Result<()> {
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
     let identity = azure.load(clock.clone()).await?;
-    let disposable = if data_dir.is_none() {
-        Some(tempfile::tempdir()?)
-    } else {
-        None
-    };
-    let root = data_dir
-        .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
-        .ok_or_else(|| io::Error::other("missing data directory"))?;
     tokio::fs::create_dir_all(&root).await?;
     let repos = git::seed(&root).await?;
     let listener = TcpListener::bind((bind, port)).await?;
@@ -268,7 +271,9 @@ async fn main() -> io::Result<()> {
     );
     let admin = format!("http://{}", admin_listener.local_addr()?);
     let fallback = public_url.unwrap_or_else(|| git.clone());
+    let stop = Shutdown::new();
     let app = Arc::new(Forge {
+        stop: stop.clone(),
         app_key,
         clock,
         identity,
@@ -278,9 +283,7 @@ async fn main() -> io::Result<()> {
         azure_public_url: azure_public_url.unwrap_or(fallback),
         repos,
         tokens: Mutex::default(),
-        slots: Arc::new(Semaphore::new(4)),
     });
-    let stop = Shutdown::new();
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
     let admin_router = Router::new()
         .route("/health", health.clone())
@@ -306,13 +309,8 @@ async fn main() -> io::Result<()> {
         transport::serve(listener, service, stop.clone()),
         transport::serve(admin_listener, admin_router, stop.clone())
     )?;
-    // No new requests can start. Keep the data lock until detached pushes
-    // finish their 20-second Git deadline and any lock recovery.
-    tokio::time::timeout(Duration::from_secs(25), async {
-        for repo in &app.repos {
-            repo.drain_push().await;
-        }
-    })
-    .await?;
+    for repo in &app.repos {
+        repo.drain_push().await;
+    }
     Ok(())
 }

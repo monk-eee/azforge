@@ -50,6 +50,43 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
     for q in ["searchCriteria.author=unknown", "$skip=-1", "$top=0"] {
         az(q, 400);
     }
+    let latest =
+        "/acme/site/_apis/git/repositories/docs/commits?api-version=7.1&itemPath=README.md&$top=1";
+    let read = || app.get(latest, "azforge-reader", 200)["value"][0]["comment"].clone();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert_eq!(read(), "Seed docs"));
+        }
+    });
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    git(
+        dir.path(),
+        "azforge-writer",
+        &["clone", &url, "checkout"],
+        true,
+    );
+    git(
+        &dir.path().join("checkout"),
+        "azforge-writer",
+        &["push", "origin", "origin/preview:refs/heads/main"],
+        true,
+    );
+    assert_eq!(read(), "Preview");
+    assert_eq!(
+        app.get(&format!("{latest}&$skip=1"), "azforge-reader", 200)["value"][0]["comment"],
+        "Seed docs"
+    );
+    let repo = dir.path().join("az-site");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !repo
+        .join("objects/info/commit-graphs/commit-graph-chain")
+        .is_file()
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(app);
+    git(&repo, "", &["commit-graph", "verify"], true);
 }
 
 #[test]

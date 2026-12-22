@@ -18,10 +18,16 @@ Publish container ports only on loopback (`-p 127.0.0.1:10070:10070`):
 the synthetic credentials are public. Never expose the port.
 
 Smart HTTP accepts identity or single-member gzip (`gzip` or `x-gzip`)
-requests, up to 8 MiB both on the wire and decoded. Multiple members or
+requests. Multiple members or
 trailing bytes return 400. A successful flush-only upload-pack probe
 returns 200 with an empty body, including when Git switches to a chunked
-request for a large negotiation. See [transfer limits](../README.md#boundaries).
+request for a large negotiation. See [Git transfers](../README.md#boundaries).
+
+On GitHub lists, follow the `Link` header with `rel="next"`. Branches
+and commits default to 30 entries. Use `per_page` (up to 100) and `page`
+to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
+`continuationToken` with the same filter. `$top` accepts up to 1,000 refs.
+For Azure commits, use `$skip` and `$top`.
 
 ## Environment-only containers
 
@@ -30,7 +36,9 @@ flag in uppercase with hyphens changed to underscores. For example,
 `--admin-port` uses `AZFORGE_ADMIN_PORT` and `--data-dir` (also spelled
 `--location`) uses `AZFORGE_DATA_DIR` with `AZFORGE_LOCATION` as a
 fallback. `azforge serve --help` lists the
-names. Empty variables are unset. A command-line flag overrides the
+names. Blank identity settings and unknown or incorrectly capitalized
+`AZFORGE_` names stop startup. Other blank settings are ignored.
+A command-line flag overrides the
 corresponding environment setting, including the entire list for a
 repeatable flag. Separate `AZFORGE_AZURE_AUDIENCE` and `AZFORGE_AZURE_MEMBER`
 entries with commas, without spaces. Use `true` or `false` for switches.
@@ -159,6 +167,7 @@ Token roles do not grant access.
 
 No JWKS request is made by default. When enabled, the endpoint is pinned
 to loopback or a private HTTPS address at startup. HTTP requires loopback.
+Restart Azforge if the key server's container IP changes.
 Do not include credentials, a query or fragment. Redirects and proxies
 are disabled. For HTTPS, a PEM CA bundle (up to 64 KiB) replaces native
 trust roots only for this endpoint. Verification is always enabled.

@@ -1,26 +1,28 @@
-use crate::Reply;
+use crate::{
+    Reply,
+    transport::{IDLE, Input},
+};
 use axum::{
     body::{Body, Bytes},
     http::StatusCode as S,
     response::IntoResponse,
 };
+use azuniverse_runtime::exec;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout, Command},
-    sync::{OwnedSemaphorePermit, mpsc},
+    sync::{RwLock, mpsc},
 };
 
-pub const LIMIT: usize = 8 * 1024 * 1024;
-
+#[derive(Clone)]
 pub struct Repo {
     pub id: &'static str,
     pub route: &'static str,
@@ -28,8 +30,15 @@ pub struct Repo {
     pub number: u32,
     pub project: Option<&'static str>,
     dir: PathBuf,
+    pub(crate) objects: Arc<gix::ThreadSafeRepository>,
+    pub(crate) ref_files: Arc<RwLock<()>>,
     store_lock: Arc<std::fs::File>,
-    push: Arc<tokio::sync::Mutex<()>>,
+    push: Arc<RwLock<()>>,
+    transfers: Arc<RwLock<()>>,
+    uploads: Arc<RwLock<()>>,
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
+    background_stop: azuniverse_runtime::Shutdown,
+    pub(crate) history: Arc<crate::browse::History>,
 }
 
 const IMPORT: &[u8] = b"commit refs/heads/main
@@ -76,7 +85,11 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
 
 pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
     let path = root.to_owned();
-    let store_lock = Arc::new(tokio::task::spawn_blocking(move || lock_store(&path)).await??);
+    let store_lock = Arc::new(
+        exec::spawn_blocking(move || lock_store(&path))
+            .await
+            .map_err(io::Error::other)??,
+    );
     let mut repos = Vec::new();
     for (id, route, name, number, project) in [
         ("gh-docs", "/octo/docs.git", "docs", 101, None),
@@ -91,18 +104,13 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
         ),
     ] {
         let dir = root.join(id);
-        let repo = Repo {
-            id,
-            route,
-            name,
-            number,
-            project,
-            dir: dir.clone(),
-            store_lock: store_lock.clone(),
-            push: Arc::default(),
-        };
         if !fs::try_exists(&dir).await? {
-            let staging = tempfile::Builder::new().prefix(".seed-").tempdir_in(root)?;
+            let root = root.to_owned();
+            let staging = exec::spawn_blocking(move || {
+                tempfile::Builder::new().prefix(".seed-").tempdir_in(root)
+            })
+            .await
+            .map_err(io::Error::other)??;
             run(
                 staging.path(),
                 &["init", "--bare", "--initial-branch=main", "--template="],
@@ -112,6 +120,7 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
             run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
             fs::write(staging.path().join("azforge-fixture"), id).await?;
             fs::rename(staging.path(), &dir).await?;
+            let _ = staging.keep();
         }
         let marker = dir.join("azforge-fixture");
         if !fs::symlink_metadata(&dir).await?.is_dir()
@@ -121,47 +130,97 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
         {
             return Err(io::Error::other("not an Azforge fixture"));
         }
-        inspect(&dir, true).await?;
+        recover(&dir, true).await?;
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
-        repos.push(repo);
+        let path = dir.clone();
+        let objects = exec::spawn_blocking(move || {
+            gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+        repos.push(Repo {
+            id,
+            route,
+            name,
+            number,
+            project,
+            dir,
+            objects: Arc::new(objects),
+            ref_files: Arc::default(),
+            store_lock: store_lock.clone(),
+            push: Arc::default(),
+            transfers: Arc::default(),
+            uploads: Arc::default(),
+            abandoned: Arc::default(),
+            background_stop: azuniverse_runtime::Shutdown::new(),
+            history: Arc::default(),
+        });
     }
     Ok(repos)
 }
 
-// Count loose refs and file overhead too: many small pushes need not send packs.
-async fn inspect(dir: &Path, recover: bool) -> io::Result<u64> {
+async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
     let dir = dir.to_owned();
-    tokio::task::spawn_blocking(move || inspect_files(&dir, recover)).await?
+    exec::spawn_blocking(move || inspect_files(&dir, startup))
+        .await
+        .map_err(io::Error::other)?
 }
 
-fn inspect_files(dir: &Path, recover: bool) -> io::Result<u64> {
+fn quarantine(name: &std::ffi::OsStr) -> bool {
+    ["incoming-", "tmp_objdir-incoming-"]
+        .iter()
+        .any(|prefix| name.to_string_lossy().starts_with(prefix))
+}
+
+fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     use std::fs;
     let mut pending = vec![dir.to_owned()];
-    let mut used = 0u64;
     let mut locks = Vec::new();
+    let mut incoming = Vec::new();
     while let Some(path) = pending.pop() {
         if !fs::symlink_metadata(&path)?.is_dir() {
             return Err(io::Error::other("not a managed repository directory"));
         }
         for entry in fs::read_dir(path)? {
             let entry = entry?;
+            // Other clients can still be uploading into their quarantines.
+            if !startup
+                && entry.path().parent() == Some(dir)
+                && entry.file_name() != "refs"
+                && entry.file_name() != "packed-refs.lock"
+            {
+                continue;
+            }
             let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
+                if entry.path().parent() == Some(dir.join("objects").as_path())
+                    && quarantine(&entry.file_name())
+                {
+                    incoming.push(entry.path());
+                }
                 pending.push(entry.path())
             } else if !meta.is_file() {
                 return Err(io::Error::other("unsupported repository entry"));
-            } else if recover && entry.path().extension().is_some_and(|ext| ext == "lock") {
+            } else if entry.path().extension().is_some_and(|ext| ext == "lock")
+                || (startup
+                    && entry.path().parent() == Some(dir.join("objects/pack").as_path())
+                    && ["tmp_pack_", "tmp_idx_", "tmp_rev_", ".tmp-"]
+                        .iter()
+                        .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix)))
+            {
                 locks.push(entry.path());
-                continue;
             }
-            used = used.saturating_add(meta.len().max(4096));
         }
     }
-    // Only after validating the whole tree, with the data lock and no live writer.
+    // Ref updates are excluded. Only startup owns the entire object store.
     for path in locks {
         fs::remove_file(path)?;
     }
-    Ok(used)
+    for path in incoming {
+        fs::remove_dir_all(path)?;
+    }
+    Ok(())
 }
 
 struct ProcessTree(Box<dyn ChildWrapper>);
@@ -192,6 +251,7 @@ fn spawn(
     dir: &Path,
     args: &[&str],
     store_lock: Option<&std::fs::File>,
+    v2: bool,
 ) -> io::Result<(ProcessTree, ChildStdin, ChildStdout)> {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).env_clear();
@@ -213,26 +273,32 @@ fn spawn(
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
-            "gc.auto=0",
+            "gc.autoDetach=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "maintenance.pack-refs.enabled=false",
+            "-c",
+            "gc.packRefs=false",
             "-c",
             "receive.autogc=false",
-            "-c",
-            "receive.denyDeleteCurrent=true",
-            "-c",
-            "receive.maxInputSize=8m",
-            "-c",
-            "receive.fsckObjects=true",
+            // Repack prunes empty loose-object directories, including ones
+            // receive-pack has just created to migrate quarantined objects.
+            // Keep incoming objects packed and protected by Git's .keep.
             "-c",
             "receive.unpackLimit=1",
             "-c",
-            "pack.threads=1",
+            "receive.denyDeleteCurrent=true",
             "-c",
-            "pack.windowMemory=8m",
+            "receive.fsckObjects=true",
         ])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if v2 {
+        cmd.env("GIT_PROTOCOL", "version=2");
+    }
     // A Unix writer can outlive a killed server. Its unused stderr carries
     // a read-only duplicate of the flock so recovery can't race that writer.
     // On Windows the job object terminates the tree when the server exits.
@@ -256,116 +322,59 @@ fn spawn(
 }
 
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
-    run_locked(dir, args, input, None).await
-}
-
-async fn run_locked(
-    dir: &Path,
-    args: &[&str],
-    input: &[u8],
-    store_lock: Option<&std::fs::File>,
-) -> io::Result<Vec<u8>> {
-    let (mut child, mut stdin, stdout) = spawn(dir, args, store_lock)?;
+    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false)?;
     let mut result = Vec::new();
-    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
-        let ((), _) = tokio::try_join!(
-            async {
-                stdin.write_all(input).await?;
-                drop(stdin);
-                Ok(())
-            },
-            async {
-                let n = stdout
-                    .take(LIMIT as u64 + 1)
-                    .read_to_end(&mut result)
-                    .await?;
-                if n > LIMIT {
-                    return Err(io::Error::new(
-                        io::ErrorKind::FileTooLarge,
-                        "Git output limit",
-                    ));
-                }
-                Ok(n)
-            }
-        )?;
-        let status = child.0.wait().await?;
-        if !status.success() {
-            return Err(io::Error::other(format!("git {} failed", args[0])));
-        }
-        Ok(result)
-    })
-    .await
-    .map_err(io::Error::from)
-    .and_then(std::convert::identity);
-    if outcome.is_err() && store_lock.is_some() {
-        if child.0.id().is_some() {
-            child.0.start_kill()?;
-        }
-        child.0.wait().await?;
-        inspect(dir, true).await?;
+    tokio::try_join!(
+        async {
+            stdin.write_all(input).await?;
+            drop(stdin);
+            Ok(())
+        },
+        stdout.read_to_end(&mut result)
+    )?;
+    let status = child.0.wait().await?;
+    if !status.success() {
+        return Err(io::Error::other(format!("git {} failed", args[0])));
     }
-    outcome
+    Ok(result)
 }
 
 async fn pump(
     mut stdout: impl tokio::io::AsyncRead + Unpin,
     tx: &mpsc::Sender<Bytes>,
+    writer: bool,
 ) -> io::Result<()> {
-    let mut chunk = [0u8; 32 * 1024];
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut chunk)).await??;
+        let mut chunk = Vec::with_capacity(64 * 1024);
+        let n = stdout.read_buf(&mut chunk).await?;
         if n == 0 {
             return Ok(());
         }
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tx.send(Bytes::copy_from_slice(&chunk[..n])),
-        )
-        .await?
-        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if writer && tx.is_closed() {
+            continue;
+        }
+        let sent = tokio::time::timeout(IDLE, tx.send(Bytes::from(chunk))).await?;
+        if !writer && sent.is_err() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
     }
 }
 
-// A clone may span many individually bounded pushes. Backpressure keeps only
-// two chunks queued, and the operation retains its slot until Git exits.
-async fn upload(
-    dir: &Path,
-    args: &[&str],
-    input: Bytes,
-    permit: OwnedSemaphorePermit,
+async fn response_body(
+    mut rx: mpsc::Receiver<Bytes>,
+    task: exec::JoinHandle<Result<(), S>>,
+    mut prefix: Vec<u8>,
 ) -> Result<Body, S> {
-    let (mut child, mut stdin, stdout) =
-        spawn(dir, args, None).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-    let (tx, mut rx) = mpsc::channel::<Bytes>(2);
-    let task = tokio::spawn(async move {
-        let _slot = permit;
-        let transfer = async {
-            tokio::try_join!(
-                async {
-                    stdin.write_all(&input).await?;
-                    drop(stdin);
-                    Ok(())
-                },
-                pump(stdout, &tx)
-            )?;
-            let status = child.0.wait().await?;
-            if !status.success() {
-                return Err(io::Error::other("upload-pack failed"));
-            }
-
-            Ok(())
-        };
-        tokio::select! {
-            ()=tx.closed()=>Err(io::ErrorKind::BrokenPipe.into()),
-            result=tokio::time::timeout(Duration::from_secs(180),transfer)=>result?,
-        }
-    });
     let Some(first) = rx.recv().await else {
         // A flush-only negotiation probe succeeds without writing a pack.
-        task.await
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)?
-            .map_err(|_| S::BAD_REQUEST)?;
-        return Ok(Body::empty());
+        task.await.map_err(|_| S::INTERNAL_SERVER_ERROR)??;
+        return Ok(Body::from(prefix));
+    };
+    let first = if prefix.is_empty() {
+        first
+    } else {
+        prefix.extend_from_slice(&first);
+        Bytes::from(prefix)
     };
     let stream = futures_util::stream::try_unfold(
         (Some(first), rx, task),
@@ -377,7 +386,9 @@ async fn upload(
             if let Some(data) = next {
                 Ok::<_, io::Error>(Some((data, (None, rx, task))))
             } else {
-                task.await.map_err(io::Error::other)??;
+                task.await
+                    .map_err(io::Error::other)?
+                    .map_err(|_| io::Error::other("Git transfer failed"))?;
                 Ok(None)
             }
         },
@@ -386,16 +397,135 @@ async fn upload(
 }
 
 impl Repo {
+    async fn clean_abandoned(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.abandoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Git generates quarantine names. If another receive-pack is live
+        // we cannot infer ownership; let the last writer clean up instead.
+        let Ok(guard) = self.uploads.clone().try_write_owned() else {
+            return Ok(());
+        };
+        let objects = self.dir.join("objects");
+        let abandoned = self.abandoned.clone();
+        exec::spawn_blocking(move || {
+            let _guard = guard;
+            for entry in std::fs::read_dir(objects)? {
+                let entry = entry?;
+                if quarantine(&entry.file_name()) && entry.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(entry.path())?;
+                }
+            }
+            abandoned.store(false, Ordering::Release);
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
+        let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
+        drop(stdin);
+        let status = tokio::select! {
+            () = self.background_stop.wait() => {
+                let _ = child.0.start_kill();
+                child.0.wait().await?;
+                return Ok(());
+            },
+            status = async {
+                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                child.0.wait().await
+            } => status?,
+        };
+        if !status.success() {
+            return Err(io::Error::other("Git maintenance failed"));
+        }
+        Ok(())
+    }
+
+    fn maintain_when_idle(&self) {
+        self.history.changed();
+        let Ok(exclusive) = self.push.clone().try_write_owned() else {
+            // The last concurrent writer will schedule maintenance.
+            return;
+        };
+        // Let new pushes proceed while Git checks its own loose object and
+        // pack thresholds. The shared guard keeps recovery and shutdown out.
+        let guard = tokio::sync::OwnedRwLockWriteGuard::downgrade(exclusive);
+        let repo = self.clone();
+        drop(exec::spawn(async move {
+            let _guard = guard;
+            let result = async {
+                // A ref walk opens packed-refs before the loose files. Don't
+                // let pack-refs remove a loose file halfway through that walk.
+                // Normal pushes, blob reads and object repacking stay concurrent.
+                if let Ok(_exclusive) = repo.ref_files.try_write() {
+                    repo.maintenance(&["maintenance", "run", "--auto", "--task=pack-refs"])
+                        .await?;
+                }
+                repo.maintenance(&["maintenance", "run", "--auto"]).await
+            }
+            .await;
+            if result.is_err() {
+                eprintln!("Git maintenance failed for {}", repo.id);
+            }
+        }));
+    }
+
+    pub(crate) async fn index_paths(&self) {
+        // Commit-graph writes never edit refs. They mustn't delay ref-lock
+        // recovery or queue later pushes behind a long history scan.
+        let guard = self.transfers.clone().read_owned().await;
+        let repo = self.clone();
+        drop(exec::spawn(async move {
+            let _guard = guard;
+            if repo
+                .maintenance(&[
+                    "commit-graph",
+                    "write",
+                    "--reachable",
+                    "--split",
+                    "--changed-paths",
+                ])
+                .await
+                .is_err()
+            {
+                repo.history.changed();
+                eprintln!("Git path indexing failed for {}", repo.id);
+            }
+        }));
+    }
+
+    pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
+        let (mut child, stdin, stdout) =
+            spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        drop(stdin);
+        let (tx, rx) = mpsc::channel(1);
+        let task = exec::spawn(async move {
+            tokio::select! {
+                () = tx.closed()=>return Err(S::BAD_REQUEST),
+                res = pump(stdout,&tx,false)=>res.map_err(|_| S::INTERNAL_SERVER_ERROR)?,
+            };
+            child
+                .0
+                .wait()
+                .await
+                .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+                .success()
+                .then_some(())
+                .ok_or(S::NOT_FOUND)
+        });
+        response_body(rx, task, Vec::new()).await
+    }
     pub async fn drain_push(&self) {
-        drop(self.push.lock().await);
+        self.background_stop.trigger();
+        drop(self.transfers.write().await);
+        drop(self.push.write().await);
     }
 
     pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, S> {
-        run(&self.dir, args, &[]).await.map_err(|e| match e.kind() {
-            io::ErrorKind::FileTooLarge => S::PAYLOAD_TOO_LARGE,
-            io::ErrorKind::TimedOut => S::GATEWAY_TIMEOUT,
-            _ => S::NOT_FOUND,
-        })
+        run(&self.dir, args, &[]).await.map_err(|_| S::NOT_FOUND)
     }
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
@@ -404,16 +534,20 @@ impl Repo {
         &self,
         write: bool,
         advertise: bool,
-        input: Bytes,
-        permit: OwnedSemaphorePermit,
+        v2: bool,
+        input: Input,
+        app: crate::Shared,
+        token: String,
     ) -> Reply {
         let op = if write { "receive-pack" } else { "upload-pack" };
         let mut args = vec![op, "--stateless-rpc"];
         let mut output = Vec::new();
         let kind = if advertise {
             args.push("--advertise-refs");
-            let line = format!("# service=git-{op}\n");
-            output.extend(format!("{:04x}{line}0000", line.len() + 4).as_bytes());
+            if !v2 {
+                let line = format!("# service=git-{op}\n");
+                output.extend(format!("{:04x}{line}0000", line.len() + 4).as_bytes());
+            }
             "advertisement"
         } else {
             "result"
@@ -423,45 +557,118 @@ impl Repo {
             ("content-type", format!("application/x-git-{op}-{kind}")),
             ("cache-control", "no-store".into()),
         ];
-        if !write && !advertise {
-            return Ok((headers, upload(&self.dir, &args, input, permit).await?).into_response());
-        }
-        if write && !advertise {
-            let guard =
-                tokio::time::timeout(Duration::from_secs(1), self.push.clone().lock_owned())
-                    .await
-                    .map_err(|_| S::CONFLICT)?;
-            // A disconnected client must not cancel Git halfway through a ref update.
-            let dir = self.dir.clone();
-            let store_lock = self.store_lock.clone();
-            let output = tokio::spawn(async move {
-                let (_writer, _slot) = (guard, permit);
-                let used = inspect(&dir, false)
+        let writer = write && !advertise;
+        // This guard tracks detached tasks only for shutdown, never recovery.
+        let transfer = self.transfers.clone().read_owned().await;
+        let upload = if writer {
+            Some(self.uploads.clone().read_owned().await)
+        } else {
+            None
+        };
+        let repo = self.clone();
+        let (mut child, stdin, stdout) = spawn(
+            &self.dir,
+            &args,
+            writer.then_some(self.store_lock.as_ref()),
+            v2,
+        )
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        // Allow the pipe to run ahead while Hyper flushes a socket write.
+        let (tx, rx) = mpsc::channel(4);
+        let task = exec::spawn(async move {
+            let _transfer = transfer;
+            let mut guard = None;
+            let mut stdout = stdout;
+            let input_publish = input.publication.clone();
+            let io = async {
+                tokio::try_join!(
+                    async {
+                        let mut stdin = stdin;
+                        let prepare = async {
+                            let tail = input.prefix(&mut stdin).await?;
+                            crate::auth::authorize(&app, &repo, &token, write).await?;
+                            if writer {
+                                guard = Some(repo.push.read().await);
+                                input_publish.start();
+                                if app.stop.is_triggered() {
+                                    return Err(S::SERVICE_UNAVAILABLE);
+                                }
+                            }
+                            Ok::<_, S>(tail)
+                        };
+                        let tail = tokio::select! {
+                            biased;
+                            () = app.stop.wait() => return Err(S::SERVICE_UNAVAILABLE),
+                            tail = prepare => tail?,
+                        };
+                        stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)
+                    },
+                    async {
+                        pump(&mut stdout, &tx, writer)
+                            .await
+                            .map_err(|_| S::BAD_REQUEST)
+                    }
+                )?;
+                Ok(())
+            };
+            let result = tokio::select! {
+                () = tx.closed(), if !writer => Err(S::BAD_REQUEST),
+                r = io => r,
+            };
+            if result.is_err() && child.0.id().is_some() {
+                // Dropping the forwarding future closed stdin. Drain the
+                // diagnostic result so receive-pack can remove its own
+                // quarantine on EOF rather than dying on a closed pipe.
+                let exited = if writer {
+                    tokio::select! {
+                        () = app.stop.wait() => false,
+                        waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                            child.0.wait().await
+                        }) => matches!(waited, Ok(Ok(_))),
+                    }
+                } else {
+                    false
+                };
+                if !exited {
+                    let _ = child.0.start_kill();
+                    if writer {
+                        repo.abandoned
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            let status = child.0.wait().await.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            if guard.is_some() {
+                input_publish.finish();
+            }
+            drop(upload);
+            if writer {
+                repo.clean_abandoned()
                     .await
                     .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-                if used.saturating_add(input.len() as u64) > 64 * 1024 * 1024 {
-                    return Err(S::INSUFFICIENT_STORAGE);
-                }
-                run_locked(&dir, &args, &input, Some(&store_lock))
+            }
+            let publishing = guard.is_some();
+            drop(guard);
+            if publishing && !status.success() {
+                let _exclusive = repo.push.write().await;
+                recover(&repo.dir, false)
                     .await
-                    .map_err(|_| S::BAD_REQUEST)
-            })
-            .await
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)??;
-            return Ok((headers, output).into_response());
-        }
-        output.extend(
-            run(&self.dir, &args, &input)
-                .await
-                .map_err(|_| S::BAD_REQUEST)?,
-        );
-        Ok((headers, output).into_response())
+                    .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            } else if publishing {
+                repo.maintain_when_idle();
+            }
+            result?;
+            status.success().then_some(()).ok_or(S::BAD_REQUEST)
+        });
+        Ok((headers, response_body(rx, task, output).await?).into_response())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
     #[tokio::test(start_paused = true)]
@@ -470,14 +677,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (output, received) = tokio::join!(
             async {
-                let result = pump(bytes.as_slice(), &tx).await;
+                let result = pump(bytes.as_slice(), &tx, false).await;
                 drop(tx);
                 result
             },
             async {
                 let mut total = 0;
                 while let Some(chunk) = rx.recv().await {
-                    sleep(Duration::from_secs(3)).await;
+                    sleep(IDLE / 2).await;
                     total += chunk.len();
                 }
                 total
@@ -487,7 +694,7 @@ mod tests {
         assert_eq!(received, bytes.len());
         let (tx, _rx) = mpsc::channel(1);
         assert!(
-            matches!(pump(bytes.as_slice(),&tx).await,Err(e) if e.kind()==io::ErrorKind::TimedOut)
+            matches!(pump(bytes.as_slice(),&tx,false).await,Err(e) if e.kind()==io::ErrorKind::TimedOut)
         );
         Ok(())
     }
