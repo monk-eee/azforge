@@ -1,18 +1,65 @@
 # Azforge
 
-Azforge is a planned local emulator for GitHub and Azure Repos. The first
-test is a Git round trip: clone a seeded repository, push a change, then read
-the same commit through the provider API and a second clone.
+Azforge runs synthetic GitHub and Azure Repos repositories locally. Ordinary
+Git clients clone, fetch and push over Smart HTTP; the provider APIs and the
+read-only explorer use those same bare repositories. No published release yet.
 
-This repository currently contains the Rust project scaffold. There is no
-server or published release yet.
+## Run
+
+Install Git on `PATH` and the pinned Rust toolchain. From this checkout:
 
 ```sh
-cargo run --locked -- --version
+cargo run --locked -- serve --port 0 --admin-port 0
 ```
 
-Azforge will run independently of the [Azuniverse](https://github.com/monk-eee/azuniverse)
-host. Development and tests use synthetic repositories and local identities.
-Don't supply real GitHub or Azure DevOps credentials.
+The first output line reports `git` and `admin` URLs. Both bind to loopback
+by default. Probe `/health` on the admin listener. See
+[synthetic clients and endpoints](docs/clients.md) for credentials, scopes
+and clone paths. Stop with Ctrl+C, SIGTERM or, with `--shutdown-on-stdin-eof`,
+by closing stdin. Without `--data-dir` (alias `--location`), including with
+`--in-memory`, Git uses a disposable directory removed on clean exit.
+For restart tests supply an empty dedicated directory and reuse it. Never
+point it at existing Git data or let other users modify the directory.
+
+[Azuniverse](https://github.com/monk-eee/azuniverse) is optional. Set
+`AZUNIVERSE_ADMIN_URL` to the local host's HTTP loopback origin for
+[registration and explorer access](docs/explorer.md). Registration retries
+every three seconds, including after host restart. Discovery contains no
+credentials. Graceful shutdown requests deregistration.
+
+## Boundaries
+
+Only use synthetic data on an isolated machine or network. The fixtures
+are public labels, not a secret store. Do not use private repos, real
+credentials, public endpoints or an exposed admin listener. There is no
+upstream, GitHub JWT verification, Azure token exchange, SSH, LFS or native
+TLS termination. For HTTPS use a private TLS proxy with a trusted test
+certificate, not disabled certificate verification.
+
+Four concurrent operations, 8 MiB Git request/output limits, 20 seconds
+per native command, a 64 MiB pre-push storage budget per repository and
+16,384 entries per inspection are intended for small documentation sites.
+Use a filesystem quota for a hard disk limit: ref/pack overhead can exceed
+the budget during a push. Git runs without global/system config, templates,
+hooks or remote transports. The explorer reads up to 50 commits, 1,024 refs,
+4,096 tree entries and 256 KiB of text per file or diff.
+
+## Verification
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+```
+
+| Scope | Reproducible evidence |
+| --- | --- |
+| Native Git for both providers | `push_fetch_clone_rest_and_restart`: compare SHA and bytes across fetch, REST, explorer and post-restart clone |
+| App permissions and Azure membership | `distinct_grants_rechecked_on_every_protocol` and `cached_token_expires_at_exact_boundary`: selectors, denial, revocation, expiry, both project URL forms |
+| Optional host | `discovery_reannounces_after_registry_loss_and_deregisters`: loopback registry protocol fixture |
+
+Development baseline: Azforge 0.1.0, Rust 1.100.0, Git client/server
+2.56.1.windows.2. These tests do not establish provider parity, packaging,
+TLS hostname compatibility or downstream build success.
 
 This is an independent project, not affiliated with GitHub or Microsoft.

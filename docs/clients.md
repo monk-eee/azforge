@@ -1,0 +1,39 @@
+# Synthetic client contract
+
+Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults
+10070/10071; omit DIR flag for disposable state). First stdout line is JSON:
+`{"git":"http://127.0.0.1:1234","admin":"http://127.0.0.1:5678"}`.
+Admin `GET /health` returns 200 when ready. For isolated containers only,
+`--bind 0.0.0.0` exposes the data listener; admin stays loopback.
+Terminate TLS at an isolated trusted proxy; retain client certificate checks.
+
+All credentials below are synthetic fixture labels, not upstream tokens.
+Use `Authorization: Bearer azforge-app` for `GET /repos/octo/docs/installation`
+and `POST /app/installations/42/access_tokens` with JSON
+`{"repositories":["docs"],"permissions":{"contents":"write"}}`.
+Alternatively select `repository_ids:[101]` or `["101"]`. Default read;
+`octo/other` (102) is also installed. Use the returned token as Bearer
+or Basic password (username `x-access-token`) for `/octo/docs.git` and
+`GET /repos/octo/docs/contents/README.md?ref=main`.
+`GET /repos/octo/docs/commits/main` returns `sha`. Other supported reads:
+repository metadata, `/branches` and `/git/trees/{sha}`. Omit both selectors
+to request all installed repositories. Empty or mixed selectors, unknown
+repositories and unsupported permissions fail. Installation grants expire
+after `--token-ttl-seconds` (1–3600, default 3600), on restart, or on
+`DELETE /installation/token` authenticated with that grant. The fixture
+App bearer is not an installation grant and cannot clone or push.
+
+Azure service principal `azforge-writer` (Bearer or Basic password) can
+push and read `/acme/site/_git/docs`; `azforge-reader` can only read.
+Neither can access `/acme/private/_git/docs`. Enumerate `/acme/_apis/projects`
+or `/defaultcollection/_apis/projects` and `/acme/site/_apis/git/repositories`
+with `?api-version=7.0`. All repositories start with `main` and `preview`,
+`README.md` containing `# Azforge\n` on main, and `docs/index.md`.
+Use only synthetic content. Never send credentials to external hosts.
+
+Azure repository reads under `/acme/site/_apis/git/repositories/docs`
+include `/refs`, `/commits` (`value[0].commitId`) and
+`/items?path=/README.md&includeContent=true&api-version=7.0` (`content`).
+Supply `api-version=7.0` or `7.1` on Azure REST requests.
+The fixed seed commits are `9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89`
+on `main` and `9845e2e061c0cf571858384c03b6b1f8ff8f403e` on `preview`.

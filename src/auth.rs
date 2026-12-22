@@ -1,0 +1,219 @@
+use crate::{Forge, Reply, git::Repo};
+use axum::{
+    Json,
+    http::{HeaderMap, StatusCode as S},
+    response::IntoResponse,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::HashMap;
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub struct Grant {
+    repos: Vec<u32>,
+    write: bool,
+    expires: OffsetDateTime,
+}
+pub type Tokens = HashMap<String, Grant>;
+
+pub fn credential(headers: &HeaderMap) -> Result<String, S> {
+    let (scheme, value) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split_once(' '))
+        .ok_or(S::UNAUTHORIZED)?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return Ok(value.to_owned());
+    }
+    if scheme.eq_ignore_ascii_case("basic") {
+        let raw = STANDARD.decode(value).map_err(|_| S::UNAUTHORIZED)?;
+        return std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|s| s.split_once(':'))
+            .map(|(_, token)| token.to_owned())
+            .ok_or(S::UNAUTHORIZED);
+    }
+    Err(S::UNAUTHORIZED)
+}
+
+pub fn azure(token: &str, project: &str, write: bool) -> Result<(), S> {
+    let can_write = match token {
+        "azforge-writer" => true,
+        "azforge-reader" => false,
+        _ => return Err(S::UNAUTHORIZED),
+    };
+    if project != "site" || write && !can_write {
+        return Err(S::FORBIDDEN);
+    }
+    Ok(())
+}
+
+pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Result<(), S> {
+    if let Some(project) = repo.project {
+        return azure(token, project, write);
+    }
+    let tokens = app.tokens.lock().await;
+    let grant = tokens.get(token).ok_or(S::UNAUTHORIZED)?;
+    if grant.expires <= OffsetDateTime::from(app.clock.now()) {
+        return Err(S::UNAUTHORIZED);
+    }
+    if !grant.repos.contains(&repo.number) || write && !grant.write {
+        return Err(S::FORBIDDEN);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    #[serde(default, deserialize_with = "present")]
+    repositories: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    repository_ids: Option<Vec<Id>>,
+    #[serde(default)]
+    permissions: Permissions,
+}
+// Missing selectors mean all installed repositories. Explicit null must not.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Id {
+    Number(u32),
+    Text(String),
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Permissions {
+    contents: Access,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum Access {
+    #[default]
+    Read,
+    Write,
+}
+
+pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
+    let req: Request = serde_json::from_slice(body).map_err(|_| S::UNPROCESSABLE_ENTITY)?;
+    let installed = app.repos.iter().filter(|r| r.project.is_none());
+    let repos = match (req.repositories, req.repository_ids) {
+        (None, None) => installed.map(|r| r.number).collect(),
+        (Some(names), None) if !names.is_empty() => names
+            .iter()
+            .map(|name| {
+                installed
+                    .clone()
+                    .find(|r| r.name == name)
+                    .map(|r| r.number)
+                    .ok_or(S::FORBIDDEN)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        (None, Some(ids)) if !ids.is_empty() => ids
+            .into_iter()
+            .map(|id| {
+                let n = match id {
+                    Id::Number(n) => n,
+                    Id::Text(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+                        s.parse().map_err(|_| S::UNPROCESSABLE_ENTITY)?
+                    }
+                    _ => return Err(S::UNPROCESSABLE_ENTITY),
+                };
+                installed
+                    .clone()
+                    .find(|r| r.number == n)
+                    .map(|r| r.number)
+                    .ok_or(S::FORBIDDEN)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(S::UNPROCESSABLE_ENTITY),
+    };
+    let write = matches!(req.permissions.contents, Access::Write);
+    let mut tokens = app.tokens.lock().await;
+    let now = OffsetDateTime::from(app.clock.now());
+    tokens.retain(|_, g| g.expires > now);
+    if tokens.len() >= 1024 {
+        return Err(S::TOO_MANY_REQUESTS);
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let expires = now + Duration::seconds(app.ttl.into());
+    let expires_at = expires
+        .format(&Rfc3339)
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    tokens.insert(
+        token.clone(),
+        Grant {
+            repos,
+            write,
+            expires,
+        },
+    );
+    let grant = json!({
+        "token":token, "expires_at":expires_at,
+        "permissions":{"contents":if write{"write"}else{"read"}}
+    });
+    Ok((S::CREATED, [("cache-control", "no-store")], Json(grant)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        extract::Request,
+    };
+    use azuniverse_clock::TestClock;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "Fixture setup failures should fail this test"
+    )]
+    async fn cached_token_expires_at_exact_boundary() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
+        let app = Forge {
+            clock: clock.clone(),
+            ttl: 1,
+            git: "http://127.0.0.1".into(),
+            repos: crate::git::seed(root.path()).await.unwrap(),
+            tokens: Default::default(),
+            slots: tokio::sync::Semaphore::new(1),
+        };
+        let grant = issue(&app, br#"{"repositories":["docs"]}"#).await.unwrap();
+        let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let request = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", data["token"].as_str().unwrap()),
+                )
+                .body(Body::empty())
+                .unwrap()
+        };
+        clock.advance(std::time::Duration::from_millis(999));
+        assert!(
+            crate::api::handle(&app, request("/repos/octo/docs"))
+                .await
+                .is_ok()
+        );
+        clock.advance(std::time::Duration::from_millis(1));
+        for path in [
+            "/repos/octo/docs",
+            "/octo/docs.git/info/refs?service=git-upload-pack",
+        ] {
+            assert_eq!(
+                crate::api::handle(&app, request(path)).await.unwrap_err(),
+                S::UNAUTHORIZED
+            );
+        }
+    }
+}
