@@ -118,7 +118,8 @@ type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
     let azure = azure::route(req.uri().path());
-    let status = match tokio::time::timeout(Duration::from_secs(45), api::handle(&app, req)).await {
+    let status = match tokio::time::timeout(Duration::from_secs(180), api::handle(&app, req)).await
+    {
         Ok(Ok(r)) => return r,
         Ok(Err(s)) => s,
         Err(_) => StatusCode::REQUEST_TIMEOUT,

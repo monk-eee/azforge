@@ -44,9 +44,14 @@ TLS termination. For HTTPS use a private TLS proxy with a trusted test
 certificate, not disabled certificate verification.
 
 Four concurrent operations, 8 MiB Git requests (before and after
-gzip decoding), streamed clone and fetch responses, 20 seconds
-per native command, a 64 MiB pre-push storage budget per repository and
-16,384 entries per inspection are intended for small documentation sites.
+single-member gzip decoding), a 64 MiB pre-push storage budget per
+repository and 16,384 entries per inspection are intended for small
+documentation sites. Request bodies have five seconds between chunks
+and two minutes overall. Clone and fetch responses stream for up to
+three minutes, with five seconds for a blocked client queue and 20 seconds
+for Git to produce more output. Other Git commands have a 20-second cap.
+Cancellation targets the whole Git process group on Unix and the Git
+job object on Windows, including launchers and pack helpers.
 Use a filesystem quota for a hard disk limit: ref/pack overhead can exceed
 the budget during a push. Git runs without global/system config, templates,
 hooks or remote transports. The explorer reads up to 50 commits, 1,024 refs,
