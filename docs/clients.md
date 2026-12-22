@@ -33,7 +33,9 @@ rules and adds missing repositories without replacing pushes. Removing a
 name hides it, not its data. Add it back with the original default branch
 to reopen it. Once a folder or bare repository has been imported, Azforge
 doesn't check its source again. Branch and tag lookups are case-sensitive,
-even when the filesystem isn't.
+even when the filesystem isn't. If Git keeps replacing refs during a
+read, Azforge retries the lookup or listing up to four attempts, then
+returns `503` rather than serving an older packed value.
 
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that

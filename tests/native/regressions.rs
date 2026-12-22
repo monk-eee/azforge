@@ -832,6 +832,42 @@ fn import(dir: &Path, branches: bool, count: usize, base: &str) {
 }
 
 #[test]
+fn pruning_loose_ref_after_same_timestamp_pack_never_rewinds_a_read() {
+    use std::fs;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let packed = bare.join("packed-refs");
+    let loose = bare.join("refs/heads/main");
+    let get = |path: &str| app.get(&format!("/repos/octo/docs/{path}"), &token, 200);
+    git(&bare, "", &["pack-refs", "--all"], true);
+    let old_time = packed.metadata().unwrap().modified().unwrap();
+    let old = get("commits/main")["sha"].as_str().unwrap().to_owned();
+    let new = get("commits/preview")["sha"].as_str().unwrap().to_owned();
+    assert_ne!(old, new);
+    fs::write(&loose, format!("{new}\n")).unwrap();
+    assert_eq!(get("branches")[0]["commit"]["sha"], new);
+    assert_eq!(get("commits/main")["sha"], new);
+    // Pack the newer value while keeping the directory entry. Simulate a
+    // filesystem on which both publications have the same timestamp.
+    git(&bare, "", &["pack-refs", "--all", "--no-prune"], true);
+    fs::File::options()
+        .write(true)
+        .open(&packed)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::remove_file(&loose).unwrap();
+    let exact = get("commits/main");
+    let listed = get("branches");
+    assert_eq!(
+        (&exact["sha"], &listed[0]["commit"]["sha"]),
+        (&json!(new), &json!(new))
+    );
+}
+
+#[test]
 fn reads_during_external_maintenance() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir_in(".").unwrap();

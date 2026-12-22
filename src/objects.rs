@@ -1,8 +1,14 @@
 use crate::git::Repo;
 use axum::http::StatusCode as S;
 use azuniverse_runtime::exec;
+use gix::refs::packed::Buffer;
 use gix::{ObjectId, Repository, object::Kind};
 use serde_json::{Value, json};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 fn missing<T>(_: T) -> S {
     S::NOT_FOUND
@@ -85,30 +91,75 @@ fn id(hex: &str) -> Result<ObjectId, S> {
     ObjectId::from_hex(hex.as_bytes()).map_err(missing)
 }
 
-// Git publishes packed-refs before pruning loose files. A removed directory
-// entry can disappear silently, or the walk can hit ENOENT after listing it.
-// Discard the whole result on either transition, including any cursor hash.
-fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
-    let packed = || db.refs.cached_packed_buffer();
-    let mut before = packed()?;
-    for _ in 0..4 {
-        let page = scan();
-        let after = packed()?;
-        let changed = match (&before, &after) {
-            (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
-            (None, None) => false,
-            _ => true,
+// Git replaces packed-refs atomically. Successive files may have identical
+// timestamps, so gix's mtime-only cache cannot distinguish all generations.
+struct Generation {
+    file: same_file::Handle,
+    buffer: Buffer,
+}
+
+#[derive(Default)]
+pub(crate) struct PackedRefs(Mutex<Option<Arc<Generation>>>);
+
+fn packed_file(db: &Repository) -> gix::Result<Option<same_file::Handle>> {
+    match same_file::Handle::from_path(db.refs.packed_refs_path()) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(gix::Error::from_error(e)),
+    }
+}
+
+fn changed() -> gix::Error {
+    gix::Error::from_error(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "reference changed during lookup",
+    ))
+}
+
+impl PackedRefs {
+    fn current(&self, db: &Repository) -> gix::Result<Option<Arc<Generation>>> {
+        let mut cache = self
+            .0
+            .lock()
+            .map_err(|_| gix::Error::from_error(io::Error::other("packed ref cache poisoned")))?;
+        let Some(file) = packed_file(db)? else {
+            *cache = None;
+            return Ok(None);
         };
+        if cache.as_ref().is_none_or(|g| g.file != file) {
+            let buffer = db.refs.open_packed_buffer()?.ok_or_else(changed)?;
+            *cache = Some(Arc::new(Generation { file, buffer }));
+        }
+        Ok(cache.clone())
+    }
+}
+
+// Git publishes packed-refs before pruning loose files. Discard the whole
+// scan (including its cursor hash) if either source moved during the read.
+fn ref_snapshot<T>(
+    db: &Repository,
+    cache: &PackedRefs,
+    scan: impl Fn(Option<&Buffer>) -> gix::Result<T>,
+) -> Result<T, ReadError> {
+    for _ in 0..4 {
+        let page = cache.current(db).and_then(|before| {
+            let result = scan(before.as_ref().map(|g| &g.buffer))?;
+            if before.as_ref().map(|g| &g.file) != packed_file(db)?.as_ref() {
+                return Err(changed());
+            }
+            Ok(result)
+        });
         match page {
             Err(e)
-                if after.is_some()
-                    && e.downcast_any_ref::<std::io::Error>()
-                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                if e.downcast_any_ref::<io::Error>().is_some_and(|err| {
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::Interrupted
+                    ) || cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied
+                }) =>
             {
-                db.refs.force_refresh_packed_buffer()?;
-                before = packed()?;
+                continue;
             }
-            Ok(_) if changed => before = after,
             result => return result.map_err(ReadError::Git),
         }
     }
@@ -116,7 +167,12 @@ fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result
     Err(S::SERVICE_UNAVAILABLE.into())
 }
 
-fn exact_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
+fn exact_ref(
+    db: &Repository,
+    exact: &str,
+    packed: Option<&Buffer>,
+    canonicalize: impl FnOnce(&Path) -> io::Result<std::path::PathBuf>,
+) -> gix::Result<Option<ObjectId>> {
     #[cfg(windows)]
     if exact.contains(['<', '>', '|', '"'])
         || exact.split('/').any(|part| {
@@ -124,20 +180,27 @@ fn exact_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
                 || part.encode_utf16().count() > 255
         })
     {
-        return packed_ref(db, exact);
+        return packed_ref(packed, exact);
     }
     // A filesystem lookup may return a differently cased loose ref. gix
     // reports the spelling it was asked for, not the spelling on disk.
     match db.refs.try_find_loose(exact) {
         Ok(Some(r)) if r.name.as_bstr() == exact => {
             let path = r.name.to_path()?;
-            let stored = db
-                .git_dir()
-                .join(path)
-                .canonicalize()
-                .map_err(gix::Error::from_error)?;
+            let stored = canonicalize(&db.git_dir().join(path)).map_err(gix::Error::from_error)?;
             if stored.ends_with(path) {
                 return Ok(r.target.try_id().map(ToOwned::to_owned));
+            }
+            // On Windows a replaced file can canonicalize under $Extend\$Deleted.
+            // Only a real case-only twin permits consulting the packed value.
+            let root = db
+                .git_dir()
+                .canonicalize()
+                .map_err(gix::Error::from_error)?;
+            let relative = stored.strip_prefix(root).map_err(|_| changed())?;
+            if relative.to_string_lossy().replace('\\', "/").to_lowercase() != exact.to_lowercase()
+            {
+                return Err(changed());
             }
         }
         Err(e)
@@ -148,14 +211,33 @@ fn exact_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
         {
             return Err(e);
         }
+        #[cfg(windows)]
+        Ok(_) => {
+            // gix treats permission denied (including delete-pending files)
+            // as a loose miss on Windows. Don't hide a live file in that case.
+            match db.git_dir().join(exact).metadata() {
+                Ok(meta) if meta.is_file() => return Err(changed()),
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::NotADirectory
+                            | io::ErrorKind::InvalidFilename
+                    ) =>
+                {
+                    return Err(gix::Error::from_error(e));
+                }
+                _ => {}
+            }
+        }
         _ => {}
     }
-    packed_ref(db, exact)
+    packed_ref(packed, exact)
 }
 
 // Packed names need not be representable as files on this machine.
-fn packed_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
-    let Some(packed) = db.refs.cached_packed_buffer()? else {
+fn packed_ref(packed: Option<&Buffer>, exact: &str) -> gix::Result<Option<ObjectId>> {
+    let Some(packed) = packed else {
         return Ok(None);
     };
     Ok(packed
@@ -164,12 +246,50 @@ fn packed_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
         .map(|r| r.target()))
 }
 
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn superseded_loose_path_retries_instead_of_returning_an_older_pack() {
+    use std::{cell::Cell, fs};
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let root = temp.path();
+    let db = gix::init_bare(root).unwrap();
+    let name = "refs/heads/main";
+    let old = "1".repeat(40);
+    let current = "2".repeat(40);
+    let next = "3".repeat(40);
+    fs::write(root.join("packed-refs"), format!("{old} {name}\n")).unwrap();
+    fs::write(root.join(name), format!("{current}\n")).unwrap();
+    let cache = PackedRefs::default();
+    let first = Cell::new(true);
+    let result = ref_snapshot(&db, &cache, |packed| {
+        exact_ref(&db, name, packed, |path| {
+            if first.replace(false) {
+                let removed = root.join("$Deleted");
+                fs::rename(path, &removed)?;
+                fs::write(path, format!("{next}\n"))?;
+                removed.canonicalize()
+            } else {
+                path.canonicalize()
+            }
+        })
+    });
+    assert_eq!(result.ok().flatten().unwrap().to_string(), next);
+    let unstable = ref_snapshot(&db, &cache, |packed| {
+        exact_ref(&db, name, packed, |_| root.join("$Deleted").canonicalize())
+    });
+    assert!(matches!(
+        unstable,
+        Err(ReadError::Request(S::SERVICE_UNAVAILABLE))
+    ));
+}
+
 pub async fn resolve(
     repo: &Repo,
     name: &str,
     namespace: Option<&'static str>,
 ) -> Result<String, S> {
     let name = name.to_owned();
+    let cache = repo.packed_refs.clone();
     repo.read(move |db| {
         let oid = if namespace.is_none() && crate::browse::is_sha(&name) {
             id(&name)?
@@ -177,7 +297,7 @@ pub async fn resolve(
             if name.contains(['\\', '\0']) {
                 return Err(S::NOT_FOUND.into());
             }
-            ref_snapshot(db, || {
+            ref_snapshot(db, &cache, |packed| {
                 for k in ["heads", "tags"]
                     .into_iter()
                     .filter(|k| namespace.is_none_or(|ns| ns == *k))
@@ -186,7 +306,7 @@ pub async fn resolve(
                     if <&gix::refs::FullNameRef>::try_from(exact.as_str()).is_err() {
                         continue;
                     }
-                    if let Some(id) = exact_ref(db, &exact)? {
+                    if let Some(id) = exact_ref(db, &exact, packed, Path::canonicalize)? {
                         return Ok(Some(id));
                     }
                 }
@@ -222,18 +342,23 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     use ring::digest::{Context, SHA256};
     let prefix = format!("refs/{prefix}");
     let id = repo.id.clone();
+    let cache = repo.packed_refs.clone();
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
         let _guard = &guard;
-        ref_snapshot(db, || {
+        ref_snapshot(db, &cache, |packed| {
+            use gix::prelude::ReferenceExt;
             let mut rows = Vec::new();
             let mut index = 0;
             let mut hash = Context::new(&SHA256);
             hash.update(id.as_bytes());
             hash.update(prefix.as_bytes());
-            let platform = db.references()?;
-            for row in platform.all()? {
-                let mut row = row?;
+            for row in db
+                .refs
+                .iter_packed(packed)
+                .map_err(gix::Error::from_error)?
+            {
+                let mut row = row?.attach(db);
                 let name = row.name().as_bstr().to_string();
                 let tag = name.starts_with("refs/tags/");
                 if !name.starts_with(&prefix) || !(tag || name.starts_with("refs/heads/")) {
@@ -241,12 +366,16 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
                 }
                 let oid = match row.try_id() {
                     Some(id) => id.detach(),
-                    None => row.peel_to_id()?.detach(),
+                    None => row.peel_to_id_packed(packed)?.detach(),
                 };
                 hash.update(name.as_bytes());
                 hash.update(oid.as_slice());
                 if index >= start && rows.len() < take {
-                    let sha = if tag { row.peel_to_id()?.detach() } else { oid };
+                    let sha = if tag {
+                        row.peel_to_id_packed(packed)?.detach()
+                    } else {
+                        oid
+                    };
                     rows.push((name, sha.to_string()));
                 }
                 index += 1;
