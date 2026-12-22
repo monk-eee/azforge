@@ -2,9 +2,12 @@ mod api;
 mod app_jwt;
 mod auth;
 mod azure;
+mod blob;
 mod browse;
 mod git;
 mod identity;
+mod objects;
+mod pages;
 mod transport;
 
 use axum::{

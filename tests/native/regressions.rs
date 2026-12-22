@@ -465,6 +465,45 @@ fn clone_large_negotiation_with_small_post_buffer() {
     import(&store.join("az-site"), true, 1500, "refs/heads/main");
     let app = Server::start(&store, None);
     let url = format!("{}/acme/site/_git/docs", app.git);
+    let first = app
+        .http
+        .get(format!(
+            "{}/acme/site/_apis/git/repositories/docs/refs?$top=1",
+            app.git
+        ))
+        .bearer_auth("azforge-reader")
+        .send()
+        .unwrap();
+    let cursor = first.headers()["x-ms-continuationtoken"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let next = app.get(
+        &format!("/acme/site/_apis/git/repositories/docs/refs?$top=1&continuationToken={cursor}"),
+        "azforge-reader",
+        200,
+    );
+    assert_ne!(first.json::<Value>().unwrap()["value"][0], next["value"][0]);
+    let refs = app.admin("/explorer/repos/az-site/refs");
+    let cursor = refs["nextCursor"].as_str().unwrap();
+    let more = app.admin(&format!("/explorer/repos/az-site/refs?cursor={cursor}"));
+    assert_ne!(refs["branches"][0], more["branches"][0]);
+    let main = app.get(
+        "/acme/site/_apis/git/repositories/docs/items?path=README.md&$format=json",
+        "azforge-reader",
+        200,
+    );
+    assert!(main["content"].is_string());
+    let v2 = app
+        .http
+        .get(format!("{url}/info/refs?service=git-upload-pack"))
+        .header("git-protocol", "version=2")
+        .bearer_auth("azforge-reader")
+        .send()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    assert!(v2.starts_with(b"000eversion 2\n"));
     let response = app
         .http
         .post(format!("{url}/git-upload-pack"))
@@ -493,6 +532,60 @@ fn clone_large_negotiation_with_small_post_buffer() {
             &["rev-parse", "many-1499"],
             true
         )
+    );
+}
+
+#[test]
+fn follows_links_and_reassembles_utf8_pages_from_one_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let app = Server::start(&root.path().join("store"), None);
+    let token = app.token(json!({"permissions":{"contents":"write"}}));
+    let first = app
+        .http
+        .get(format!("{}/repos/octo/docs/branches?per_page=1", app.git))
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    let link = first.headers()["link"].to_str().unwrap();
+    let url = link
+        .strip_prefix('<')
+        .unwrap()
+        .strip_suffix(">; rel=\"next\"")
+        .unwrap();
+    let next: Value = app
+        .http
+        .get(url)
+        .bearer_auth(&token)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(first.json::<Value>().unwrap()[0]["name"], next[0]["name"]);
+    let url = format!("{}/octo/docs.git", app.git);
+    git(root.path(), &token, &["clone", &url, "writer"], true);
+    let work = root.path().join("writer");
+    let text = format!("{}🦀\n", "a".repeat(256 * 1024 - 1)).repeat(5);
+    std::fs::write(work.join("page.txt"), &text).unwrap();
+    git(&work, "", &["add", "page.txt"], true);
+    git(&work, "", &["commit", "-m", "long text"], true);
+    git(&work, &token, &["push", "origin", "main"], true);
+    let sha = git(&work, "", &["rev-parse", "HEAD"], true);
+    let base = format!("/explorer/repos/gh-docs/file?sha={sha}&path=page.txt");
+    let mut url = base.clone();
+    let mut assembled = String::new();
+    loop {
+        let page = app.admin(&url);
+        assembled.push_str(page["text"].as_str().unwrap());
+        assert!(assembled.len() <= text.len());
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            break;
+        };
+        url = format!("{base}&cursor={cursor}");
+    }
+    assert!(assembled == text);
+    let file = app.get("/repos/octo/docs/contents/page.txt", &token, 200);
+    assert!(
+        file["content"] == base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text)
     );
 }
 

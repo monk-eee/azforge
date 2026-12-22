@@ -30,6 +30,7 @@ pub struct Repo {
     pub number: u32,
     pub project: Option<&'static str>,
     dir: PathBuf,
+    pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
 }
@@ -97,16 +98,6 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
         ),
     ] {
         let dir = root.join(id);
-        let repo = Repo {
-            id,
-            route,
-            name,
-            number,
-            project,
-            dir: dir.clone(),
-            store_lock: store_lock.clone(),
-            push: Arc::default(),
-        };
         if !fs::try_exists(&dir).await? {
             let staging = tempfile::Builder::new().prefix(".seed-").tempdir_in(root)?;
             run(
@@ -129,7 +120,22 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
         }
         recover(&dir).await?;
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
-        repos.push(repo);
+        let path = dir.clone();
+        let objects = exec::spawn_blocking(move || gix::ThreadSafeRepository::open(path))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        repos.push(Repo {
+            id,
+            route,
+            name,
+            number,
+            project,
+            dir,
+            objects: Arc::new(objects),
+            store_lock: store_lock.clone(),
+            push: Arc::default(),
+        });
     }
     Ok(repos)
 }
@@ -227,7 +233,9 @@ fn spawn(
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
-            "gc.auto=0",
+            "gc.autoDetach=false",
+            "-c",
+            "maintenance.autoDetach=false",
             "-c",
             "receive.autogc=false",
             "-c",
@@ -340,16 +348,62 @@ async fn response_body(
 }
 
 impl Repo {
+    fn maintain_when_idle(&self) {
+        let Ok(exclusive) = self.push.clone().try_write_owned() else {
+            // The last concurrent writer will schedule maintenance.
+            return;
+        };
+        // Let new pushes proceed while Git checks its own loose object and
+        // pack thresholds. The shared guard keeps recovery and shutdown out.
+        let guard = tokio::sync::OwnedRwLockWriteGuard::downgrade(exclusive);
+        let repo = self.clone();
+        drop(exec::spawn(async move {
+            let _guard = guard;
+            let result = async {
+                let (mut child, stdin, mut stdout) = spawn(
+                    &repo.dir,
+                    &["maintenance", "run", "--auto"],
+                    Some(&repo.store_lock),
+                    false,
+                )?;
+                drop(stdin);
+                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                child.0.wait().await
+            }
+            .await;
+            if !result.is_ok_and(|status| status.success()) {
+                eprintln!("Git maintenance failed for {}", repo.id);
+            }
+        }));
+    }
+
+    pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
+        let (mut child, stdin, stdout) =
+            spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        drop(stdin);
+        let (tx, rx) = mpsc::channel(1);
+        let task = exec::spawn(async move {
+            tokio::select! {
+                () = tx.closed()=>return Err(S::BAD_REQUEST),
+                res = pump(stdout,&tx,false)=>res.map_err(|_| S::INTERNAL_SERVER_ERROR)?,
+            };
+            child
+                .0
+                .wait()
+                .await
+                .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+                .success()
+                .then_some(())
+                .ok_or(S::NOT_FOUND)
+        });
+        response_body(rx, task, Vec::new()).await
+    }
     pub async fn drain_push(&self) {
         drop(self.push.write().await);
     }
 
     pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, S> {
-        run(&self.dir, args, &[]).await.map_err(|e| match e.kind() {
-            io::ErrorKind::FileTooLarge => S::PAYLOAD_TOO_LARGE,
-            io::ErrorKind::TimedOut => S::GATEWAY_TIMEOUT,
-            _ => S::NOT_FOUND,
-        })
+        run(&self.dir, args, &[]).await.map_err(|_| S::NOT_FOUND)
     }
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
@@ -421,6 +475,8 @@ impl Repo {
                 recover(&repo.dir)
                     .await
                     .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            } else if writer {
+                repo.maintain_when_idle();
             }
             result?;
             status.success().then_some(()).ok_or(S::BAD_REQUEST)

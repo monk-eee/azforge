@@ -1,3 +1,4 @@
+use crate::blob::{self, Format};
 use crate::{
     Forge, Reply,
     api::{self, Params, json_response},
@@ -5,11 +6,7 @@ use crate::{
     git::Repo,
     identity,
 };
-use axum::{
-    http::{HeaderMap, StatusCode as S, uri::Authority},
-    response::IntoResponse,
-};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use axum::http::{HeaderMap, StatusCode as S, uri::Authority};
 use serde_json::{Value, json};
 
 pub fn route(path: &str) -> bool {
@@ -110,9 +107,12 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
     match parts.1 {
         [] => json_response(metadata(app, repo)),
         ["refs", suffix @ ..] => {
-            if q.keys()
-                .any(|key| !matches!(key.as_str(), "api-version" | "filter"))
-                || (!suffix.is_empty() && q.contains_key("filter"))
+            if q.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "api-version" | "filter" | "$top" | "continuationToken"
+                )
+            }) || (!suffix.is_empty() && q.contains_key("filter"))
             {
                 return Err(S::BAD_REQUEST);
             }
@@ -120,13 +120,34 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
             let prefix = percent_encoding::percent_decode_str(&raw)
                 .decode_utf8()
                 .map_err(|_| S::BAD_REQUEST)?;
-            list(
-                api::refs(
-                    repo,
-                    q.get("filter").map_or(prefix.as_ref(), String::as_str),
-                )
-                .await?,
+            let rows = api::refs(
+                repo,
+                q.get("filter").map_or(prefix.as_ref(), String::as_str),
             )
+            .await?;
+            let top = q
+                .get("$top")
+                .map_or("1000", String::as_str)
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=1000).contains(n))
+                .ok_or(S::BAD_REQUEST)?;
+            let fingerprint = crate::pages::fingerprint(
+                &serde_json::to_vec(&rows).map_err(|_| S::INTERNAL_SERVER_ERROR)?,
+            );
+            let start = crate::pages::cursor(q, "continuationToken", &fingerprint)?;
+            let next = start.checked_add(top).ok_or(S::BAD_REQUEST)?;
+            let more = next < rows.len();
+            let mut response = list(rows.into_iter().skip(start).take(top).collect())?;
+            if more {
+                response.headers_mut().insert(
+                    "x-ms-continuationtoken",
+                    format!("{fingerprint}.{next}")
+                        .parse()
+                        .map_err(|_| S::INTERNAL_SERVER_ERROR)?,
+                );
+            }
+            Ok(response)
         }
         ["items"] => {
             let sha = revision(repo, q).await?;
@@ -137,23 +158,22 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .ok_or(S::BAD_REQUEST)?
                 .trim_start_matches('/');
             let object = browse::object(repo, &sha, path, "blob").await?;
-            let bytes = repo.bytes(&["cat-file", "blob", &object]).await?;
-            if !json_requested {
-                return Ok(bytes.into_response());
-            }
-            let content = String::from_utf8(bytes).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)?;
-            json_response(
-                json!({"objectId":object,"commitId":sha,"gitObjectType":"blob","path":format!("/{path}"),"content":content}),
-            )
+            let format = if json_requested {
+                Format::Text(
+                    json!({"objectId":object,"commitId":sha,"gitObjectType":"blob","path":format!("/{path}")}),
+                )
+            } else {
+                Format::Raw
+            };
+            blob::reply(repo, &object, format).await
         }
         ["blobs", sha] if browse::is_sha(sha) => {
-            let bytes = repo.bytes(&["cat-file", "blob", sha]).await?;
-            if !json_requested {
-                return Ok(bytes.into_response());
-            }
-            json_response(
-                json!({"objectId":sha,"size":bytes.len(),"content":STANDARD.encode(bytes),"encoding":"base64"}),
-            )
+            let format = if json_requested {
+                Format::Base64(json!({"objectId":sha}))
+            } else {
+                Format::Raw
+            };
+            blob::reply(repo, sha, format).await
         }
         ["trees", sha] if browse::is_sha(sha) => {
             let tree = repo
@@ -230,20 +250,8 @@ async fn revision(repo: &Repo, q: &Params) -> Result<String, S> {
         .or(q.get("searchCriteria.itemVersion.versionType"))
         .map(|s| s.to_ascii_lowercase());
     match kind.as_deref() {
-        Some("branch" | "tag") => {
-            let (branches, tags) = browse::refs(repo).await?;
-            let refs = if kind.as_deref() == Some("branch") {
-                branches
-            } else {
-                tags
-            };
-            let sha = refs
-                .iter()
-                .find(|r| r["name"] == version)
-                .and_then(|r| r["sha"].as_str())
-                .ok_or(S::NOT_FOUND)?;
-            browse::resolve(repo, sha).await
-        }
+        Some("branch") => crate::objects::resolve(repo, version, Some("heads")).await,
+        Some("tag") => crate::objects::resolve(repo, version, Some("tags")).await,
         None => browse::resolve(repo, version).await,
         Some("commit") if browse::is_sha(version) => browse::resolve(repo, version).await,
         _ => Err(S::BAD_REQUEST),

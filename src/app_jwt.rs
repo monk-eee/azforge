@@ -54,6 +54,7 @@ impl AppKey {
         if !file.metadata().await?.is_file() {
             return Err(invalid());
         }
+        // A single RSA public key fits comfortably. Don't load arbitrary files into memory.
         file.take(8193).read_to_end(&mut pem).await?;
         if pem.len() > 8192 || !pem.starts_with(b"-----BEGIN PUBLIC KEY-----") {
             return Err(invalid());
@@ -76,6 +77,7 @@ impl AppKey {
     }
 
     fn verify(&self, token: &str, now: u64) -> Option<()> {
+        // App JWTs only need the issuer and times; cap decoding before signature verification.
         if token.len() > 8192 {
             return None;
         }
