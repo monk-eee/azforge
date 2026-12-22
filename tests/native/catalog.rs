@@ -54,45 +54,6 @@ fn grant(app: &Server, id: u64, body: Value, status: u16) -> Value {
 }
 
 #[test]
-fn ambiguous_case_only_legacy_stores_name_both_directories() {
-    use ring::digest::{SHA256, digest};
-    let root = tempfile::tempdir_in(".").unwrap();
-    let routes = ["/fern/guide.git", "/Fern/guide.git"];
-    let ids = routes.map(|route| {
-        format!(
-            "repo-{}",
-            digest(&SHA256, route.as_bytes())
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )
-    });
-    for id in &ids {
-        let dir = root.path().join(id);
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("azforge-fixture"), id).unwrap();
-    }
-    let config = root.path().join("config.toml");
-    fs::write(
-        &config,
-        CONFIG.replacen("owner=\"fern\"", "owner=\"Fern\"", 1),
-    )
-    .unwrap();
-    let output = Server::command()
-        .arg("--config")
-        .arg(config)
-        .arg("--data-dir")
-        .arg(root.path())
-        .arg("--shutdown-on-stdin-eof")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(ids.iter().all(|id| error.contains(id.as_str())), "{error}");
-}
-
-#[test]
 fn restart_preserves_mixed_case_routes_and_ids() {
     let root = tempfile::tempdir_in(".").unwrap();
     let first = CONFIG
@@ -616,6 +577,7 @@ fn bad_catalog_and_unknown_grants_are_startup_errors() {
         .output()
         .unwrap();
     assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("fern and FeRn"));
     assert!(
         String::from_utf8_lossy(&duplicate.stderr)
             .contains("one GitHub App installation per owner")

@@ -201,14 +201,6 @@ async fn open(
         return Err(io::Error::other("not an Azforge fixture"));
     }
     recover(&dir, true).await?;
-    if !definition.sample && !fs::try_exists(dir.join("azforge-route")).await? {
-        let lower = definition.route.to_ascii_lowercase();
-        if *id == format!("repo-{}", crate::config::key(&definition.route).0)
-            && definition.route != lower
-        {
-            fs::write(dir.join("azforge-route"), &definition.route).await?;
-        }
-    }
     if definition.sample {
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
     } else if matches!(&definition.source, Some(crate::import::Source::Bare(_))) {

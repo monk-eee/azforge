@@ -35,11 +35,9 @@ to reopen it. Once a folder or bare repository has been imported, Azforge
 doesn't check its source again. Branch and tag lookups are case-sensitive,
 even when the filesystem isn't.
 
-Changing only capitalization of a repository or its owner keeps the same data and IDs.
-Older builds recorded only a hash of the original spelling. For an older
-mixed-case name, start once with its original spelling before changing
-case. If both the original and lowercase stores exist, startup reports
-both directories rather than choosing one.
+Changing only the capitalization of an owner, organization, project or
+repository keeps the same data and IDs. Two `[[github]]` owners that
+differ only in case are duplicates and prevent startup.
 
 ### Start with a folder
 
