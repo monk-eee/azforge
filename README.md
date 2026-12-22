@@ -4,6 +4,18 @@ Azforge runs synthetic GitHub and Azure Repos repositories locally. Ordinary
 Git clients clone, fetch and push over Smart HTTP; the provider APIs and the
 read-only explorer use those same bare repositories.
 
+**Azforge 0.1.0 has four fixed repositories.** You can push your own
+synthetic content with write access, but you cannot add or rename
+repositories. Each push is limited to **8 MiB**, with a **64 MiB storage
+budget per repository** checked before each push, not a hard disk quota.
+
+- GitHub: owner `octo`, App installation `42`, repositories `octo/docs`
+  and `octo/other`.
+- Azure Repos: organization `acme`, projects `site` and `private`, each
+  with a `docs` repository (`/acme/site/_git/docs` and
+  `/acme/private/_git/docs`). The public fixture labels only grant access
+  to `site`.
+
 ## Run
 
 Use synthetic data only. **Fixture credentials are public. Never expose the

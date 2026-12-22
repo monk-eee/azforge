@@ -33,10 +33,17 @@ git -c "http.extraHeader=Authorization: Bearer azforge-reader" clone http://127.
 ### Known limits
 
 - Use synthetic data only. Fixture credentials are public. Never expose the port.
+- The fixtures are fixed. GitHub owner `octo` has `octo/docs` and `octo/other`
+  under App installation `42`. Azure organization `acme` has two projects,
+  `site` and `private`, each with a `docs` repository. With write access you
+  can push your own synthetic content, but you cannot add or rename repositories.
+  See [configurable fixtures and local seeding](https://github.com/monk-eee/azforge/issues/6).
 - Native installs require Git on `PATH`. Windows and macOS binaries are not
   code-signed. On managed Windows PCs, Microsoft Defender attack surface
   reduction rules may block `azforge.exe` with `Access is denied`. Use the
   container or build from source instead.
-- Each push is limited to 8 MiB. No SSH, Git LFS or TLS termination.
+- Each push is limited to 8 MiB. Azforge checks a 64 MiB storage budget per
+  repository before each push. This is not a hard disk quota.
+- No SSH, Git LFS or TLS termination.
 - No `az devops`, `az repos`, pull requests, statuses or REST repository
   writes. Use Git to change repository contents.
