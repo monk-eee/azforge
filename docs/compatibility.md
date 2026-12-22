@@ -118,8 +118,7 @@ uv run --offline --no-project python scripts/proof.py transport --binary target/
 Use this command only with a disposable local build. On both providers it
 tests a fetch with 60 unpushed local commits after a remote change, a fresh
 clone after pushing 42 distinct branch tips, and a single-branch clone with
-12 MiB of incompressible files accumulated in **two 6 MiB pushes**. A single
-upload larger than the 8 MiB request limit is not supported. It also checks
+12 MiB of incompressible files accumulated in **two 6 MiB pushes**. It also checks
 `Authorization: token` with a synthetic GitHub installation grant.
 
 ### Private DNS and TLS fixture

@@ -36,7 +36,6 @@ from there. There are also downloads for Linux, macOS and Windows below.
   code or credentials in it.
 - There are four fixed repositories. You can push into them, but you can't add
   your own yet ([#6](https://github.com/monk-eee/azforge/issues/6)).
-- Pushes over 8 MiB are refused, and each repository holds about 64 MiB.
 - No pull requests, statuses, webhooks, SSH or Git LFS. `az devops` and
   `az repos` don't work.
 - The Windows and macOS builds aren't code-signed. A company-managed Windows PC

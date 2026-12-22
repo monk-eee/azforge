@@ -114,11 +114,9 @@ Azuniverse address before starting Azforge and it shows up there. It's optional.
 - `az devops` and `az repos`. Plain Git, `curl` and `gh api` work.
 - Changing files through the API. Push with Git instead.
 - SSH or Git LFS.
-- Pushes over 8 MiB, or more than about 64 MiB in one repository.
 
 Azforge covers what a documentation build needs, not all of GitHub or Azure
 DevOps. If your code passes here, still test it against the real thing.
-[Limits and timeouts](docs/limits.md) has the exact numbers.
 
 ## Contributing
 

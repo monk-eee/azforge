@@ -77,7 +77,7 @@ credentials, query or fragment. Changing the advertised address doesn't
 set up DNS or HTTPS. Route both names to Azforge and have your client trust
 the proxy's test certificate. The explorer still uses the local address.
 
-Azforge won't start if you misspell an `AZFORGE_*` name or leave a sign-in
+Azforge won't start if you misspell an `AZFORGE_*` name, change its case or leave a sign-in
 setting blank, even if it contains only spaces. Remove unused settings.
 Blank ports and public URLs are ignored. Use `true` or `false` for switches.
 
@@ -158,10 +158,13 @@ For these `GET` requests, start with `/repos/octo/docs` or `/repos/octo/other`.
 | `/git/ref/{ref}` or `/git/refs/{prefix}` | One ref or a list of matching refs. Use `heads/main` for the main branch. |
 | `/commits` | History from `sha` (default `main`). Filter by `path` before paging with `page` (starts at 1) and `per_page` (1–100, default 30). |
 | `/commits/{ref}` | Commit ID, message and tree ID. Encode slashes in branch names as `%2F`. |
-| `/compare/{base}...{head}` | How far ahead or behind, up to 250 commits and changed file names. More than 300 files returns `413`. |
+| `/compare/{base}...{head}` | How far ahead or behind, up to 250 commits by default and the first 300 changed file names on page one. |
 | `/contents` or `/contents/{path}` | Directory entries or a base64 file. Use `ref` to choose a revision. |
 | `/git/trees/{sha}` | Commit tree or subtree. Add `recursive=1` to include children. |
 | `/git/blobs/{sha}` | Base64 file contents. |
+
+Follow `rel="next"` in the `Link` header to get the next page. Branches and
+commits default to 30 entries. Use `per_page` to request up to 100.
 
 ## Azure Repos API
 
@@ -184,6 +187,10 @@ For the next requests, start with the repository address, such as
 | `/items` | A file selected by `path` or `scopePath`. |
 | `/trees/{sha}` | `treeEntries` with `relativePath`, `objectId` and `gitObjectType`. Use `recursive=true` for children. |
 | `/blobs/{sha}` | A file selected by object ID. |
+
+For refs and trees, use `$top` to request up to 1,000 entries. If you get an
+`x-ms-continuationtoken` header, repeat the request with its value as
+`continuationToken`. If the refs changed, start again after a `409`.
 
 Items and blobs return bytes. Request `Accept: application/json`, `$format=json`
 or `includeContent=true` for JSON with UTF-8 item text or base64 blob content.
@@ -209,4 +216,5 @@ Unsupported commit filters such as `since` get `400`.
 | Key rotation | Use a new `kid`. Unknown IDs trigger a refresh at most once every 5 seconds. After 5 minutes the keys expire. If refresh fails, Azure requests get `503` until keys are available. |
 | Older Azure clients | Also accepts `1.0-preview.1`, `2.0-preview`, `4.1`, `6.0` and `7.1`. Use `/defaultcollection` instead of `/acme` with the local `Host: acme.visualstudio.com` header. Extra slashes work for REST, not Git. |
 | Azure query names | `scopepath` also works. Both revision fields accept `versionDescriptor.` or `searchCriteria.itemVersion.` prefixes. |
-| Errors | Look for `message` and GitHub `status` or Azure `typeKey`. See [limits and timeouts](limits.md) for size and speed limits. |
+| Git transfers | A client that stops sending or receiving for five minutes can time out. There's no total transfer deadline. Use a filesystem quota to limit disk use. |
+| Errors | Look for `message` and GitHub `status` or Azure `typeKey`. |
