@@ -74,7 +74,7 @@ impl Options {
         for grant in &mut self.azure_member {
             grant.project = dir
                 .projects
-                .get(&grant.project)
+                .get(&grant.project.to_ascii_lowercase())
                 .and_then(Clone::clone)
                 .ok_or_else(|| {
                     io::Error::other(format!(
@@ -119,9 +119,9 @@ impl Options {
             tokio::net::lookup_host((host.trim_matches(['[', ']']), port)),
         )
         .await??;
-        let addr = addrs
+        let allowed = addrs
             .into_iter()
-            .find(|a| {
+            .filter(|a| {
                 let ip = a.ip().to_canonical();
                 ip.is_loopback()
                     || (url.scheme() == "https"
@@ -130,12 +130,15 @@ impl Options {
                             IpAddr::V6(ip) => ip.is_unique_local(),
                         })
             })
-            .ok_or_else(invalid)?;
+            .collect::<Vec<_>>();
+        if allowed.is_empty() {
+            return Err(invalid());
+        }
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
-            .resolve(host, addr);
+            .resolve_to_addrs(host, &allowed);
         if let Some(path) = self.azure_ca_file {
             let file = tokio::fs::File::open(path).await?;
             let mut pem = Vec::new();

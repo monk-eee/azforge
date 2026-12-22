@@ -23,6 +23,10 @@ struct Config {
 struct Github {
     owner: String,
     installation: u64,
+    #[serde(default = "crate::auth::defaults")]
+    permissions: crate::auth::Permissions,
+    app_issuer: Option<String>,
+    app_public_key: Option<std::path::PathBuf>,
     repositories: Vec<Repository>,
 }
 
@@ -98,6 +102,9 @@ impl Import {
                     github: vec![Github {
                         owner: org.into(),
                         installation: 42,
+                        permissions: crate::auth::defaults(),
+                        app_issuer: None,
+                        app_public_key: None,
                         repositories: vec![repository],
                     }],
                     azure: vec![],
@@ -175,7 +182,7 @@ fn name(v: &str, github_repo: bool) -> io::Result<()> {
     if v.is_empty()
         || (!github_repo && v.starts_with('.'))
         || v.ends_with('.')
-        || v.ends_with(".git")
+        || v.to_ascii_lowercase().ends_with(".git")
         || !v
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -225,7 +232,7 @@ pub(crate) fn branch(v: &str) -> io::Result<()> {
 }
 
 fn key(value: &str) -> (String, u64) {
-    let hash = digest(&SHA256, value.as_bytes());
+    let hash = digest(&SHA256, value.to_ascii_lowercase().as_bytes());
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&hash.as_ref()[..8]);
     // Numeric IDs must round-trip through JavaScript clients.
@@ -237,23 +244,42 @@ fn key(value: &str) -> (String, u64) {
 fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
     let mut defs = Vec::new();
     let mut installations = HashSet::new();
-    let mut owners = HashSet::new();
+    let mut owners = HashMap::new();
     let mut projects = HashSet::new();
     for group in cfg.github {
         let owner = group.owner;
         account(&owner)?;
-        if !owners.insert(owner.to_ascii_lowercase())
-            || !installations.insert(group.installation)
+        if let Some(previous) = owners.insert(owner.to_ascii_lowercase(), owner.clone()) {
+            return Err(io::Error::other(format!(
+                "duplicate GitHub owners {previous} and {owner} (case-insensitive); only one GitHub App installation per owner is supported"
+            )));
+        }
+        if !installations.insert(group.installation)
             || group.installation == 0
             || group.repositories.is_empty()
         {
             return Err(io::Error::other(format!(
-                "duplicate or empty owner {owner} or invalid installation {}",
+                "empty repository list or duplicate or invalid installation for {owner}: {}",
                 group.installation
             )));
         }
+        let app = match (group.app_issuer, group.app_public_key) {
+            (Some(issuer), Some(path)) => Some((issuer, parent.join(path))),
+            (None, None) => None,
+            _ => {
+                return Err(io::Error::other(
+                    "configure both app_issuer and app_public_key",
+                ));
+            }
+        };
+        let mut permissions = group.permissions;
+        crate::auth::validate(&mut permissions)
+            .map_err(|_| io::Error::other("invalid GitHub permissions"))?;
         for repo in group.repositories {
-            defs.push(repo.define(&owner, None, Some(group.installation), true, parent)?);
+            let mut def = repo.define(&owner, None, Some(group.installation), true, parent)?;
+            def.permissions = permissions.clone();
+            def.app = app.clone();
+            defs.push(def);
         }
     }
     let mut orgs = HashMap::new();
@@ -348,6 +374,8 @@ impl Repository {
                 .unwrap_or_default(),
             scope: project.map(|p| format!("{owner}/{p}")).unwrap_or_default(),
             installation,
+            permissions: Default::default(),
+            app: None,
             default_branch,
             sample_logins,
             sample: false,

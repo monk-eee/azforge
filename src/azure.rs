@@ -14,7 +14,11 @@ pub fn route(path: &str) -> bool {
     if matches!(parts.next(), Some("repos" | "users" | "orgs" | "app")) {
         return false;
     }
-    parts.next() == Some("_apis") || matches!(parts.next(), Some("_apis" | "_git"))
+    parts.take(2).any(marker)
+}
+
+fn marker(part: &str) -> bool {
+    part.eq_ignore_ascii_case("_git") || part.eq_ignore_ascii_case("_apis")
 }
 
 pub fn canonical_path<'a>(
@@ -50,7 +54,12 @@ pub fn canonical_path<'a>(
             .ok_or(S::FORBIDDEN)?;
         return Ok(format!("/{org}/{tail}").into());
     }
-    if legacy.is_some_and(|org| org != first) {
+    if let Some(org) = legacy
+        && tail.split('/').next().is_some_and(marker)
+    {
+        return Ok(format!("/{org}{path}").into());
+    }
+    if legacy.is_some_and(|org| !org.eq_ignore_ascii_case(first)) {
         return Err(S::FORBIDDEN);
     }
     Ok(path.into())
@@ -66,7 +75,111 @@ fn list(values: Vec<Value>) -> Reply {
     json_response(json!({"count":values.len(),"value":values}))
 }
 
-pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &HeaderMap) -> Reply {
+async fn tree_list(
+    repo: &Repo,
+    tree: &str,
+    scope: Option<(String, &str, Value)>,
+    recursive: bool,
+) -> Reply {
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    use tokio::io::AsyncBufReadExt;
+    let mode = if recursive { "-rtz" } else { "-z" };
+    let data = repo
+        .stream(&["ls-tree", mode, tree])
+        .await?
+        .into_data_stream()
+        .map_err(std::io::Error::other);
+    let entries = tokio_util::io::StreamReader::new(data).split(0);
+    let (context, root, shape) = match scope {
+        Some((sha, path, root)) => (
+            Some((
+                sha,
+                if path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    format!("/{path}/")
+                },
+            )),
+            Some(Ok(root)),
+            crate::api::List::Items,
+        ),
+        None => (None, None, crate::api::List::Tree(tree.to_owned())),
+    };
+    let rows = stream::try_unfold((entries, context), |(mut entries, context)| async move {
+        let Some(bytes) = entries.next_segment().await? else {
+            return Ok(None);
+        };
+        let invalid = || std::io::Error::other("invalid Git tree entry");
+        let line = String::from_utf8_lossy(&bytes);
+        let (header, name) = line.split_once('\t').ok_or_else(invalid)?;
+        let (mode, tail) = header.split_once(' ').ok_or_else(invalid)?;
+        let (kind, id) = tail.split_once(' ').ok_or_else(invalid)?;
+        let mut child = if let Some((sha, prefix)) = &context {
+            json!({"path":format!("{prefix}{name}"),"commitId":sha,"gitObjectType":kind,"objectId":id})
+        } else {
+            json!({"relativePath":name,"objectId":id,"gitObjectType":kind,"mode":mode})
+        };
+        if context.is_some() && kind == "tree" {
+            child["isFolder"] = true.into();
+        }
+        Ok(Some((child, (entries, context))))
+    });
+    crate::api::whole_list(stream::iter(root).chain(rows), shape).await
+}
+
+// Resource IDs are the stable operation identifiers used by Azure DevOps Git clients.
+pub async fn locations(app: &Forge, path: &str, token: &str) -> Reply {
+    let org = path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_suffix("/_apis/git"))
+        .filter(|s| !s.contains('/'))
+        .ok_or(S::METHOD_NOT_ALLOWED)?;
+    let access = identity::access(app, token).await?;
+    app.repos
+        .directory
+        .azure(app.repos.rows(), org, None, None, &access)?;
+    let resources = [
+        (
+            "5bf884f5-3e07-42e9-afb8-1b872267bf16",
+            "changes",
+            "commits/{commitId}/changes",
+            1,
+        ),
+        (
+            "c2570c3b-5b3f-41b8-98bf-5407bfde8d58",
+            "commits",
+            "commits/{commitId}",
+            2,
+        ),
+        (
+            "6400dfb2-0bcb-462b-b992-5a57f8f1416c",
+            "commitsbatch",
+            "commitsbatch",
+            2,
+        ),
+        (
+            "615588d5-c0c7-4b88-88f8-e625306446e8",
+            "diffs",
+            "diffs/commits",
+            1,
+        ),
+        ("fb93c0db-47ed-4a31-8c20-47552878fb44", "items", "items", 1),
+    ];
+    list(resources.into_iter().map(|(id, name, suffix, version)| json!({
+        "id":id, "area":"git", "resourceName":name, "resourceVersion":version,
+        "minVersion":"7.1", "maxVersion":"7.1", "releasedVersion":"7.1",
+        "routeTemplate":format!("{{project}}/_apis/git/repositories/{{repositoryId}}/{suffix}")
+    })).collect())
+}
+
+pub async fn read(
+    app: &Forge,
+    path: &str,
+    token: &str,
+    q: &Params,
+    headers: &HeaderMap,
+    body: Option<axum::body::Body>,
+) -> Reply {
     // Only the REST collection accepts empty segments; Git was routed exactly.
     let mut pieces = path.split('/').filter(|s| !s.is_empty());
     let org = pieces.next().ok_or(S::NOT_FOUND)?;
@@ -76,8 +189,26 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
         [p, "_apis", rest @ ..] => (Some(*p), rest),
         _ => return Err(S::NOT_FOUND),
     };
+    let version = q.get("api-version").map(String::as_str).or_else(|| {
+        headers
+            .get("accept")?
+            .to_str()
+            .ok()?
+            .split(',')
+            .find_map(|entry| {
+                let mut fields = entry.split(';');
+                if !fields
+                    .next()?
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+                {
+                    return None;
+                }
+                fields.find_map(|s| s.trim().strip_prefix("api-version="))
+            })
+    });
     if !matches!(
-        q.get("api-version").map(String::as_str),
+        version,
         Some("1.0-preview.1" | "2.0-preview" | "4.1" | "6.0" | "7.0" | "7.1")
     ) {
         return Err(S::BAD_REQUEST);
@@ -113,6 +244,15 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
     if matches.next().is_some() {
         return Err(S::CONFLICT);
     }
+    if let Some(body) = body {
+        if !matches!(rest,[op] if op.eq_ignore_ascii_case("commitsbatch")) {
+            return Err(S::METHOD_NOT_ALLOWED);
+        }
+        let bytes = crate::transport::bounded(body, 50_000 * 64).await?;
+        let batch = serde_json::from_slice(&bytes).map_err(|_| S::BAD_REQUEST)?;
+        crate::auth::authorize(app, repo, token, false).await?;
+        return crate::changes::batch(app, repo, q, batch).await;
+    }
     let json_requested = q
         .get("$format")
         .is_some_and(|v| v.eq_ignore_ascii_case("json"))
@@ -130,6 +270,11 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
             });
     match rest {
         [] => json_response(metadata(app, repo)),
+        ["commits", id] if browse::is_sha(id) => crate::changes::commit(app, repo, id, q).await,
+        ["commits", id, "changes"] if browse::is_sha(id) => {
+            crate::changes::commit_changes(repo, id, q).await
+        }
+        ["diffs", "commits"] => crate::changes::diff(repo, q).await,
         ["refs", suffix @ ..] => {
             if q.keys().any(|key| {
                 !matches!(
@@ -182,13 +327,40 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .get("path")
                 .or(q.get("scopepath"))
                 .or(q.get("scopePath"))
-                .ok_or(S::BAD_REQUEST)?
-                .trim_start_matches('/');
-            let object = browse::object(repo, &sha, path, "blob").await?;
+                .map_or("", String::as_str)
+                .trim_matches('/');
+            let (object, kind) = if path.is_empty() {
+                let tree = repo
+                    .text(&["rev-parse", "--verify", &format!("{sha}^{{tree}}")])
+                    .await?;
+                (tree.trim().to_owned(), "tree")
+            } else {
+                browse::entry(repo, &sha, path).await?
+            };
+            let mut item = json!({"objectId":object,"commitId":sha,"gitObjectType":kind,"path":format!("/{path}")});
+            if kind == "tree" {
+                item["isFolder"] = true.into();
+                if q.contains_key("path") {
+                    return json_response(item);
+                }
+                let level = q.get("recursionLevel").map(|v| v.to_ascii_lowercase());
+                let recursive = match level.as_deref() {
+                    None | Some("none" | "0") => return list(vec![item]),
+                    Some("onelevel" | "1") => false,
+                    Some("full" | "120") => true,
+                    _ => return Err(S::BAD_REQUEST),
+                };
+                return tree_list(repo, &object, Some((sha, path, item)), recursive).await;
+            }
+            if kind == "commit" {
+                return if q.contains_key("path") {
+                    json_response(item)
+                } else {
+                    list(vec![item])
+                };
+            }
             let format = if json_requested {
-                Format::Text(
-                    json!({"objectId":object,"commitId":sha,"gitObjectType":"blob","path":format!("/{path}")}),
-                )
+                Format::Text(item)
             } else {
                 Format::Raw
             };
@@ -207,34 +379,7 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .text(&["rev-parse", "--verify", &format!("{sha}^{{tree}}")])
                 .await?;
             let recursive = q.get("recursive").is_some_and(|v| v == "true");
-            let snapshot = crate::pages::fingerprint(format!("{tree}:{recursive}").as_bytes());
-            let start = crate::pages::cursor(q, "continuationToken", &snapshot)?;
-            let top = q
-                .get("$top")
-                .map_or("1000", String::as_str)
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=1000).contains(n))
-                .ok_or(S::BAD_REQUEST)?;
-            let (rows, more) = browse::tree(repo, tree.trim(), "", recursive, start, top).await?;
-            let entries: Vec<_> = rows
-                .into_iter()
-                .map(|v| {
-                    json!({"relativePath":v["path"],"objectId":v["sha"],
-                        "gitObjectType":v["type"],"mode":v["mode"]})
-                })
-                .collect();
-            let mut response =
-                json_response(json!({"objectId":tree.trim(),"treeEntries":entries}))?;
-            if more {
-                response.headers_mut().insert(
-                    "x-ms-continuationtoken",
-                    format!("{snapshot}.{}", start + top)
-                        .parse()
-                        .map_err(|_| S::INTERNAL_SERVER_ERROR)?,
-                );
-            }
-            Ok(response)
+            tree_list(repo, tree.trim(), None, recursive).await
         }
         ["commits"] => {
             if q.keys().any(|key| {
@@ -253,6 +398,12 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                         | "searchCriteria.$top"
                         | "searchCriteria.$skip"
                         | "searchCriteria.itemPath"
+                        | "author"
+                        | "fromDate"
+                        | "toDate"
+                        | "searchCriteria.author"
+                        | "searchCriteria.fromDate"
+                        | "searchCriteria.toDate"
                 )
             }) {
                 return Err(S::BAD_REQUEST);
@@ -272,13 +423,14 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                 .parse::<u32>()
                 .map_err(|_| S::BAD_REQUEST)?;
             let sha = revision(repo, q).await?;
-            let commits = browse::history(repo, &sha, top, skip, filter("itemPath")?).await?;
-            list(
-                commits
-                    .iter()
-                    .map(|c| json!({"commitId":c.sha,"comment":c.subject,"treeId":c.tree}))
-                    .collect(),
-            )
+            let filters = crate::api::history_filters(
+                filter("author")?.map(String::as_str),
+                filter("fromDate")?.map(String::as_str),
+                filter("toDate")?.map(String::as_str),
+            )?;
+            let commits =
+                browse::filtered(repo, &sha, top, skip, filter("itemPath")?, &filters).await?;
+            list(commits.iter().map(|c| c.azure(app, repo)).collect())
         }
         _ => Err(S::NOT_FOUND),
     }
@@ -295,11 +447,15 @@ async fn revision(repo: &Repo, q: &Params) -> Result<String, S> {
         .or(q.get("versionType"))
         .or(q.get("searchCriteria.itemVersion.versionType"))
         .map(|s| s.to_ascii_lowercase());
-    match kind.as_deref() {
-        Some("branch") => crate::objects::resolve(repo, version, Some("heads")).await,
-        Some("tag") => crate::objects::resolve(repo, version, Some("tags")).await,
+    resolve(repo, version, kind.as_deref()).await
+}
+
+pub async fn resolve(repo: &Repo, version: &str, kind: Option<&str>) -> Result<String, S> {
+    match kind.map(str::to_ascii_lowercase).as_deref() {
+        Some("branch" | "0") => crate::objects::resolve(repo, version, Some("heads")).await,
+        Some("tag" | "1") => crate::objects::resolve(repo, version, Some("tags")).await,
         None => browse::resolve(repo, version).await,
-        Some("commit") if browse::is_sha(version) => browse::resolve(repo, version).await,
+        Some("commit" | "2") if browse::is_sha(version) => browse::resolve(repo, version).await,
         _ => Err(S::BAD_REQUEST),
     }
 }

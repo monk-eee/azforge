@@ -18,6 +18,9 @@ Installation `17` can issue tokens only for the repositories under `fern`.
 Use a different installation number for each owner. Look it up at
 `/repos/fern/guide/installation`, `/users/fern/installation` or
 `/orgs/fern/installation`. The examples below use the sample names.
+Owner, organization, project and repository names are case-insensitive in
+REST and Git URLs. Returned names retain their configured spelling. Refs
+and file paths remain case-sensitive.
 
 Azure's built-in reader and writer work on each configured project unless
 you set `sample_logins = false` in that project. Signed logins replace both.
@@ -31,6 +34,10 @@ name hides it, not its data. Add it back with the original default branch
 to reopen it. Once a folder or bare repository has been imported, Azforge
 doesn't check its source again. Branch and tag lookups are case-sensitive,
 even when the filesystem isn't.
+
+Changing only the capitalization of an owner, organization, project or
+repository keeps the same data and IDs. Two `[[github]]` owners that
+differ only in case are duplicates and prevent startup.
 
 ### Start with a folder
 
@@ -69,7 +76,12 @@ clone, or a repository that borrows objects from another one.
 Keep the source still during import. A read-only mount works. Azforge reads
 the refs and streams reachable objects into its own store, without using
 your Git settings, hooks or remotes. Submodule entries stay in the tree;
-Azforge doesn't fetch the other repositories. Progress goes to stderr.
+GitHub contents show `submodule`, while Git trees and Azure items show
+`commit` with the recorded Gitlink SHA. Azforge never fetches them.
+Invalid UTF-8 in commit authors, messages and filenames is displayed
+as U+FFFD (`�`). These names aren't reversible; use Git to access the
+original bytes. Binary file content still needs a raw or base64 read.
+Progress goes to stderr.
 If you stop it, start again with the same arguments. After a successful
 import, you can remove the source. Later pushes change only the managed copy.
 
@@ -106,7 +118,10 @@ origin in GitHub `clone_url` and Azure `remoteUrl` (no credentials, path,
 query or fragment). Override just one provider or both with
 `--github-public-url` and `--azure-public-url`. Each falls back to
 `--public-url`, then the local Git endpoint. Startup, discovery and
-explorer URLs remain local.
+explorer URLs remain local. Set `--github-api-public-url` (or
+`AZFORGE_GITHUB_API_PUBLIC_URL`) for a separate REST origin. It defaults
+to the GitHub clone origin and is used for REST links, not `clone_url`
+or `html_url`.
 Publish container ports only on loopback (`-p 127.0.0.1:10070:10070`):
 the synthetic credentials are public. Never expose the port.
 
@@ -116,11 +131,28 @@ trailing bytes return 400. A successful flush-only upload-pack probe
 returns 200 with an empty body, including when Git switches to a chunked
 request for a large negotiation. See [Git transfers](../README.md#boundaries).
 
-On GitHub lists, follow the `Link` header with `rel="next"`. Branches
+On GitHub lists, follow the `Link` header with `rel="next"` or `rel="last"`. Branches
 and commits default to 30 entries. Use `per_page` (up to 100) and `page`
 to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
 `continuationToken` with the same filter. `$top` accepts up to 1,000 refs.
 For Azure commits, use `$skip` and `$top`.
+GitHub `/git/refs/heads` and `/git/matching-refs/{ref}` return the whole
+matching set, not a page. GitHub directory contents default to 1,000 children;
+use Git trees for larger directories. Check `truncated` on recursive trees.
+
+Unlike GitHub, `commits?path=README.md&per_page=1` omits `rel="last"`.
+This latest-file query checks the parent tree to decide whether to send
+`rel="next"`. When that can't answer the question (for example a merge,
+a re-added file or a filtered query), it looks for a second match.
+Other filtered GitHub history requests count matching commits for the
+exact `last` link. Other pages share that count for the same commit SHA,
+path and filters. Each repository retains up to 1,024 counts and small pages
+combined, enough for a 500-file build within a 2 MiB log-text budget.
+Larger pages aren't cached. Plain pages have separate workers from filtered
+walks. On commit lists a TCP close or reset cancels the request even before
+Git writes a row; another waiter can restart an unfinished walk. Keep the
+write side open until the response arrives. Git transfers still support
+half-close. Unread pipelined requests can delay detection of a disconnect.
 
 ## Environment-only containers
 
@@ -167,19 +199,47 @@ All credentials below are synthetic fixture labels, not upstream tokens.
 Use `Authorization: Bearer azforge-app` for `GET /repos/octo/docs/installation`
 and `POST /app/installations/42/access_tokens` with JSON
 `{"repositories":["docs"],"permissions":{"contents":"write"}}`.
-Alternatively select `repository_ids:[101]` or `["101"]`. Default read;
+Alternatively select `repository_ids:[101]` or `["101"]`.
 `octo/other` (102) is also installed. Empty and `null` request bodies
 behave like `{}`; explicit null fields are invalid. Use the returned
 token as Bearer, `Authorization: token <grant>` or Basic password
 (username `x-access-token`) for `/octo/docs.git` (or `/octo/docs`) and
 `GET /repos/octo/docs/contents/README.md?ref=main`.
+For Octokit.NET clients using a custom host, `/api/v3/repos/...` is an
+alias for the same scoped repository reads. Git clone URLs do not change.
 `GET /repos/octo/docs/commits/main` returns `sha`. Other supported reads:
 repository metadata, `/branches` and `/git/trees/{sha}`. Both commits
 and trees accept encoded refs such as `feature%2Fx`. Omit both selectors
 to request all installed repositories. Empty or mixed selectors, unknown
-repositories and unsupported permissions fail. Installation grants expire
-after `--token-ttl-seconds` (1–3600, default 3600), on restart, or on
-`DELETE /installation/token` authenticated with that grant. The fixture
+repositories and unsupported permissions fail.
+
+**Omitting `permissions` grants all installed permissions, including write
+on the samples.** Request `{"permissions":{"contents":"read"}}` for a
+read-only token. An explicit permissions object without `contents` gives
+no Git or file access. Metadata is always readable for selected repositories.
+The defaults are `metadata = "read"` and `contents`, `pull_requests`,
+`issues`, `statuses` and `workflows` set to `"write"`. Override the set on
+each `[[github]]` with e.g. `permissions = { contents = "read", issues = "write" }`.
+Asking for more than the installation grants returns 422.
+
+Installation grants expire after `--token-ttl-seconds` (1–3600, default
+3600) or on `DELETE /installation/token` authenticated with that grant.
+Expiry is checked on every use. Background cleanup checks for expired
+grants at least once per minute, even without new requests.
+There is no 1,024-grant cap. Selecting more than 500 repositories returns
+422. A repository outside the selection returns 404 on GitHub REST; a
+readable repository without the necessary permission returns 403.
+Only one GitHub App installation per owner is supported. A second
+`[[github]]` for the same owner prevents startup.
+With `--data-dir`, `.azforge-grants` preserves grant fingerprints,
+scope and absolute expiry, not bearer values. If another program holds the
+file open, `.azforge-grants.next` contains the latest committed snapshot
+and takes precedence on restart. Keep both files together. A failed write
+returns 500; a failed revocation still blocks the token in memory but
+may not survive restart. Protect the data directory against modification.
+Restarting rechecks the installation, App key,
+permissions and repository selection. Without `--data-dir`, grants are
+disposable. The fixture
 App bearer is not an installation grant and cannot clone or push.
 
 App authentication also works at `/users/octo/installation` and
@@ -192,9 +252,16 @@ grant for `GET /rate_limit` (synthetic `rate`, `resources.core` and
   to `/git/trees/{sha}` for directories or `/git/blobs/{sha}` for files.
   Blob content is base64.
 - `/commits?sha=preview&per_page=1` returns the newest matching commit
-  (1–100 results, default 30). `/compare/main...preview` reports divergence,
-  up to 250 commits and the changed file names and statuses. More than 300
-  changed files returns 413.
+  (1–100 results, default 30). Filter by `path`, `author`, `since` and
+  `until` (RFC 3339). Match the whole author email or synthetic login
+  (the email local part, or `login` in `id+login@users.noreply.github.com`),
+  ignoring ASCII case. There is no upstream account lookup. Azure also
+  accepts the exact display name. Time filters use the committer date,
+  including when a parent has a later timestamp than its child.
+  `/commits/preview` includes parents, author, committer and up to 300
+  changed `files` per page by default; explicit `per_page` is 1–100.
+  `/compare/main...preview` reports divergence and pages through commits
+  (default 250), with the first 300 file names and statuses on page one.
 
 ## Azure Repos reads
 
@@ -211,7 +278,13 @@ include `/refs`, `/commits` (`value[0].commitId`) and
 `/items?path=/README.md&includeContent=true&api-version=7.0` (`content`).
 Supply `api-version` on Azure REST requests: `1.0-preview.1`, `2.0-preview`,
 `4.1`, `6.0`, `7.0` or `7.1`. Use these paths on the local fixture only.
+The Git SDK may instead send `Accept: application/json;api-version=7.1`.
+Authenticated `OPTIONS /acme/_apis/git` advertises the commit, changes,
+batch, diff and item routes at 7.1 for an organization the caller can read.
 The legacy `Host: acme.visualstudio.com` header selects the same organization.
+With this header both `/site/_git/docs` and `/DefaultCollection/site/_git/docs`
+address the same repository. REST calls also accept either
+`/site/_apis/git/repositories` or `/DefaultCollection/site/_apis/git/repositories`.
 Other `*.visualstudio.com` organizations are denied. Empty path segments
 are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
 
@@ -228,7 +301,38 @@ and `/blobs/{sha}?api-version=7.0` return bytes by default. Request
 `Accept: application/json`, `$format=json` or `includeContent=true` for
 JSON (UTF-8 item text, base64 blob content). `path`, `versionDescriptor.version`
 and `versionDescriptor.versionType` are also supported. Version types:
-`branch`, `tag` or `commit`.
+`branch`, `tag` or `commit`, in any case, or SDK values `0`, `1` or `2`
+respectively. Omit `path` and `scopePath`
+to get a list containing the root tree at the selected version. `path=/`
+returns the root item directly. Add `recursionLevel=OneLevel` or `Full`
+to an item list to enumerate descendants. Azure item lists and tree entries
+stream in one response, including directories with more than 1,000 entries.
+
+Append `api-version=7.1` to these repository-relative requests:
+
+- `GET /commits/{id}?changeCount=10` includes change counts and the first
+  ten changes, including folder entries. Paths start with `/`.
+- `GET /commits/{id}/changes?top=10&skip=0` pages `changes` and reports
+  whole-commit `changeCounts`. The default page size is 100.
+- `POST /commitsBatch` accepts `{"ids":["<commit SHA>"]}` or a history
+  query with `itemVersion`, optional `compareVersion` and `itemPath`.
+  With both versions, walk from `compareVersion`, excluding the history
+  reachable from `itemVersion`, as described by [Microsoft's batch query](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/commits/get-commits-batch?view=azure-devops-rest-7.1#request-body).
+  For example, `{"itemVersion":{"version":"preview","versionType":"branch"}}`.
+  Use `$skip` and `$top` to page through `value`.
+- `GET /diffs/commits?baseVersion=main&targetVersion=preview` returns
+  `changes`, `changeCounts`, common/base/target commits and ahead/behind
+  counts. Use `baseVersionType`, `targetVersionType`, `diffCommonCommit`,
+  `$skip` and `$top` (default 100 changes). `diffCommonCommit` defaults to
+  `true`; pass `false` to compare the two tips directly. Only the last
+  page includes `allChangesIncluded: true`.
+
+Changed-file pages count both the new path (`rename` or `edit, rename`)
+and the old path (`delete, sourceRename`). Deletes carry `originalObjectId`
+but not `objectId`. `changeCounts` covers the full change, including
+folders. Rename detection follows Git's `-M` similarity rules. **Limitation:**
+moved folders appear as an addition and a deletion, not a folder rename.
+Batch summaries do not include changes.
 
 The fixed seed commits are `9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89`
 on `main` and `9845e2e061c0cf571858384c03b6b1f8ff8f403e` on `preview`.
@@ -259,7 +363,7 @@ membership gets 403. Only explicit `contribute` permits Git pushes.
 Token roles do not grant access.
 
 No JWKS request is made by default. When enabled, the endpoint is pinned
-to loopback or a private HTTPS address at startup. HTTP requires loopback.
+to all allowed loopback or private HTTPS addresses at startup. HTTP requires loopback.
 Restart Azforge if the key server's container IP changes.
 Do not include credentials, a query or fragment. Redirects and proxies
 are disabled. For HTTPS, a PEM CA bundle (up to 64 KiB) replaces native
@@ -270,6 +374,14 @@ to one attempt per five seconds. Keys expire after five minutes; if refresh
 fails then, requests fail closed until keys are available again.
 
 ## Signed App requests
+
+For multiple Apps, put `app_issuer = "12345"` and
+`app_public_key = "synthetic-public.pem"` on each `[[github]]` section
+instead of using the global flags. Paths are relative to the TOML file.
+Repeat the pair for installations of the same App. Different Apps must
+use distinct issuers and keys. Each installation accepts only its own
+App's JWT. Do not mix per-installation keys with global flags or fixture
+App authentication.
 
 For a client that already signs GitHub App JWTs, give Azforge only the
 **public** half of a local synthetic test key pair:
@@ -300,8 +412,12 @@ exercises the flow without writing private signing keys to disk.
 ## Unsupported in 0.1.0
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
-hooks, REST repository writes and API-location discovery via `OPTIONS`
-are not implemented. In particular, `az devops project list` and
-`az repos list` require that discovery step and return 405. Use the
-documented REST reads instead. Provider errors are JSON with a `message`
-and GitHub `status` or Azure `typeKey`, not complete provider parity.
+hooks, REST repository writes and general Azure DevOps service discovery
+are not implemented. The five Git locations above do not support
+`az devops project list` or `az repos list`. Use the
+documented REST reads instead. Granting a permission does not implement
+its API. Changed files do not include patches or line statistics.
+Full Azure batch search criteria, push metadata, work items and linked
+identities are not implemented. REST errors are JSON with a `message`
+and GitHub `status` or Azure `typeKey`. Git denials use `text/plain`
+so Git can display the provider reason as a `remote:` line.

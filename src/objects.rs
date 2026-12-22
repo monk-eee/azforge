@@ -214,6 +214,7 @@ pub struct RefPage {
     pub rows: Vec<(String, String)>,
     pub snapshot: String,
     pub more: bool,
+    pub total: usize,
 }
 
 pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Result<RefPage, S> {
@@ -254,23 +255,30 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
                 rows,
                 snapshot: URL_SAFE_NO_PAD.encode(hash.finish().as_ref()),
                 more: index > start.saturating_add(take),
+                total: index,
             })
         })
     })
     .await
 }
 
-pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> Result<String, S> {
+pub async fn entry(repo: &Repo, sha: &str, path: &str) -> Result<(String, &'static str), S> {
     let oid = id(sha)?;
     let path = path.to_owned();
     repo.read(move |db| {
         let tree = db.find_object(oid)?.peel_to_tree()?;
         let entry = tree.lookup_entry_by_path(&path)?.ok_or(S::NOT_FOUND)?;
         let mode = entry.mode();
-        if mode.is_commit() || (kind == "tree") != mode.is_tree() {
-            return Err(S::UNSUPPORTED_MEDIA_TYPE.into());
-        }
-        Ok(entry.id().to_string())
+        Ok((
+            entry.id().to_string(),
+            if mode.is_commit() {
+                "commit"
+            } else if mode.is_tree() {
+                "tree"
+            } else {
+                "blob"
+            },
+        ))
     })
     .await
 }
@@ -297,16 +305,6 @@ pub async fn earlier_change(repo: &Repo, sha: &str, path: &str) -> Result<Option
     .await
 }
 
-pub async fn commit(repo: &Repo, sha: &str) -> Result<Value, S> {
-    let oid = id(sha)?;
-    repo.read(move |db|{
-        let commit=db.find_object(oid)?.peel_to_commit()?;
-        let message=commit.message_raw()?;
-        let tree=commit.tree_id()?;
-        Ok(json!({"sha":oid.to_string(),"commit":{"message":message.to_string().trim_end(),"tree":{"sha":tree.to_string()}}}))
-    }).await
-}
-
 pub async fn tree(
     repo: &Repo,
     root: &str,
@@ -314,31 +312,36 @@ pub async fn tree(
     recursive: bool,
     skip: usize,
     take: usize,
-) -> Result<(Vec<Value>, bool), S> {
+) -> Result<(Vec<Value>, usize), S> {
     let oid = id(root)?;
     let path = path.to_owned();
     repo.read(move |db|{
-        let mut skip=skip;
+        let mut total=0;
         let mut items=Vec::new();
-        let mut pending=vec![(String::new(),oid)];
-        while let Some((prefix,oid))=pending.pop() {
+        let mut pending=vec![(String::new(),oid,false)];
+        while let Some((prefix,oid,parent_lossy))=pending.pop() {
             let tree=db.try_find_object(oid)?.ok_or(ReadError::ObjectMissing)?.peel_to_tree()?;
             let mut children=Vec::new();
             for entry in tree.iter(){
-                if items.len()==take{return Ok((items,true));}
                 let entry=entry?;
+                total+=1;
+                if !recursive && (total<=skip || items.len()==take){continue;}
                 let mode=entry.mode();
-                if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE.into())}
-                let name=format!("{prefix}{}",entry.filename());
+                let filename=String::from_utf8_lossy(entry.filename());
+                let lossy=parent_lossy || matches!(filename,std::borrow::Cow::Owned(_));
+                let name=format!("{prefix}{filename}");
                 let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
                 let dir=mode.is_tree();
-                if recursive && dir {children.push((format!("{name}/"),entry.object_id()));}
-                if skip>0{skip-=1;continue;}
+                if recursive && dir {children.push((format!("{name}/"),entry.object_id(),lossy));}
+                if total<=skip || items.len()==take{continue;}
+                let (kind,object)=if dir {("dir","tree")}else if mode.is_commit(){("submodule","commit")}else{("file","blob")};
                 let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
-                items.push(json!({"path":full,"name":name,"kind":if dir{"dir"}else{"file"},"type":if dir{"tree"}else{"blob"},"mode":mode,"sha":entry.id().to_string()}));
+                let mut item=json!({"path":full,"name":name,"kind":kind,"type":object,"mode":mode,"sha":entry.id().to_string()});
+                if lossy{item["lossy"]=true.into();}
+                items.push(item);
             }
             pending.extend(children.into_iter().rev());
         }
-        Ok((items,false))
+        Ok((items,total))
     }).await
 }

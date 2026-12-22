@@ -7,6 +7,8 @@ use std::{
 
 #[derive(Default)]
 pub struct Installation {
+    pub owner: String,
+    pub permissions: crate::auth::Permissions,
     pub names: HashMap<String, u64>,
     pub numbers: HashSet<u64>,
 }
@@ -20,7 +22,7 @@ struct Scope {
 impl Scope {
     fn add(&mut self, repo: &Definition, index: usize) {
         self.repos.push(index);
-        for key in [repo.name.clone(), repo.azure_id()] {
+        for key in [repo.name.to_ascii_lowercase(), repo.azure_id()] {
             self.lookup.entry(key).or_default().push(index);
         }
     }
@@ -47,9 +49,15 @@ impl Directory {
         let mut directory = Self::default();
         for (i, row) in defs.iter().enumerate() {
             if let Some(installation) = row.installation {
-                directory.owners.insert(row.owner.clone(), installation);
+                directory
+                    .owners
+                    .insert(row.owner.to_ascii_lowercase(), installation);
                 let group = directory.installations.entry(installation).or_default();
-                group.names.insert(row.name.clone(), row.number);
+                group.owner = row.owner.clone();
+                group.permissions = row.permissions.clone();
+                group
+                    .names
+                    .insert(row.name.to_ascii_lowercase(), row.number);
                 group.numbers.insert(row.number);
             } else {
                 let project = row
@@ -61,7 +69,10 @@ impl Directory {
                     .aliases
                     .insert(row.owner.to_ascii_lowercase(), row.owner.clone());
                 org.all.add(row, i);
-                org.projects.entry(project.clone()).or_default().add(row, i);
+                org.projects
+                    .entry(project.to_ascii_lowercase())
+                    .or_default()
+                    .add(row, i);
                 if org
                     .ids
                     .insert(row.project_id.clone(), project.clone())
@@ -73,10 +84,10 @@ impl Directory {
                 }
                 directory
                     .projects
-                    .insert(row.scope.clone(), Some(row.scope.clone()));
+                    .insert(row.scope.to_ascii_lowercase(), Some(row.scope.clone()));
                 directory
                     .projects
-                    .entry(project.clone())
+                    .entry(project.to_ascii_lowercase())
                     .and_modify(|prev| {
                         if prev.as_ref() != Some(&row.scope) {
                             *prev = None;
@@ -105,10 +116,19 @@ impl Directory {
         key: Option<&str>,
         access: &Access<'_>,
     ) -> Result<Vec<&'a Repo>, S> {
+        let owner = self
+            .host_org(&owner.to_ascii_lowercase())
+            .ok_or(S::NOT_FOUND)?;
         let org = self.orgs.get(owner).ok_or(S::NOT_FOUND)?;
         let scope = if let Some(p) = project {
-            let p = org.ids.get(p).map_or(p, String::as_str);
-            let subset = org.projects.get(p).ok_or(S::FORBIDDEN)?;
+            let p = org
+                .ids
+                .get(&p.to_ascii_lowercase())
+                .map_or(p, String::as_str);
+            let subset = org
+                .projects
+                .get(&p.to_ascii_lowercase())
+                .ok_or(S::FORBIDDEN)?;
             if !access.allows(&rows[subset.repos[0]], false) {
                 return Err(S::FORBIDDEN);
             }
@@ -117,7 +137,10 @@ impl Directory {
             &org.all
         };
         let ids = match key {
-            Some(k) => scope.lookup.get(k).ok_or(S::NOT_FOUND)?,
+            Some(k) => scope
+                .lookup
+                .get(&k.to_ascii_lowercase())
+                .ok_or(S::NOT_FOUND)?,
             None => &scope.repos,
         };
         let visible = ids

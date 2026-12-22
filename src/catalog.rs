@@ -12,6 +12,8 @@ pub struct Definition {
     pub project_id: String,
     pub scope: String,
     pub installation: Option<u64>,
+    pub permissions: crate::auth::Permissions,
+    pub app: Option<(String, std::path::PathBuf)>,
     pub sample_logins: bool,
     pub sample: bool,
     pub default_branch: String,
@@ -56,6 +58,8 @@ pub fn samples() -> Vec<Definition> {
         },
         scope: project.map(|p| format!("acme/{p}")).unwrap_or_default(),
         installation: project.is_none().then_some(42),
+        permissions: crate::auth::defaults(),
+        app: None,
         sample_logins: project != Some("private"),
         sample: true,
         default_branch: "main".into(),
@@ -84,9 +88,11 @@ impl Catalog {
                 return Err(io::Error::other("invalid managed repository ID"));
             }
             if ids.insert(row.id.clone(), index).is_some()
-                || routes.insert(row.route.clone(), index).is_some()
+                || routes
+                    .insert(row.route.to_ascii_lowercase(), index)
+                    .is_some()
                 || row.route.strip_suffix(".git").is_some_and(|s| {
-                    row.project.is_none() && routes.insert(s.to_owned(), index).is_some()
+                    row.project.is_none() && routes.insert(s.to_ascii_lowercase(), index).is_some()
                 })
             {
                 return Err(io::Error::other(format!(
@@ -116,7 +122,9 @@ impl Catalog {
         self.ids.get(id).map(|i| &self.rows[*i])
     }
     pub fn route(&self, path: &str) -> Option<&Repo> {
-        self.routes.get(path).map(|i| &self.rows[*i])
+        self.routes
+            .get(&path.to_ascii_lowercase())
+            .map(|i| &self.rows[*i])
     }
 }
 

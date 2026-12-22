@@ -237,16 +237,23 @@ async fn open(
 }
 
 async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
+    let (staged, dir) = (staged.to_owned(), dir.to_owned());
+    exec::spawn_blocking(move || publish_blocking(&staged, &dir))
+        .await
+        .map_err(io::Error::other)?
+}
+
+pub(crate) fn publish_blocking(staged: &Path, dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
     for millis in [20, 40, 80, 160, 320, 400] {
-        match fs::rename(staged, dir).await {
+        match std::fs::rename(staged, dir) {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+                std::thread::sleep(std::time::Duration::from_millis(millis));
             }
             result => return result,
         }
     }
-    fs::rename(staged, dir).await
+    std::fs::rename(staged, dir)
 }
 
 #[cfg(all(windows, test))]
@@ -667,6 +674,22 @@ impl Repo {
     }
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
+    }
+    pub async fn log_ids(&self, ids: &[String], format: &str) -> Result<String, S> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        if ids.iter().any(|s| !crate::browse::is_sha(s)) {
+            return Err(S::BAD_REQUEST);
+        }
+        let bytes = run(
+            &self.dir,
+            &["log", "--no-walk=unsorted", "--stdin", "-z", format],
+            ids.join("\n").as_bytes(),
+        )
+        .await
+        .map_err(|_| S::NOT_FOUND)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     pub async fn rpc(
         &self,
