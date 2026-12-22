@@ -266,6 +266,166 @@ exec "{}" "$@"
 }
 
 #[test]
+fn interrupted_packs_release_disk_without_restart() {
+    use ring::rand::SecureRandom;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = dir.path();
+    let app = Server::start(&root.join("store"), None);
+    let repo = root.join("store/az-site");
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    git(root, "azforge-writer", &["clone", &url, "writer"], true);
+    let work = root.join("writer");
+    let mut bytes = vec![0; 256 * 1024];
+    ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
+    std::fs::write(work.join("data"), bytes).unwrap();
+    git(&work, "", &["add", "data"], true);
+    git(&work, "", &["commit", "-m", "test"], true);
+    let sha = git(&work, "", &["rev-parse", "HEAD"], true);
+    let mut child = Command::new("git")
+        .current_dir(&work)
+        .args(["pack-objects", "--stdout", "--revs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{sha}").unwrap();
+    let pack = child.wait_with_output().unwrap();
+    assert!(pack.status.success());
+    let line = format!(
+        "{} {sha} refs/heads/partial\0report-status\n",
+        "0".repeat(40)
+    );
+    let mut body = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
+    body.extend_from_slice(&pack.stdout[..192 * 1024]);
+    fn disk(path: &Path) -> u64 {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    disk(&entry.path())
+                } else {
+                    entry.metadata().unwrap().len()
+                }
+            })
+            .sum()
+    }
+    let before = disk(&repo.join("objects"));
+    for _ in 0..100 {
+        let mut peer = stalled(
+            &app.git,
+            &format!(
+                "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len() + 1
+            ),
+        );
+        peer.write_all(&body).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while quarantine(&repo).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).unwrap();
+        while quarantine(&repo).is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(disk(&repo.join("objects")), before);
+    assert_eq!(
+        app.get(
+            "/acme/site/_apis/git/repositories/docs/refs?api-version=7.1&filter=heads/partial",
+            "azforge-reader",
+            200
+        )["count"],
+        0
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn shutdown_delivers_the_result_of_an_authorized_push() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = root.join("store");
+    let wrapper = root.join("git");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" receive-pack --stateless-rpc . "*)
+    cat > pending
+    touch authorized
+    for i in $(seq 1 500); do
+      [ -e resume ] && exec "{}" "$@" < pending
+      sleep 0.05
+    done
+    exit 1 ;;
+esac
+exec "{}" "$@"
+"#,
+            real.trim(),
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Server::command();
+    cmd.env(
+        "PATH",
+        format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
+    )
+    .args([
+        "--port",
+        "0",
+        "--admin-port",
+        "0",
+        "--shutdown-on-stdin-eof",
+        "--data-dir",
+    ])
+    .arg(&store);
+    let mut app = Server::launch(cmd);
+    let repo = store.join("az-site");
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    git(&root, "azforge-writer", &["clone", &url, "checkout"], true);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            git(
+                &root.join("checkout"),
+                "azforge-writer",
+                &["push", "origin", "main:refs/heads/done"],
+                true,
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !repo.join("authorized").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(app.child.stdin.take());
+        while TcpStream::connect(app.git.strip_prefix("http://").unwrap()).is_ok() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(repo.join("resume"), b"").unwrap();
+    });
+    drop(app);
+    assert_eq!(
+        git(&repo, "", &["rev-parse", "done"], true),
+        git(&repo, "", &["rev-parse", "main"], true)
+    );
+}
+
+#[test]
 fn disconnected_pushes_finish_and_leave_every_ref_writable() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let store = dir.path().join("store");
@@ -443,6 +603,17 @@ fn restart_recovers_stale_ref_locks_only_in_managed_repositories() {
     drop(Server::start(&store, None));
     let repo = store.join("az-site");
     let outside = store.join("unrelated.lock");
+    let pack = repo.join("objects/pack");
+    let garbage = [
+        "tmp_pack_cut",
+        "tmp_idx_cut",
+        "tmp_rev_cut",
+        ".tmp-123-pack",
+    ];
+    for name in garbage {
+        std::fs::write(pack.join(name), b"interrupted").unwrap();
+    }
+    std::fs::write(repo.join("tmp_pack_cut"), b"keep").unwrap();
     std::fs::write(&outside, b"keep").unwrap();
     for path in [
         "refs/heads/main.lock",
@@ -453,6 +624,10 @@ fn restart_recovers_stale_ref_locks_only_in_managed_repositories() {
     }
     let app = Server::start(&store, None);
     assert_eq!(std::fs::read(outside).unwrap(), b"keep");
+    assert_eq!(std::fs::read(repo.join("tmp_pack_cut")).unwrap(), b"keep");
+    for name in garbage {
+        assert!(!pack.join(name).exists());
+    }
     assert!(!repo.join("packed-refs.lock").exists());
     git(&repo, "", &["--git-dir=.", "fsck", "--strict"], true);
     let url = format!("{}/acme/site/_git/docs", app.git);
