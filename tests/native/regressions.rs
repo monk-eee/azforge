@@ -85,6 +85,15 @@ fn encoded_refs_and_extensionless_clone() {
     let commit = app.get("/repos/octo/docs/commits/feature%2Fx", &token, 200);
     let tree = app.get("/repos/octo/docs/git/trees/feature%2Fx", &token, 200);
     assert_eq!(commit["sha"], tree["sha"]);
+    let work = dir.path().join("writer");
+    git(
+        &work,
+        &token,
+        &["tag", "-a", "file", "-m", "file", "HEAD:README.md"],
+        true,
+    );
+    git(&work, &token, &["push", "origin", "refs/tags/file"], true);
+    app.get("/repos/octo/docs/commits/file", &token, 404);
     git(
         dir.path(),
         &token,
@@ -96,11 +105,32 @@ fn encoded_refs_and_extensionless_clone() {
 #[test]
 fn cumulative_pack_size_does_not_break_clone() {
     let dir = tempfile::tempdir().unwrap();
-    let app = Server::start(&dir.path().join("store"), None);
+    let store = dir.path().join("store");
+    let mut app = Server::start(&store, None);
     let url = format!("{}/acme/site/_git/docs", app.git);
     let token = "azforge-writer";
     git(dir.path(), token, &["clone", &url, "writer"], true);
     let work = dir.path().join("writer");
+    let mut upload = stalled(
+        &app.git,
+        "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nExpect: 100-continue\r\nContent-Length: 50000\r\n\r\n",
+    );
+    let mut interim = [0; 25];
+    upload.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    upload.write_all(b"0001").unwrap();
+    let failed = app
+        .http
+        .post(format!("{url}/git-receive-pack"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(15))
+        .body("zzzz")
+        .send()
+        .unwrap();
+    assert_eq!(failed.status(), 400);
+    std::fs::write(work.join("embedded-zero.bin"), b"abc\0def").unwrap();
+    std::fs::write(work.join("bad.bin"), b"abc\xffdef").unwrap();
+    git(&work, token, &["add", "embedded-zero.bin", "bad.bin"], true);
     let mut bytes = vec![0; 9 * 1024 * 1024];
     use ring::rand::SecureRandom;
     for name in ["first.bin", "second.bin"] {
@@ -112,6 +142,31 @@ fn cumulative_pack_size_does_not_break_clone() {
     }
     git(dir.path(), token, &["clone", &url, "fresh"], true);
     assert!(std::fs::read(dir.path().join("fresh/second.bin")).unwrap() == bytes);
+    let items = "/acme/site/_apis/git/repositories/docs/items?api-version=7.1";
+    for path in ["first.bin", "embedded-zero.bin", "bad.bin"] {
+        app.get(&format!("{items}&path={path}&$format=json"), token, 415);
+    }
+    let mut download = stalled(
+        &app.git,
+        &format!(
+            "GET {items}&path=second.bin HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\n\r\n"
+        ),
+    );
+    let mut status = [0; 12];
+    download.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200");
+    drop(app.child.stdin.take());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while app.child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            drop(upload);
+            drop(download);
+            panic!("stalled peers prevented shutdown");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(app);
+    drop(Server::start(&store, None));
 }
 
 fn stalled(base: &str, request: &str) -> TcpStream {
@@ -782,6 +837,42 @@ fn follows_links_and_reassembles_utf8_pages_from_one_commit() {
     let file = app.get("/repos/octo/docs/contents/page.txt", &token, 200);
     assert!(
         file["content"] == base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text)
+    );
+    import(&work, false, 251, "refs/remotes/origin/main");
+    git(&work, &token, &["push", "origin", "main"], true);
+    let first = app
+        .http
+        .get(format!("{}/repos/octo/docs/compare/{sha}...main", app.git))
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    let next = first.headers()["link"]
+        .to_str()
+        .unwrap()
+        .split('>')
+        .next()
+        .unwrap()
+        .trim_start_matches('<')
+        .to_owned();
+    assert_eq!(
+        first.json::<Value>().unwrap()["commits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        250
+    );
+    let last = app
+        .http
+        .get(next)
+        .bearer_auth(&token)
+        .send()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(last["commits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        last["commits"][0]["sha"],
+        git(&work, "", &["rev-parse", "main"], true)
     );
 }
 

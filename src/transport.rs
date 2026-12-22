@@ -61,6 +61,9 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
         tokio::select! {
             () = stop.wait() => break,
             (stream, _) = accept(|| listener.accept()) => {
+                if let Err(e) = stream.set_nodelay(true) {
+                    eprintln!("TCP_NODELAY unavailable ({:?})", e.kind());
+                }
                 let service = TowerToHyperService::new(router.clone());
                 let stopping = stop.clone();
                 let guard = open.clone();
@@ -75,10 +78,8 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => {},
-                        () = stopping.wait() => {
-                            connection.as_mut().graceful_shutdown();
-                            let _ = connection.await;
-                        }
+                        // Writers already publishing refs drain independently of HTTP.
+                        () = stopping.wait() => {}
                     }
                 }));
             }
@@ -160,25 +161,19 @@ pub fn git_body(headers: &HeaderMap, body: Body) -> Result<Input, S> {
 pub const IDLE: Duration = Duration::from_secs(300);
 
 impl Input {
-    pub async fn forward(
-        self,
-        mut stdin: tokio::process::ChildStdin,
-        authorize: impl Future<Output = Result<(), S>>,
-    ) -> Result<(), S> {
+    pub async fn prefix(self, stdin: &mut tokio::process::ChildStdin) -> Result<Vec<u8>, S> {
         let reader = StreamReader::new(self.body.into_data_stream().map_err(io::Error::other));
         let tail = if self.gzip {
             let mut decoded = GzipDecoder::new(reader);
-            let tail = forward_prefix(&mut decoded, &mut stdin).await?;
+            let tail = forward_prefix(&mut decoded, stdin).await?;
             if read(&mut decoded.into_inner(), &mut [0]).await? != 0 {
                 return Err(S::BAD_REQUEST);
             }
             tail
         } else {
-            forward_prefix(reader, &mut stdin).await?
+            forward_prefix(reader, stdin).await?
         };
-        authorize.await?;
-        stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)?;
-        Ok(())
+        Ok(tail)
     }
 }
 
@@ -197,23 +192,30 @@ async fn forward_prefix(
     // arrives. Withhold the final pipe buffer until HTTP framing and gzip
     // CRC are valid, so even a small receive-pack goes to Git in one write.
     const PIPE: usize = 32 * 1024;
-    let mut buf = vec![0; 2 * PIPE];
-    let mut held = 0usize;
+    let mut current = vec![0; PIPE];
+    let mut held = Vec::new();
+    let mut filled = 0;
     loop {
-        let n = read(&mut input, &mut buf[held..held + PIPE]).await?;
+        let n = read(&mut input, &mut current[filled..]).await?;
         if n == 0 {
-            buf.truncate(held);
-            return Ok(buf);
+            current.truncate(filled);
+            if held.is_empty() {
+                return Ok(current);
+            }
+            held.extend_from_slice(&current);
+            return Ok(held);
         }
-        held += n;
-        if held > PIPE {
-            let send = held - PIPE;
-            stdin
-                .write_all(&buf[..send])
-                .await
-                .map_err(|_| S::BAD_REQUEST)?;
-            buf.copy_within(send..held, 0);
-            held = PIPE;
+        filled += n;
+        if filled == PIPE {
+            if held.is_empty() {
+                held.resize(PIPE, 0);
+            } else {
+                stdin.write_all(&held).await.map_err(|_| S::BAD_REQUEST)?;
+            }
+            // Keep the checksum back without shifting 32 KiB for each
+            // fragmented HTTP read. Only full buffers cross the pipe.
+            std::mem::swap(&mut current, &mut held);
+            filled = 0;
         }
     }
 }

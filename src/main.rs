@@ -2,10 +2,15 @@ mod api;
 mod app_jwt;
 mod auth;
 mod azure;
+mod bare;
 mod blob;
 mod browse;
+mod catalog;
+mod config;
+mod directory;
 mod git;
 mod identity;
+mod import;
 mod objects;
 mod pages;
 mod transport;
@@ -27,6 +32,11 @@ use tokio::{net::TcpListener, sync::Mutex};
 enum Cli {
     /// Serve synthetic GitHub and Azure Repos fixtures
     Serve {
+        /// TOML repository list; replaces the four samples
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[command(flatten)]
+        import: config::Import,
         #[arg(long, default_value_t = 10070)]
         port: u16,
         #[arg(long, default_value_t = 10071)]
@@ -75,7 +85,11 @@ fn cli() -> Cli {
                 continue;
             }
             let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
-                || key.starts_with("AZFORGE_GITHUB_APP_");
+                || key.starts_with("AZFORGE_GITHUB_APP_")
+                || matches!(
+                    key.as_ref(),
+                    "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER" | "AZFORGE_BARE"
+                );
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
             {
@@ -132,6 +146,7 @@ fn env_name(long: &str) -> String {
 }
 
 struct Forge {
+    stop: Shutdown,
     identity: Option<identity::Identity>,
     app_key: Option<app_jwt::AppKey>,
     clock: Arc<dyn azuniverse_clock::Clock>,
@@ -139,7 +154,7 @@ struct Forge {
     git: String,
     github_public_url: String,
     azure_public_url: String,
-    repos: Vec<git::Repo>,
+    repos: catalog::Catalog,
     tokens: Mutex<auth::Tokens>,
 }
 type Shared = Arc<Forge>;
@@ -245,7 +260,9 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         token_ttl_seconds,
         github_app_public_key,
         github_app_issuer,
-        azure,
+        mut azure,
+        config,
+        import,
         ..
     } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
@@ -254,9 +271,16 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
+    let store = root.clone();
+    let definitions =
+        azuniverse_runtime::exec::spawn_blocking(move || import.load(config.as_deref(), &store))
+            .await
+            .map_err(io::Error::other)??;
+    let catalog = catalog::Catalog::index(&definitions)?;
+    azure.resolve(&catalog.directory)?;
     let identity = azure.load(clock.clone()).await?;
     tokio::fs::create_dir_all(&root).await?;
-    let repos = git::seed(&root).await?;
+    let repos = git::seed(&root, definitions, catalog).await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
     let port = listener.local_addr()?.port();
@@ -270,7 +294,9 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     );
     let admin = format!("http://{}", admin_listener.local_addr()?);
     let fallback = public_url.unwrap_or_else(|| git.clone());
+    let stop = Shutdown::new();
     let app = Arc::new(Forge {
+        stop: stop.clone(),
         app_key,
         clock,
         identity,
@@ -281,7 +307,6 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         repos,
         tokens: Mutex::default(),
     });
-    let stop = Shutdown::new();
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
     let admin_router = Router::new()
         .route("/health", health.clone())
@@ -307,7 +332,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         transport::serve(listener, service, stop.clone()),
         transport::serve(admin_listener, admin_router, stop.clone())
     )?;
-    for repo in &app.repos {
+    for repo in app.repos.rows() {
         repo.drain_push().await;
     }
     Ok(())

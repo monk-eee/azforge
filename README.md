@@ -4,9 +4,9 @@ Azforge is a local stand-in for GitHub and Azure Repos. Point a build, script
 or service at it, and `git clone`, `fetch` and `push` work without an account,
 real tokens or a network connection.
 
-It's for testing code that talks to those services. Push a commit with Git, then
-read the same commit back through the GitHub or Azure Repos API. You can also
-check what your code does when a token has expired or can't write.
+Use the samples or [bring your own repositories](#use-your-own-repositories).
+Push a commit with Git, then read it back through the GitHub or Azure Repos
+API. You can also check what happens when a token has expired or can't write.
 
 ## Try it
 
@@ -45,18 +45,30 @@ Stop the container and everything resets.
 > `azforge-writer` isn't a secret. The built-in logins are the same for everyone,
 > so keep the port on `127.0.0.1` and don't put real code or credentials in here.
 
-## What's in it
+## Use your own repositories
 
-Four repositories, each with a `main` and a `preview` branch:
+With the [binary](#install-without-a-container), start from a folder of
+test files or keep the history of a local bare repository. Pick one:
+
+```sh
+azforge serve --import azure:garden/web/guide --folder ./pages
+azforge serve --import github:fern/guide --bare ./guide.git
+```
+
+Azforge reads the source once. Pushes go to its own copy. To keep that
+copy, add `--data-dir ./azforge-data`. For several repositories or a
+container, [use one TOML file](docs/clients.md#your-own-repositories).
+
+## Sample repositories
+
+Start without `--import` or `--config` to get these samples, each with
+`main` and `preview` branches:
 
 | Service | Repository | Built-in login |
 | --- | --- | --- |
 | GitHub | `octo/docs`, `octo/other` | App `azforge-app`, installation `42` |
 | Azure Repos | `acme/site/docs` | `azforge-writer` or `azforge-reader` |
 | Azure Repos | `acme/private/docs` | None, so you can test being refused |
-
-You can push whatever you like into the ones you can write to. You can't add or
-rename repositories yet; that's [issue #6](https://github.com/monk-eee/azforge/issues/6).
 
 ## Test your own service
 

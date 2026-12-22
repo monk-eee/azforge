@@ -1,0 +1,313 @@
+use crate::catalog::{Definition, samples};
+use crate::import::{Source, relative};
+use azuniverse_seed::load_seed_file;
+use ring::digest::{SHA256, digest};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    #[serde(default)]
+    github: Vec<Github>,
+    #[serde(default)]
+    azure: Vec<Azure>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Github {
+    owner: String,
+    installation: u64,
+    repositories: Vec<Repository>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Azure {
+    organization: String,
+    project: String,
+    repositories: Vec<Repository>,
+    #[serde(default = "enabled")]
+    sample_logins: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repository {
+    name: String,
+    default_branch: Option<String>,
+    folder: Option<String>,
+    bare: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct Import {
+    /// One local repository: github:owner/repo or azure:org/project/repo
+    #[arg(long, requires = "source", conflicts_with = "config")]
+    import: Option<String>,
+    /// Snapshot regular files without importing .git
+    #[arg(long, requires = "import", group = "source")]
+    folder: Option<std::path::PathBuf>,
+    /// Import all refs and reachable history from a local bare repository
+    #[arg(long, requires = "import", group = "source")]
+    bare: Option<std::path::PathBuf>,
+}
+
+impl Import {
+    pub fn load(self, path: Option<&Path>, root: &Path) -> io::Result<Vec<Definition>> {
+        let rows = if let Some(target) = self.import {
+            let parts = target.split('/').collect::<Vec<_>>();
+            let (org, project, repo) = match parts.as_slice() {
+                [owner, name] if owner.starts_with("github:") => (&owner[7..], None, *name),
+                [org, project, name] if org.starts_with("azure:") => {
+                    (&org[6..], Some(*project), *name)
+                }
+                _ => {
+                    return Err(io::Error::other(
+                        "use github:owner/repo or azure:org/project/repo",
+                    ));
+                }
+            };
+            let repository = Repository {
+                name: repo.into(),
+                default_branch: None,
+                folder: None,
+                bare: None,
+            };
+            let cfg = if let Some(project) = project {
+                Config {
+                    github: vec![],
+                    azure: vec![Azure {
+                        organization: org.into(),
+                        project: project.into(),
+                        repositories: vec![repository],
+                        sample_logins: true,
+                    }],
+                }
+            } else {
+                Config {
+                    github: vec![Github {
+                        owner: org.into(),
+                        installation: 42,
+                        repositories: vec![repository],
+                    }],
+                    azure: vec![],
+                }
+            };
+            let mut defs = definitions(cfg, Path::new("."))?;
+            if let Some(id) = defs[0].installation {
+                eprintln!("GitHub installation: {id}");
+            }
+            defs[0].source = self
+                .folder
+                .map(Source::Folder)
+                .or_else(|| self.bare.map(Source::Bare));
+            defs
+        } else if let Some(path) = path {
+            let cfg: Config =
+                load_seed_file(path, std::fs::metadata(path)?.len()).map_err(io::Error::other)?;
+            definitions(cfg, path.parent().unwrap_or(Path::new(".")))?
+        } else {
+            samples()
+        };
+        for def in &rows {
+            if let Some(input) = &def.source {
+                input.check(root)?;
+            }
+        }
+        Ok(rows)
+    }
+}
+
+fn name(v: &str) -> io::Result<()> {
+    if v.is_empty()
+        || v.starts_with('.')
+        || v.ends_with('.')
+        || v.ends_with(".git")
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(io::Error::other(format!(
+            "invalid repository or account name: {}",
+            v.escape_default()
+        )));
+    }
+    Ok(())
+}
+
+fn account(v: &str) -> io::Result<()> {
+    name(v)?;
+    if matches!(
+        v.to_ascii_lowercase().as_str(),
+        "app"
+            | "orgs"
+            | "repos"
+            | "users"
+            | "installation"
+            | "defaultcollection"
+            | "readyz"
+            | "rate_limit"
+    ) {
+        return Err(io::Error::other(format!("reserved account name: {v}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn branch(v: &str) -> io::Result<()> {
+    if v.starts_with('-')
+        || v.ends_with('.')
+        || v.contains("..")
+        || v.contains("@{")
+        || v.split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+        || v.bytes()
+            .any(|b| b.is_ascii_control() || b" ~^:?*[\\".contains(&b))
+    {
+        return Err(io::Error::other(format!(
+            "invalid default branch: {}",
+            v.escape_default()
+        )));
+    }
+    Ok(())
+}
+
+fn key(value: &str) -> (String, u64) {
+    let hash = digest(&SHA256, value.as_bytes());
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&hash.as_ref()[..8]);
+    // Numeric IDs must round-trip through JavaScript clients.
+    let number = u64::from_be_bytes(bytes) >> 11;
+    let id = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    (id, number)
+}
+
+fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
+    let mut defs = Vec::new();
+    let mut installations = HashSet::new();
+    let mut owners = HashSet::new();
+    let mut projects = HashSet::new();
+    for group in cfg.github {
+        let owner = group.owner;
+        account(&owner)?;
+        if !owners.insert(owner.to_ascii_lowercase())
+            || !installations.insert(group.installation)
+            || group.installation == 0
+            || group.repositories.is_empty()
+        {
+            return Err(io::Error::other(format!(
+                "duplicate or empty owner {owner} or invalid installation {}",
+                group.installation
+            )));
+        }
+        for repo in group.repositories {
+            defs.push(repo.define(&owner, None, Some(group.installation), true, parent)?);
+        }
+    }
+    let mut orgs = HashMap::new();
+    for group in cfg.azure {
+        let org = group.organization;
+        let project = group.project;
+        account(&org)?;
+        name(&project)?;
+        if orgs
+            .insert(org.to_ascii_lowercase(), org.clone())
+            .is_some_and(|previous| previous != org)
+            || !projects.insert(format!("{org}/{project}").to_ascii_lowercase())
+            || group.repositories.is_empty()
+            || project == "_apis"
+            || uuid::Uuid::parse_str(&project).is_ok()
+        {
+            return Err(io::Error::other(format!(
+                "invalid, duplicate or empty project {org}/{project}"
+            )));
+        }
+        for repo in group.repositories {
+            defs.push(repo.define(&org, Some(&project), None, group.sample_logins, parent)?);
+        }
+    }
+    if defs.is_empty() {
+        return Err(io::Error::other("no repositories in configuration"));
+    }
+    let mut routes = HashSet::new();
+    let mut numbers = HashSet::new();
+    for def in &defs {
+        if !routes.insert(def.route.to_ascii_lowercase()) || !numbers.insert(def.number) {
+            return Err(io::Error::other(format!(
+                "duplicate repository or ID: {}",
+                def.route
+            )));
+        }
+    }
+    Ok(defs)
+}
+
+impl Repository {
+    fn define(
+        self,
+        owner: &str,
+        project: Option<&str>,
+        installation: Option<u64>,
+        sample_logins: bool,
+        parent: &Path,
+    ) -> io::Result<Definition> {
+        name(&self.name)?;
+        if self.bare.is_some() && (self.folder.is_some() || self.default_branch.is_some()) {
+            return Err(io::Error::other(
+                "bare uses its own default branch; omit folder and default_branch",
+            ));
+        }
+        let default_branch = self.default_branch.unwrap_or_else(|| "main".into());
+        branch(&default_branch)?;
+        let route = if let Some(p) = project {
+            if uuid::Uuid::parse_str(&self.name).is_ok() {
+                return Err(io::Error::other(format!(
+                    "ambiguous repository name: {}",
+                    self.name
+                )));
+            }
+            format!("/{owner}/{p}/_git/{}", self.name)
+        } else {
+            format!("/{owner}/{}.git", self.name)
+        };
+        let (id, number) = key(&route);
+        Ok(Definition {
+            source: if let Some(path) = self.bare {
+                Some(Source::Bare(relative(parent, &path)?))
+            } else {
+                self.folder
+                    .as_deref()
+                    .map(|v| relative(parent, v).map(Source::Folder))
+                    .transpose()?
+            },
+            id: format!("repo-{id}"),
+            route,
+            name: self.name,
+            number,
+            owner: owner.into(),
+            project: project.map(str::to_owned),
+            project_id: project
+                .map(|p| {
+                    uuid::Uuid::parse_str(&key(&format!("{owner}/{p}")).0[..32])
+                        .map(|v| v.to_string())
+                })
+                .transpose()
+                .map_err(io::Error::other)?
+                .unwrap_or_default(),
+            scope: project.map(|p| format!("{owner}/{p}")).unwrap_or_default(),
+            installation,
+            default_branch,
+            sample_logins,
+            sample: false,
+        })
+    }
+}

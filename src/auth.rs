@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub struct Grant {
-    repos: Vec<u32>,
+    repos: std::collections::HashSet<u64>,
     write: bool,
     expires: OffsetDateTime,
 }
@@ -40,10 +40,10 @@ pub fn credential(headers: &HeaderMap, installation_route: bool) -> Result<Strin
 }
 
 pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Result<(), S> {
-    if let Some(project) = repo.project {
+    if repo.project.is_some() {
         return crate::identity::access(app, token)
             .await?
-            .allows(project, write)
+            .allows(repo, write)
             .then_some(())
             .ok_or(S::FORBIDDEN);
     }
@@ -53,7 +53,7 @@ pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Re
 pub async fn installation(
     app: &Forge,
     token: &str,
-    repo: Option<u32>,
+    repo: Option<u64>,
     write: bool,
 ) -> Result<(), S> {
     let tokens = app.tokens.lock().await;
@@ -86,7 +86,7 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Id {
-    Number(u32),
+    Number(u64),
     Text(String),
 }
 #[derive(Deserialize, Default)]
@@ -102,25 +102,24 @@ enum Access {
     Write,
 }
 
-pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
+pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
     let body = match body.trim_ascii() {
         b"" | b"null" => b"{}".as_slice(),
         other => other,
     };
     let req: Request = serde_json::from_slice(body).map_err(|_| S::UNPROCESSABLE_ENTITY)?;
-    let installed = app.repos.iter().filter(|r| r.project.is_none());
+    let installed = app
+        .repos
+        .directory
+        .installations
+        .get(&installation)
+        .ok_or(S::NOT_FOUND)?;
     let repos = match (req.repositories, req.repository_ids) {
-        (None, None) => installed.map(|r| r.number).collect(),
+        (None, None) => installed.numbers.clone(),
         (Some(names), None) if !names.is_empty() => names
             .iter()
-            .map(|name| {
-                installed
-                    .clone()
-                    .find(|r| r.name == name)
-                    .map(|r| r.number)
-                    .ok_or(S::FORBIDDEN)
-            })
-            .collect::<Result<Vec<_>, _>>()?,
+            .map(|name| installed.names.get(name).copied().ok_or(S::FORBIDDEN))
+            .collect::<Result<_, _>>()?,
         (None, Some(ids)) if !ids.is_empty() => ids
             .into_iter()
             .map(|id| {
@@ -132,12 +131,12 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
                     _ => return Err(S::UNPROCESSABLE_ENTITY),
                 };
                 installed
-                    .clone()
-                    .find(|r| r.number == n)
-                    .map(|r| r.number)
+                    .numbers
+                    .contains(&n)
+                    .then_some(n)
                     .ok_or(S::FORBIDDEN)
             })
-            .collect::<Result<Vec<_>, _>>()?,
+            .collect::<Result<_, _>>()?,
         _ => return Err(S::UNPROCESSABLE_ENTITY),
     };
     let write = matches!(req.permissions.contents, Access::Write);
@@ -190,6 +189,7 @@ mod tests {
         let root = tempfile::tempdir_in(".").unwrap();
         let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
         let app = Arc::new(Forge {
+            stop: azuniverse_runtime::Shutdown::new(),
             identity: None,
             app_key: None,
             clock: clock.clone(),
@@ -197,10 +197,18 @@ mod tests {
             git: "http://127.0.0.1".into(),
             github_public_url: "http://127.0.0.1".into(),
             azure_public_url: "http://127.0.0.1".into(),
-            repos: crate::git::seed(root.path()).await.unwrap(),
+            repos: crate::git::seed(
+                root.path(),
+                crate::catalog::samples(),
+                crate::catalog::Catalog::index(&crate::catalog::samples()).unwrap(),
+            )
+            .await
+            .unwrap(),
             tokens: Default::default(),
         });
-        let grant = issue(&app, br#"{"repositories":["docs"]}"#).await.unwrap();
+        let grant = issue(&app, 42, br#"{"repositories":["docs"]}"#)
+            .await
+            .unwrap();
         let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let request = |path: &str| {

@@ -11,7 +11,11 @@ If you're building an explorer, send `GET` requests to the local admin address (
 | `/explorer/repos/{id}/file?sha=...&path=...` | UTF-8 `text`. Use a URL-encoded, repository-relative path. |
 | `/explorer/repos/{id}/diff?sha=...` | `diff` against the first parent, or the empty tree for the first commit. |
 
+`/explorer/repos` lists up to 100 repositories in configuration order,
+GitHub first. Add `?q=fern` to find matches anywhere in `owner/repo` or
+`organization/project/repo`, ignoring case.
+
 If you get `nextCursor`, repeat the same request with its value as `cursor`.
 Keep the original commit ID even if the branch moves. If the ref list
-changes and you get `409`, start that list again without a cursor.
+or repository list changes and you get `409`, start that list again without a cursor.
 Join file and diff chunks without adding newlines. A page can end mid-line.

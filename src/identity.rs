@@ -39,13 +39,13 @@ struct Member {
 }
 
 fn member(value: &str) -> Result<Member, &'static str> {
-    let invalid = "expected appid|oid|sub:ID:site|private:read|contribute";
+    let invalid = "expected appid|oid|sub:ID:org/project:read|contribute";
     let (claim, rest) = value.split_once(':').ok_or(invalid)?;
     let (rest, role) = rest.rsplit_once(':').ok_or(invalid)?;
     let (id, project) = rest.rsplit_once(':').ok_or(invalid)?;
     if !matches!(claim, "appid" | "oid" | "sub")
         || id.trim().is_empty()
-        || !matches!(project, "site" | "private")
+        || project.trim().is_empty()
         || !matches!(role, "read" | "contribute")
     {
         return Err(invalid);
@@ -70,6 +70,21 @@ pub struct Identity {
 }
 
 impl Options {
+    pub fn resolve(&mut self, dir: &crate::directory::Directory) -> io::Result<()> {
+        for grant in &mut self.azure_member {
+            grant.project = dir
+                .projects
+                .get(&grant.project)
+                .and_then(Clone::clone)
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "unknown or ambiguous Azure project: {}",
+                        grant.project.escape_default()
+                    ))
+                })?;
+        }
+        Ok(())
+    }
     pub async fn load(
         self,
         clock: Arc<dyn azuniverse_clock::Clock>,
@@ -244,8 +259,14 @@ impl Identity {
 
 pub struct Access<'a>(Vec<(&'a str, bool)>);
 impl Access<'_> {
-    pub fn allows(&self, project: &str, write: bool) -> bool {
-        self.0.iter().any(|(p, w)| *p == project && (!write || *w))
+    pub fn allows(&self, repo: &crate::git::Repo, write: bool) -> bool {
+        self.0.iter().any(|(p, w)| {
+            (if p.is_empty() {
+                repo.sample_logins
+            } else {
+                *p == repo.scope
+            }) && (!write || *w)
+        })
     }
 }
 
@@ -253,8 +274,8 @@ pub async fn access<'a>(app: &'a crate::Forge, token: &str) -> Result<Access<'a>
     let grants = match &app.identity {
         Some(identity) => identity.permissions(token).await?,
         None => match token {
-            "azforge-reader" => vec![("site", false)],
-            "azforge-writer" => vec![("site", true)],
+            "azforge-reader" => vec![("", false)],
+            "azforge-writer" => vec![("", true)],
             _ => return Err(S::UNAUTHORIZED),
         },
     };

@@ -6,6 +6,9 @@ The first release. Azforge is a local stand-in for GitHub and Azure Repos, so
 you can test code that clones, pushes and calls their APIs without an account or
 real tokens.
 
+- Use your own repositories. Name them in `azforge.toml` or start from a
+  folder with `azforge serve --import azure:garden/web/guide --folder ./pages`.
+  Use `--bare ./guide.git` instead to keep the history.
 - `git clone`, `fetch` and `push` work as normal. What you push shows up straight
   away in the GitHub or Azure Repos API.
 - Large repositories work too. Git transfers stream in both directions, so you
@@ -40,8 +43,6 @@ from there. There are also downloads for Linux, macOS and Windows below.
 
 - The built-in logins are public. Keep the port on `127.0.0.1` and don't put real
   code or credentials in it.
-- There are four fixed repositories. You can push into them, but you can't add
-  your own yet ([#6](https://github.com/monk-eee/azforge/issues/6)).
 - No pull requests, statuses, webhooks, SSH or Git LFS. `az devops` and
   `az repos` don't work.
 - The Windows and macOS builds aren't code-signed. A company-managed Windows PC

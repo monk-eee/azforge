@@ -1,14 +1,84 @@
 use crate::pages;
-use crate::{
-    Reply, Shared,
-    api::{Params, json_response},
-    git::Repo,
-};
+use crate::{Reply, Shared, api::Params, git::Repo};
 use axum::{
     extract::{Query, Request, State},
     http::{Method, StatusCode as S},
 };
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
+
+type Walk = Arc<OnceCell<Arc<str>>>;
+
+pub(crate) struct History {
+    walks: Mutex<HashMap<String, Walk>>,
+    slots: Semaphore,
+    needs_graph: AtomicBool,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            walks: Mutex::default(),
+            slots: Semaphore::new(4),
+            needs_graph: AtomicBool::new(true),
+        }
+    }
+}
+
+impl History {
+    pub(crate) fn changed(&self) {
+        self.needs_graph.store(true, Ordering::Release);
+    }
+
+    // Keep native Git semantics (including merge simplification), but share
+    // one walk for concurrent readers of an immutable tip, path and page.
+    async fn log(&self, repo: &Repo, args: &[&str]) -> Result<Arc<str>, S> {
+        let key = pages::fingerprint(args.join("\0").as_bytes());
+        let walk = {
+            let mut walks = self.walks.lock().await;
+            if walks.len() >= 128
+                && !walks.contains_key(&key)
+                && let Some(old) = walks
+                    .iter()
+                    .find(|(_, v)| Arc::strong_count(v) == 1)
+                    .map(|(k, _)| k.clone())
+            {
+                walks.remove(&old);
+            }
+            if walks.len() < 128 {
+                walks.entry(key.clone()).or_default().clone()
+            } else {
+                walks.get(&key).cloned().unwrap_or_default()
+            }
+        };
+        let log = walk
+            .get_or_try_init(|| async {
+                let _slot = self
+                    .slots
+                    .acquire()
+                    .await
+                    .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+                let log = repo.text(args).await?;
+                if self.needs_graph.swap(false, Ordering::AcqRel) {
+                    repo.index_paths().await;
+                }
+                Ok::<Arc<str>, S>(log.into())
+            })
+            .await?;
+        // Large pages are served in full but not retained between requests.
+        if log.len() > 16 * 1024 {
+            self.walks.lock().await.remove(&key);
+        }
+        Ok(log.clone())
+    }
+}
 
 pub fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -48,14 +118,13 @@ pub async fn history(
         sha,
         "--",
     ];
-    if let Some(path) = path {
-        let path = path.trim_matches('/');
-        if !path.is_empty() {
-            check_path(path)?;
-            args.push(path);
-        }
-    }
-    let log = repo.text(&args).await?;
+    let log = if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
+        check_path(path)?;
+        args.push(path);
+        repo.history.log(repo, &args).await?
+    } else {
+        repo.text(&args).await?.into()
+    };
     let fields = log.split_terminator('\0').collect::<Vec<_>>();
     Ok(fields
         .as_chunks::<5>()
@@ -101,23 +170,23 @@ pub async fn tree(
 
 fn summary(r: &Repo, app: &crate::Forge) -> Value {
     let mut repo = json!({
-        "id":r.id, "name":r.name, "defaultBranch":"main",
+        "id":r.id, "name":r.name, "defaultBranch":r.default_branch,
         "cloneUrl":format!("{}{}",app.git,r.route)
     });
-    if let Some(project) = r.project {
+    if let Some(project) = r.project.as_deref() {
         repo["provider"] = json!("azure");
         repo["project"] = json!(project);
-        repo["organization"] = json!("acme");
+        repo["organization"] = json!(r.owner);
         repo["permissions"] = if app.identity.is_some() {
             json!([])
-        } else if project == "site" {
+        } else if r.sample_logins {
             json!(["Read", "Contribute"])
         } else {
             json!(["No access"])
         };
     } else {
         repo["provider"] = json!("github");
-        repo["owner"] = json!("octo");
+        repo["owner"] = json!(r.owner);
         repo["permissions"] = if app.app_key.is_some() {
             json!([])
         } else {
@@ -132,16 +201,50 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
         return Err(S::METHOD_NOT_ALLOWED);
     }
     let path = req.uri().path();
+    let Query(params) = Query::<Params>::try_from_uri(req.uri()).map_err(|_| S::BAD_REQUEST)?;
     if path == "/explorer/repos" {
-        let repos: Vec<_> = app.repos.iter().map(|r| summary(r, &app)).collect();
-        return json_response(json!({"repos":repos}));
+        let query = params
+            .get("q")
+            .map(|q| q.to_ascii_lowercase())
+            .unwrap_or_default();
+        let snapshot = pages::fingerprint(format!("{}:{query}", app.repos.snapshot).as_bytes());
+        let start = pages::cursor(&params, "cursor", &snapshot)?;
+        let rows = app.repos.rows();
+        let mut matches = rows
+            .get(start..)
+            .ok_or(S::BAD_REQUEST)?
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                query.is_empty()
+                    || format!(
+                        "{}/{}",
+                        if r.project.is_some() {
+                            &r.scope
+                        } else {
+                            &r.owner
+                        },
+                        r.name
+                    )
+                    .to_ascii_lowercase()
+                    .contains(&query)
+            });
+        let repos: Vec<_> = matches
+            .by_ref()
+            .take(100)
+            .map(|(_, r)| summary(r, &app))
+            .collect();
+        return pages::explorer(
+            json!({"repos":repos}),
+            &snapshot,
+            matches.next().map(|(offset, _)| start + offset),
+        );
     }
     let (id, op) = path
         .strip_prefix("/explorer/repos/")
         .and_then(|s| s.split_once('/'))
         .ok_or(S::NOT_FOUND)?;
-    let repo = app.repos.iter().find(|r| r.id == id).ok_or(S::NOT_FOUND)?;
-    let Query(params) = Query::<Params>::try_from_uri(req.uri()).map_err(|_| S::BAD_REQUEST)?;
+    let repo = app.repos.by_id(id).ok_or(S::NOT_FOUND)?;
     if op == "refs" {
         let (page, end) = pages::ref_page(repo, "", &params, "cursor", 100).await?;
         let (mut branches, mut tags) = (Vec::new(), Vec::new());
