@@ -1,0 +1,15 @@
+apiVersion: fstop.dev/v1
+kind: Pack
+id: azforge
+version: "0.1.0"
+requires: [http-cases/v1, suite-job/v1]
+artifactLock: artifacts.lock.yaml
+components:
+  - components/azforge.yaml
+  - components/startup-smoke.yaml
+caseSets:
+  - cases/ready.yaml
+smokey:
+  suite: ../smokey/suite.yaml
+  profile: local
+  quickProbeTag: quick-probe

@@ -1,0 +1,38 @@
+apiVersion: smokey.dev/v1
+kind: Suite
+name: azforge-startup
+defaults:
+  timeout_ms: 3000
+profiles:
+  local:
+    run_setup: false
+    endpoints: { azforge: "http://127.0.0.1:10070" }
+  fstop:
+    run_setup: false
+    lifecycle:
+      command: fstop
+      up: [dev, --up-only, --pack, ./fstop, --json]
+      discover: [env, resources, "{project}", --json]
+      down: [down, --pack, ./fstop]
+      teardown: true
+      clean: false
+scenarios:
+  - id: ready
+    tags: [smoke, quick-probe]
+    http: { endpoint: azforge, path: /readyz, follow_redirects: false }
+    expect: { status: 200, body_matches: "^$", max_latency_ms: 2000 }
+  - id: require-provider-credentials
+    tags: [smoke, quick-probe]
+    matrix:
+      route:
+        - /repos/octo/docs/installation
+        - /acme/_apis/projects?api-version=7.0
+    http:
+      endpoint: azforge
+      path: "{{ matrix.route }}"
+      follow_redirects: false
+    expect:
+      status: 401
+      max_latency_ms: 2000
+      content_type: application/json
+      json_equals: { "$.message": Unauthorized }
