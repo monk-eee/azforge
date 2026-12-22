@@ -29,6 +29,8 @@ mod providers;
 mod regressions;
 #[path = "native/startup.rs"]
 mod startup;
+#[path = "native/tls.rs"]
+mod tls;
 
 struct Server {
     child: Child,

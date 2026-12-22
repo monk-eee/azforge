@@ -38,7 +38,14 @@ for the `site` project. Use the IDs from your Azguard test directory.
 
 ```dockerfile
 FROM ghcr.io/monk-eee/azforge@sha256:<published digest>
-ENV AZFORGE_GITHUB_PUBLIC_URL=https://github.com \
+ENV AZFORGE_PORT=443 \
+    AZFORGE_DATA_DIR=/data \
+    AZFORGE_TLS_GENERATE=true \
+    AZFORGE_TLS_SELF_SIGNED=true \
+    AZFORGE_TLS_HOST=github.com,api.github.com,dev.azure.com,acme.visualstudio.com \
+    AZFORGE_TLS_EXPORT=/public/azforge.pem \
+    AZFORGE_GITHUB_PUBLIC_URL=https://github.com \
+    AZFORGE_GITHUB_API_PUBLIC_URL=https://api.github.com \
     AZFORGE_AZURE_PUBLIC_URL=https://dev.azure.com \
     AZFORGE_AZURE_ISSUER=https://identity:10050/00000000-0000-4000-8000-000000000012/v2.0 \
     AZFORGE_AZURE_JWKS=https://identity:10050/00000000-0000-4000-8000-000000000012/discovery/v2.0/keys \
@@ -48,8 +55,17 @@ ENV AZFORGE_GITHUB_PUBLIC_URL=https://github.com \
 
 Build and publish this image, then pin **its** digest as `azforge-image`
 in your pack. Keep the default startup command and non-root user.
-Use the example GitHub and Azure addresses only on an isolated network
-where private DNS points them at your HTTPS proxy, not the public sites.
+Use these addresses only on an isolated network. Point private DNS at
+Azforge and allow the non-root service to listen on 443 inside the
+container (in Docker, `--sysctl net.ipv4.ip_unprivileged_port_start=0`).
+Mount a separate writable directory at `/public` for UID 65534. Trust only
+`azforge.pem` in clients, not the private data directory. Mount a private
+writable volume at `/data` so [direct trust](../docs/clients.md#https) survives
+restarts. The issuer's CA in `/trust` is separate.
+
+The stock pack uses HTTP. This HTTPS variant needs a provider that supports
+the shared mount, HTTPS readiness on 443 and client trust; update the output and
+smoke profile accordingly. Admin health stays on HTTP loopback.
 
 ## 2. Connect Azforge to Azguard
 

@@ -79,9 +79,8 @@ credentials, public endpoints or an exposed admin listener. Configure
 the fixture App label with a synthetic issuer and local RSA public key.
 Optionally [validate synthetic Azure tokens](docs/clients.md#signed-azure-requests)
 against a local key endpoint and explicit project memberships.
-There is no upstream Git service, Azure token exchange, SSH, LFS or native
-TLS termination. For HTTPS use a private TLS proxy with a trusted test
-certificate, not disabled certificate verification.
+Use `azforge serve --tls-generate` for [HTTPS](docs/clients.md#https).
+There is no upstream Git service, Azure token exchange, SSH or LFS.
 
 Git transfers stream in both directions. There's no repository size or
 transfer time limit. A client that stops sending or receiving data for
@@ -104,6 +103,7 @@ cargo deny --all-features --locked check
 | Scope | Reproducible evidence |
 | --- | --- |
 | Native Git for both providers | `push_fetch_clone_rest_and_restart`: compare SHA and bytes across fetch, REST, explorer and post-restart clone |
+| Optional HTTPS | `cargo test --locked --test native tls::`: multiple names, explicit trust, real Git clone, supplied PEM and plain HTTP admin |
 | Signed GitHub App | `signed_app_lookup_issue_read_and_fail_closed` and `invalid_or_partial_app_configuration_rejected_before_serving`: RS256, issuer and time checks, no label fallback |
 | App permissions and Azure membership | `distinct_grants_rechecked_on_every_protocol` and `cached_token_expires_at_exact_boundary`: selectors, denial, revocation, expiry, both project URL forms |
 | Optional host | `discovery_reannounces_after_registry_loss_and_deregisters`: loopback registry protocol fixture |
@@ -114,7 +114,7 @@ Azure CLI discovery and REST writes.
 
 Development baseline: Azforge 0.1.0, Rust 1.100.0, Git client/server
 2.56.1.windows.2. These tests do not establish provider parity, packaging,
-TLS hostname compatibility or downstream build success.
+production DNS routing or downstream build success.
 
 ## Distribution and contributions
 

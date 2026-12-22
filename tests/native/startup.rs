@@ -287,7 +287,14 @@ fn restart_does_not_inspect_either_import_source() {
             &root.join("data"),
             None,
             None,
-            &["--config", file.to_str().unwrap()],
+            &[
+                "--config",
+                file.to_str().unwrap(),
+                "--tls-generate",
+                "--tls-self-signed",
+                "--tls-export",
+                root.join("trust.pem").to_str().unwrap(),
+            ],
         )
     };
     drop(launch());
