@@ -13,11 +13,22 @@ fixtures over Git Smart HTTP. Use it with synthetic data only.
   membership and repository permissions.
 - Run standalone or register with Azuniverse, including after a host restart.
 - Accept compressed Git negotiations and stream clone and fetch responses
-  across multiple pushes. Each request remains limited to 8 MiB.
+  across multiple pushes. Single-member gzip requests are limited to 8 MiB
+  before and after decoding. Large negotiations can use flush-only probes.
+- Keep slow transfers moving while timing out idle ones. Cancel Git helpers
+  with their parent, retry failed accepts and reclaim idle header slots.
 - Support GitHub installation `token` authorization, encoded refs, Azure
   refs prefix filters and `--public-url` for clients behind a TLS proxy.
 - Keep readiness independent of the work queue, bound stalled requests
   and shutdown, and accept only loopback Host names on the admin listener.
+- Validate synthetic Azure access tokens against an opt-in local JWKS
+  with private CA support, rotation and explicit project grants.
+- Configure every `serve` option through `AZFORGE_*` variables. Advertise
+  distinct GitHub and Azure clone origins without changing local discovery.
+- Read legacy Azure collections, refs, items, trees and blobs. GitHub
+  supports account installation lookup, rate-limit metadata, refs,
+  directories, blobs, commit lists and comparisons. Errors use provider
+  JSON shapes. Azure CLI location discovery and REST writes remain unsupported.
 
 Native installations require Git on `PATH`. There is no upstream proxy,
 hosted-provider parity guarantee, SSH, LFS or built-in TLS termination.

@@ -5,6 +5,10 @@ It is not a secure hosting service. Fixture identities are public. Anyone
 with access to the admin listener can read the synthetic repositories.
 The optional App key verifies test signatures; it does not make Azforge
 safe for production identities or confidential data.
+Only configure a local synthetic issuer and public test CA for
+[signed Azure requests](docs/clients.md#signed-azure-requests).
+The JWKS endpoint controls which keys can sign all configured project
+identities. Restrict its network and grant only the access needed.
 
 Use an unprivileged process, current Git, an empty dedicated directory
 and a disk quota. Don't mount a developer checkout or import a bare

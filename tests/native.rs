@@ -13,6 +13,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "native/identity.rs"]
+mod identity;
+#[path = "native/providers.rs"]
+mod providers;
 #[path = "native/regressions.rs"]
 mod regressions;
 
@@ -34,6 +38,20 @@ impl Drop for Server {
 }
 
 impl Server {
+    fn command() -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_azforge"));
+        cmd.arg("serve").env_remove("AZUNIVERSE_ADMIN_URL");
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("AZFORGE_")
+            {
+                cmd.env_remove(name);
+            }
+        }
+        cmd
+    }
     fn start(dir: &Path, host: Option<&str>) -> Self {
         Self::configured(dir, host, None)
     }
@@ -41,28 +59,29 @@ impl Server {
         Self::with_args(dir, host, app_key, &[])
     }
     fn with_args(dir: &Path, host: Option<&str>, app_key: Option<&Path>, extra: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_azforge"));
+        let mut cmd = Self::command();
         if let Some(path) = app_key {
-            cmd.args(["serve", "--github-app-public-key"])
+            cmd.arg("--github-app-public-key")
                 .arg(path)
                 .args(["--github-app-issuer", "12345"]);
-        } else {
-            cmd.arg("serve");
         }
-        cmd.args(extra).env_remove("AZUNIVERSE_ADMIN_URL");
+        cmd.args(extra);
         if let Some(host) = host {
             cmd.env("AZUNIVERSE_ADMIN_URL", host);
         }
+        cmd.args([
+            "--port",
+            "0",
+            "--admin-port",
+            "0",
+            "--shutdown-on-stdin-eof",
+            "--data-dir",
+        ])
+        .arg(dir);
+        Self::launch(cmd)
+    }
+    fn launch(mut cmd: Command) -> Self {
         let mut child = cmd
-            .args([
-                "--port",
-                "0",
-                "--admin-port",
-                "0",
-                "--shutdown-on-stdin-eof",
-                "--data-dir",
-            ])
-            .arg(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -95,6 +114,14 @@ impl Server {
             .unwrap()
             .json()
             .unwrap()
+    }
+    fn explorer_permissions(&self) -> Value {
+        let mut permissions = json!({});
+        let data = self.admin("/explorer/repos");
+        for repo in data["repos"].as_array().unwrap() {
+            permissions[repo["id"].as_str().unwrap()] = repo["permissions"].clone();
+        }
+        permissions
     }
     fn issue(&self, body: Value) -> reqwest::blocking::Response {
         self.issue_as("azforge-app", body)
@@ -169,9 +196,12 @@ fn key_pair() -> (Vec<u8>, ring::signature::RsaKeyPair) {
 }
 
 fn signed_app(key: &ring::signature::RsaKeyPair, alg: &str, claims: &Value) -> String {
+    signed(key, json!({"typ":"JWT","alg":alg}), claims)
+}
+fn signed(key: &ring::signature::RsaKeyPair, header: Value, claims: &Value) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::{rand::SystemRandom, signature::RSA_PKCS1_SHA256};
-    let header = URL_SAFE_NO_PAD.encode(json!({"typ":"JWT","alg":alg}).to_string());
+    let header = URL_SAFE_NO_PAD.encode(header.to_string());
     let body = URL_SAFE_NO_PAD.encode(claims.to_string());
     let message = format!("{header}.{body}");
     let mut sig = vec![0; key.public().modulus_len()];
@@ -192,6 +222,10 @@ fn signed_app_lookup_issue_read_and_fail_closed() {
     let (public, key) = key_pair();
     std::fs::write(&path, public).unwrap();
     let app = Server::configured(dir.path(), None, Some(&path));
+    assert_eq!(
+        app.explorer_permissions(),
+        json!({"gh-docs":[],"gh-other":[],"az-site":["Read","Contribute"],"az-private":["No access"]})
+    );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -200,6 +234,11 @@ fn signed_app_lookup_issue_read_and_fail_closed() {
     let jwt = signed_app(&key, "RS256", &claims);
     let lookup = "/repos/octo/docs/installation";
     assert_eq!(app.get(lookup, &jwt, 200)["id"], 42);
+    for prefix in ["users", "orgs"] {
+        let path = format!("/{prefix}/octo/installation");
+        assert_eq!(app.get(&path, &jwt, 200)["id"], 42);
+        app.get(&path, "azforge-app", 401);
+    }
     let numeric = signed_app(&key, "RS256", &json!({"iss":12345,"iat":now,"exp":now+300}));
     assert_eq!(app.get(lookup, &numeric, 200)["id"], 42);
     let grant = app.issue_as(
@@ -291,6 +330,17 @@ fn invalid_or_partial_app_configuration_rejected_before_serving() {
 }
 
 fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
+    git_auth(
+        dir,
+        &format!(
+            "Basic {}",
+            STANDARD.encode(format!("x-access-token:{token}"))
+        ),
+        args,
+        success,
+    )
+}
+fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> String {
     let result = Command::new("git")
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -302,10 +352,7 @@ fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
         .env("GIT_CONFIG_KEY_0", "http.extraHeader")
         .env(
             "GIT_CONFIG_VALUE_0",
-            format!(
-                "Authorization: Basic {}",
-                STANDARD.encode(format!("x-access-token:{token}"))
-            ),
+            format!("Authorization: {authorization}"),
         )
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("NO_PROXY", "127.0.0.1")
@@ -569,6 +616,14 @@ fn distinct_grants_rechecked_on_every_protocol() {
     );
     let repos = app.admin("/explorer/repos");
     assert_eq!(repos["repos"][0]["id"], "gh-docs");
+    assert_eq!(
+        app.explorer_permissions(),
+        json!({
+            "gh-docs":["Contents: read","Contents: write"],
+            "gh-other":["Contents: read","Contents: write"],
+            "az-site":["Read","Contribute"],"az-private":["No access"]
+        })
+    );
     let url = format!(
         "{}/explorer/repos/gh-docs/file?sha=main&path=README.md",
         app.admin

@@ -1,8 +1,10 @@
 mod api;
 mod app_jwt;
 mod auth;
+mod azure;
 mod browse;
 mod git;
+mod identity;
 mod transport;
 
 use axum::{
@@ -12,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use azuniverse_runtime::{Shutdown, shutdown_on_signal};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -34,6 +36,12 @@ enum Cli {
         /// Origin advertised by provider APIs (does not change local discovery)
         #[arg(long,value_parser=transport::public_origin)]
         public_url: Option<String>,
+        /// GitHub clone origin, overriding --public-url
+        #[arg(long,value_parser=transport::public_origin)]
+        github_public_url: Option<String>,
+        /// Azure Repos clone origin, overriding --public-url
+        #[arg(long,value_parser=transport::public_origin)]
+        azure_public_url: Option<String>,
         #[arg(long, alias = "location")]
         data_dir: Option<PathBuf>,
         #[arg(long, conflicts_with = "data_dir")]
@@ -48,15 +56,89 @@ enum Cli {
         /// Exact synthetic GitHub App ID or client ID
         #[arg(long, requires = "github_app_public_key")]
         github_app_issuer: Option<String>,
+        #[command(flatten)]
+        azure: identity::Options,
     },
 }
 
+fn cli() -> Cli {
+    let command = Cli::command().mut_subcommand("serve", |serve| {
+        let known = serve
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .map(env_name)
+            .chain(["AZFORGE_LOCATION".to_owned()])
+            .collect::<Vec<_>>();
+        for (key, value) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if !key.to_ascii_uppercase().starts_with("AZFORGE_") {
+                continue;
+            }
+            let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
+                || key.starts_with("AZFORGE_GITHUB_APP_");
+            if !known.iter().any(|k| k == &key)
+                || (identity && value.to_string_lossy().trim().is_empty())
+            {
+                clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!(
+                        "unknown or blank environment setting: {}\n",
+                        key.escape_default()
+                    ),
+                )
+                .exit();
+            }
+        }
+        serve.mut_args(|arg| {
+            let Some(long) = arg.get_long() else {
+                return arg;
+            };
+            let mut env = env_name(long);
+            if long == "data-dir"
+                && std::env::var_os(&env).is_none_or(|v| v.is_empty())
+                && std::env::var_os("AZFORGE_LOCATION").is_some()
+            {
+                env = "AZFORGE_LOCATION".into();
+            }
+            // Clap would count an explicit false switch as present when
+            // checking conflicts. Leave a disabled switch at its default.
+            if std::env::var_os(&env).is_some_and(|v| {
+                v.to_string_lossy().trim().is_empty()
+                    || (matches!(arg.get_action(), clap::ArgAction::SetTrue) && v == "false")
+            }) {
+                return arg;
+            }
+            arg.env(env).hide_env_values(true)
+        })
+    });
+    let result = command
+        .try_get_matches()
+        .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
+    match result {
+        Ok(cli) => cli,
+        Err(error) if !error.use_stderr() => error.exit(),
+        // hide_env_values only affects help. Clap's normal diagnostics can
+        // also quote rejected values or reprint them in generated usage.
+        Err(error) => clap::Error::raw(
+            error.kind(),
+            "invalid or incomplete configuration; see azforge serve --help\n",
+        )
+        .exit(),
+    }
+}
+
+fn env_name(long: &str) -> String {
+    format!("AZFORGE_{}", long.replace('-', "_").to_ascii_uppercase())
+}
+
 struct Forge {
+    identity: Option<identity::Identity>,
     app_key: Option<app_jwt::AppKey>,
     clock: Arc<dyn azuniverse_clock::Clock>,
     ttl: u32,
     git: String,
-    public_url: String,
+    github_public_url: String,
+    azure_public_url: String,
     repos: Vec<git::Repo>,
     tokens: Mutex<auth::Tokens>,
     slots: Arc<Semaphore>,
@@ -65,17 +147,27 @@ type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
-    match tokio::time::timeout(Duration::from_secs(45), api::handle(&app, req)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(StatusCode::UNAUTHORIZED)) => (
-            StatusCode::UNAUTHORIZED,
-            [("www-authenticate", "Basic realm=\"Azforge\"")],
-            Json(json!({"message":"Unauthorized"})),
-        )
-            .into_response(),
-        Ok(Err(s)) => s.into_response(),
-        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    let azure = azure::route(req.uri().path());
+    let status = match tokio::time::timeout(Duration::from_secs(180), api::handle(&app, req)).await
+    {
+        Ok(Ok(r)) => return r,
+        Ok(Err(s)) => s,
+        Err(_) => StatusCode::REQUEST_TIMEOUT,
+    };
+    let message = status.canonical_reason().unwrap_or("Request failed");
+    let body = if azure {
+        json!({"$id":"1","innerException":null,"message":message,"typeKey":"VssServiceException","typeName":"Microsoft.VisualStudio.Services.Common.VssServiceException","errorCode":0,"eventId":0})
+    } else {
+        json!({"message":message,"status":status.as_str()})
+    };
+    let mut response = (status, Json(body)).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            "www-authenticate",
+            axum::http::HeaderValue::from_static("Basic realm=\"Azforge\""),
+        );
     }
+    response
 }
 
 async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
@@ -136,18 +228,23 @@ async fn main() -> io::Result<()> {
         admin_port,
         bind,
         public_url,
+        github_public_url,
+        azure_public_url,
         data_dir,
         shutdown_on_stdin_eof,
         token_ttl_seconds,
         github_app_public_key,
         github_app_issuer,
+        azure,
         ..
-    } = Cli::parse();
+    } = cli();
     let app_key = match (github_app_public_key, github_app_issuer) {
         (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
         (None, None) => None,
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
+    let clock = Arc::new(azuniverse_clock::SystemClock);
+    let identity = azure.load(clock.clone()).await?;
     let disposable = if data_dir.is_none() {
         Some(tempfile::tempdir()?)
     } else {
@@ -157,14 +254,6 @@ async fn main() -> io::Result<()> {
         .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
         .ok_or_else(|| io::Error::other("missing data directory"))?;
     tokio::fs::create_dir_all(&root).await?;
-    let lock = std::fs::File::create_new(root.join(".azforge-lock")).or_else(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            std::fs::File::open(root.join(".azforge-lock"))
-        } else {
-            Err(e)
-        }
-    })?;
-    lock.try_lock()?;
     let repos = git::seed(&root).await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
@@ -178,12 +267,15 @@ async fn main() -> io::Result<()> {
         }
     );
     let admin = format!("http://{}", admin_listener.local_addr()?);
+    let fallback = public_url.unwrap_or_else(|| git.clone());
     let app = Arc::new(Forge {
         app_key,
-        clock: Arc::new(azuniverse_clock::SystemClock),
+        clock,
+        identity,
         ttl: token_ttl_seconds,
         git: git.clone(),
-        public_url: public_url.unwrap_or_else(|| git.clone()),
+        github_public_url: github_public_url.unwrap_or_else(|| fallback.clone()),
+        azure_public_url: azure_public_url.unwrap_or(fallback),
         repos,
         tokens: Mutex::default(),
         slots: Arc::new(Semaphore::new(4)),
@@ -203,7 +295,7 @@ async fn main() -> io::Result<()> {
         .fallback(browse::admin)
         .layer(axum::middleware::from_fn(transport::local_admin))
         .with_state(app.clone());
-    let service = Router::new().fallback(data).with_state(app);
+    let service = Router::new().fallback(data).with_state(app.clone());
     println!("{}", json!({"admin":admin,"git":git}));
     tokio::try_join!(
         shutdown_on_signal(stop.clone(), shutdown_on_stdin_eof),
@@ -214,5 +306,13 @@ async fn main() -> io::Result<()> {
         transport::serve(listener, service, stop.clone()),
         transport::serve(admin_listener, admin_router, stop.clone())
     )?;
+    // No new requests can start. Keep the data lock until detached pushes
+    // finish their 20-second Git deadline and any lock recovery.
+    tokio::time::timeout(Duration::from_secs(25), async {
+        for repo in &app.repos {
+            repo.drain_push().await;
+        }
+    })
+    .await?;
     Ok(())
 }

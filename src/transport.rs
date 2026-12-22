@@ -1,22 +1,35 @@
-use std::{io::Read, time::Duration};
+use std::{
+    collections::VecDeque,
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::git::LIMIT;
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes},
     extract::Request,
     http::{HeaderMap, StatusCode as S},
     middleware::Next,
     response::Response,
 };
 use azuniverse_runtime::Shutdown;
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::GzDecoder;
+use futures_util::StreamExt;
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{
+    net::TcpListener,
+    task::{AbortHandle, JoinSet},
+    time::{Instant, timeout_at},
+};
 
 pub async fn local_admin(req: Request, next: Next) -> Result<Response, S> {
     let mut hosts = req.headers().get_all("host").iter();
@@ -37,21 +50,49 @@ pub async fn local_admin(req: Request, next: Next) -> Result<Response, S> {
     Ok(next.run(req).await)
 }
 
+async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut() -> F) -> T {
+    loop {
+        match next().await {
+            Ok(connection) => return connection,
+            Err(e) => {
+                eprintln!("listener accept failed ({:?}); retrying", e.kind());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
 pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std::io::Result<()> {
     let mut jobs = JoinSet::new();
+    let mut pending: VecDeque<(Arc<AtomicBool>, AbortHandle)> = VecDeque::new();
     loop {
         tokio::select! {
             () = stop.wait() => break,
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
-            incoming = listener.accept(), if jobs.len() < 128 => {
-                let (stream, _) = incoming?;
-                let service = TowerToHyperService::new(router.clone());
+            (stream, _) = accept(|| listener.accept()) => {
+                pending.retain(|(claimed, job)| !job.is_finished() && !claimed.load(Ordering::Relaxed));
+                if jobs.len() >= 128 {
+                    // Reclaim only connections that have not submitted a
+                    // request. A slow header cannot starve the ready probe.
+                    let Some((claimed, job)) = pending.pop_front() else { continue };
+                    if claimed.swap(true, Ordering::Relaxed) { continue }
+                    job.abort();
+                    jobs.join_next().await;
+                }
+                let claimed = Arc::new(AtomicBool::new(false));
+                let mark = claimed.clone();
+                let admission = axum::middleware::from_fn(move |req: Request, next: Next| {
+                    mark.store(true, Ordering::Relaxed);
+                    next.run(req)
+                });
+                let service = TowerToHyperService::new(router.clone().layer(admission));
                 let stopping = stop.clone();
-                jobs.spawn(async move {
+                let job = jobs.spawn(async move {
                     let connection = http1::Builder::new()
                         .timer(TokioTimer::new())
+                        .half_close(true)
                         .header_read_timeout(Duration::from_secs(5))
-                        .serve_connection(TokioIo::new(stream),service);
+                        .serve_connection(TokioIo::new(stream), service);
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => {},
@@ -61,6 +102,7 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                         }
                     }
                 });
+                pending.push_back((claimed, job));
             }
         }
     }
@@ -95,14 +137,29 @@ pub fn public_origin(raw: &str) -> Result<String, &'static str> {
     Ok(url.origin().ascii_serialization())
 }
 
-pub async fn bounded(body: Body, limit: usize) -> Result<axum::body::Bytes, S> {
-    tokio::time::timeout(Duration::from_secs(5), to_bytes(body, limit))
+pub async fn bounded(body: Body, limit: usize) -> Result<Bytes, S> {
+    let mut chunks = body.into_data_stream();
+    let mut bytes = Vec::new();
+    let end = Instant::now() + Duration::from_secs(120);
+    let idle = Duration::from_secs(5);
+    let mut deadline = Instant::now() + idle;
+    while let Some(chunk) = timeout_at(deadline.min(end), chunks.next())
         .await
         .map_err(|_| S::REQUEST_TIMEOUT)?
-        .map_err(|_| S::PAYLOAD_TOO_LARGE)
+    {
+        let chunk = chunk.map_err(|_| S::BAD_REQUEST)?;
+        if chunk.len() > limit - bytes.len() {
+            return Err(S::PAYLOAD_TOO_LARGE);
+        }
+        if !chunk.is_empty() {
+            bytes.extend_from_slice(&chunk);
+            deadline = Instant::now() + idle;
+        }
+    }
+    Ok(Bytes::from(bytes))
 }
 
-pub async fn git_body(headers: &HeaderMap, body: Body) -> Result<axum::body::Bytes, S> {
+pub async fn git_body(headers: &HeaderMap, body: Body) -> Result<Bytes, S> {
     let mut encodings = headers.get_all("content-encoding").iter();
     let encoding = encodings
         .next()
@@ -122,15 +179,47 @@ pub async fn git_body(headers: &HeaderMap, body: Body) -> Result<axum::body::Byt
     let bytes = bounded(body, LIMIT).await?;
     tokio::task::spawn_blocking(move || {
         let mut decoded = Vec::new();
-        MultiGzDecoder::new(bytes.as_ref())
+        let mut decoder = GzDecoder::new(bytes.as_ref());
+        decoder
+            .by_ref()
             .take(LIMIT as u64 + 1)
             .read_to_end(&mut decoded)
             .map_err(|_| S::BAD_REQUEST)?;
         if decoded.len() > LIMIT {
             return Err(S::PAYLOAD_TOO_LARGE);
         }
+        if !decoder.into_inner().is_empty() {
+            return Err(S::BAD_REQUEST);
+        }
         Ok(decoded.into())
     })
     .await
     .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_accept_failure_backs_off_then_recovers() {
+        let start = Instant::now();
+        let mut failure = Some(io::Error::from(io::ErrorKind::ConnectionAborted));
+        let accepted = accept(|| std::future::ready(failure.take().map_or(Ok("ready"), Err))).await;
+        assert_eq!(accepted, "ready");
+        assert!(start.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_read_tracks_progress_and_still_has_an_overall_deadline() {
+        let slow = |chunks| {
+            Body::from_stream(futures_util::stream::iter(0..chunks).then(|_| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok::<_, io::Error>(Bytes::from_static(b"x"))
+            }))
+        };
+        assert_eq!(bounded(slow(3), 8).await, Ok(Bytes::from_static(b"xxx")));
+        assert_eq!(bounded(slow(48), 64).await, Err(S::REQUEST_TIMEOUT));
+    }
 }

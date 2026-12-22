@@ -20,8 +20,11 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     }
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
+    if crate::azure::route(path) {
+        crate::azure::check_host(&parts.headers)?;
+    }
     let installation_route = path.starts_with("/octo/")
-        || path == "/installation/token"
+        || matches!(path, "/installation/token" | "/rate_limit")
         || path
             .strip_prefix("/repos/octo/")
             .is_some_and(|rest| !matches!(rest.split_once('/'), Some((_, "installation"))));
@@ -76,6 +79,22 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     if method != Method::GET {
         return Err(S::METHOD_NOT_ALLOWED);
     }
+    if path == "/rate_limit" {
+        auth::installation(app, &token, None, false).await?;
+        let rate = json!({"limit":5000,"remaining":5000,"used":0,"reset":app.clock.now_millis()/1000+3600});
+        return json_response(json!({"rate":rate,"resources":{"core":rate,"graphql":rate}}));
+    }
+    if let Some(account) = path
+        .strip_prefix("/orgs/")
+        .or_else(|| path.strip_prefix("/users/"))
+        .and_then(|p| p.strip_suffix("/installation"))
+    {
+        crate::app_jwt::authorize(app, &parts.headers, &token)?;
+        if account != "octo" {
+            return Err(S::NOT_FOUND);
+        }
+        return installation();
+    }
     if let Some(rest) = path.strip_prefix("/repos/octo/") {
         let (name, op) = rest.split_once('/').unwrap_or((rest, ""));
         let repo = app
@@ -85,26 +104,108 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
             .ok_or(S::NOT_FOUND)?;
         if op == "installation" {
             crate::app_jwt::authorize(app, &parts.headers, &token)?;
-            return json_response(json!({"id":42,"app_id":1,"permissions":{"contents":"write"}}));
+            return installation();
         }
         auth::authorize(app, repo, &token, false).await?;
         return github(app, repo, op, &q).await;
     }
-    azure(app, path, &token, &q).await
+    if crate::azure::route(path) {
+        return crate::azure::read(app, path, &token, &q, &parts.headers).await;
+    }
+    Err(S::NOT_FOUND)
+}
+
+fn installation() -> Reply {
+    json_response(
+        json!({"id":42,"app_id":1,"account":{"login":"octo"},"permissions":{"contents":"write"}}),
+    )
 }
 
 async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
     if op.is_empty() {
         return json_response(
-            json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.public_url,repo.route)}),
+            json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.github_public_url,repo.route)}),
         );
     }
-    if let Some(path) = op.strip_prefix("contents/") {
+    if op == "commits" {
+        if q.keys()
+            .any(|key| !matches!(key.as_str(), "sha" | "per_page" | "page" | "path"))
+        {
+            return Err(S::BAD_REQUEST);
+        }
+        let per = q
+            .get("per_page")
+            .map_or("30", String::as_str)
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .ok_or(S::BAD_REQUEST)?;
+        let skip = q
+            .get("page")
+            .map_or("1", String::as_str)
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| n.checked_mul(per))
+            .ok_or(S::BAD_REQUEST)?;
+        let sha = browse::resolve(repo, q.get("sha").map_or("main", String::as_str)).await?;
+        let commits = browse::history(repo, &sha, per, skip, q.get("path")).await?;
+        return json_response(Value::Array(github_commits(commits)));
+    }
+    if let Some(range) = op.strip_prefix("compare/") {
+        return compare(repo, range).await;
+    }
+    if let Some(sha) = op
+        .strip_prefix("git/blobs/")
+        .filter(|sha| browse::is_sha(sha))
+    {
+        let bytes = repo.bytes(&["cat-file", "blob", sha]).await?;
+        return json_response(
+            json!({"sha":sha,"content":STANDARD.encode(&bytes),"size":bytes.len(),"encoding":"base64"}),
+        );
+    }
+    if let Some(raw) = op
+        .strip_prefix("git/ref/")
+        .or_else(|| op.strip_prefix("git/refs/"))
+    {
+        let name = percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .map_err(|_| S::BAD_REQUEST)?;
+        let single = op.starts_with("git/ref/");
+        let values: Vec<_> = refs(repo, &name)
+            .await?
+            .into_iter()
+            .filter(|r| !single || r["name"] == format!("refs/{name}"))
+            .map(|r| json!({"ref":r["name"],"object":{"type":"commit","sha":r["objectId"]}}))
+            .collect();
+        return if single {
+            json_response(values.into_iter().next().ok_or(S::NOT_FOUND)?)
+        } else {
+            json_response(Value::Array(values))
+        };
+    }
+    if let Some(path) = op
+        .strip_prefix("contents/")
+        .or_else(|| (op == "contents").then_some(""))
+    {
         let sha = browse::resolve(repo, q.get("ref").map_or("main", String::as_str)).await?;
         let path = percent_encoding::percent_decode_str(path)
             .decode_utf8()
             .map_err(|_| S::BAD_REQUEST)?;
-        let object = browse::object(repo, &sha, &path, "blob").await?;
+        let path = path.trim_end_matches('/');
+        let object = if path.is_empty() {
+            None
+        } else {
+            match browse::object(repo, &sha, path, "blob").await {
+                Ok(id) => Some(id),
+                Err(S::UNSUPPORTED_MEDIA_TYPE) => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let Some(object) = object else {
+            let entries = browse::tree(repo, &sha, path, false).await?;
+            return json_response(Value::Array(entries.iter().map(|e|json!({"type":e["kind"],"path":e["path"],"name":e["name"],"sha":e["sha"]})).collect()));
+        };
         let content = repo.bytes(&["cat-file", "blob", &object]).await?;
         return json_response(
             json!({"sha":object,"type":"file","path":path,"name":path.rsplit('/').next(),"encoding":"base64","size":content.len(),"content":STANDARD.encode(content)}),
@@ -147,82 +248,7 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
     Err(S::NOT_FOUND)
 }
 
-async fn azure(app: &Forge, path: &str, token: &str, q: &Params) -> Reply {
-    if !matches!(
-        q.get("api-version").map(String::as_str),
-        Some("7.0" | "7.1")
-    ) {
-        return Err(S::BAD_REQUEST);
-    }
-    let project = json!({"name":"site","id":"00000000-0000-4000-8000-000000000001"});
-    if matches!(
-        path,
-        "/acme/_apis/projects" | "/defaultcollection/_apis/projects"
-    ) {
-        auth::azure(token, "site", false)?;
-        return json_response(json!({"value":[project],"count":1}));
-    }
-    let (name, rest) = path
-        .strip_prefix("/acme/")
-        .and_then(|s| s.split_once("/_apis/git/repositories"))
-        .ok_or(S::NOT_FOUND)?;
-    auth::azure(token, name, false)?;
-    let repo = app
-        .repos
-        .iter()
-        .find(|r| r.project == Some(name))
-        .ok_or(S::NOT_FOUND)?;
-    let id = "00000000-0000-4000-8000-000000000201";
-    let item = json!({"id":id,"name":"docs","project":project,"defaultBranch":"refs/heads/main","remoteUrl":format!("{}{}",app.public_url,repo.route)});
-    if rest.is_empty() {
-        return json_response(json!({"count":1,"value":[item]}));
-    }
-    let rest = rest.strip_prefix('/').ok_or(S::NOT_FOUND)?;
-    let (key, op) = rest.split_once('/').unwrap_or((rest, ""));
-    if key != "docs" && key != id {
-        return Err(S::NOT_FOUND);
-    }
-    if op.is_empty() {
-        return json_response(item);
-    }
-    if op == "refs" {
-        return azure_refs(repo, q).await;
-    }
-    let sha = browse::resolve(
-        repo,
-        q.get("versionDescriptor.version")
-            .or(q.get("searchCriteria.itemVersion.version"))
-            .map_or("main", String::as_str),
-    )
-    .await?;
-    match op {
-        "commits" => {
-            let commits = browse::commits(repo, &sha).await?;
-            let values: Vec<_> = commits
-                .iter()
-                .map(|c| json!({"commitId":c["sha"],"comment":c["subject"]}))
-                .collect();
-            json_response(json!({"count":values.len(),"value":values}))
-        }
-        "items" => {
-            let path = q.get("path").ok_or(S::BAD_REQUEST)?.trim_start_matches('/');
-            let object = browse::object(repo, &sha, path, "blob").await?;
-            let content = repo.text(&["cat-file", "blob", &object]).await?;
-            json_response(
-                json!({"objectId":object,"commitId":sha,"path":format!("/{path}"),"content":content}),
-            )
-        }
-        _ => Err(S::NOT_FOUND),
-    }
-}
-
-async fn azure_refs(repo: &Repo, q: &Params) -> Reply {
-    if q.keys()
-        .any(|key| !matches!(key.as_str(), "api-version" | "filter"))
-    {
-        return Err(S::BAD_REQUEST);
-    }
-    let prefix = q.get("filter").map_or("", String::as_str);
+pub async fn refs(repo: &Repo, prefix: &str) -> Result<Vec<Value>, S> {
     let (branches, tags) = browse::refs(repo).await?;
     let mut values = Vec::new();
     for (kind, items) in [("heads", branches), ("tags", tags)] {
@@ -236,5 +262,81 @@ async fn azure_refs(repo: &Repo, q: &Params) -> Reply {
             }
         }
     }
-    json_response(json!({"count":values.len(),"value":values}))
+    Ok(values)
+}
+
+fn github_commits(commits: Vec<browse::Commit>) -> Vec<Value> {
+    commits
+        .into_iter()
+        .map(|c| {
+            json!({"sha":c.sha,"commit":{
+                "message":c.subject,"tree":{"sha":c.tree},
+                "author":{"name":c.author,"date":c.date}
+            }})
+        })
+        .collect()
+}
+
+async fn compare(repo: &Repo, range: &str) -> Reply {
+    let range = percent_encoding::percent_decode_str(range)
+        .decode_utf8()
+        .map_err(|_| S::BAD_REQUEST)?;
+    let (base, head) = range.split_once("...").ok_or(S::BAD_REQUEST)?;
+    let base = browse::resolve(repo, base).await?;
+    let head = browse::resolve(repo, head).await?;
+    let common = repo.text(&["merge-base", &base, &head]).await?;
+    let counts = repo
+        .text(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base}...{head}"),
+        ])
+        .await?;
+    let mut counts = counts.split_ascii_whitespace();
+    let mut next = || {
+        counts
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or(S::INTERNAL_SERVER_ERROR)
+    };
+    let (behind, ahead) = (next()?, next()?);
+    let status = match (behind, ahead) {
+        (0, 0) => "identical",
+        (0, _) => "ahead",
+        (_, 0) => "behind",
+        _ => "diverged",
+    };
+    let mut commits =
+        github_commits(browse::history(repo, &format!("{base}..{head}"), 250, 0, None).await?);
+    commits.reverse();
+    let diff = repo
+        .text(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            common.trim(),
+            &head,
+        ])
+        .await?;
+    let mut files = Vec::new();
+    let mut fields = diff.split_terminator('\0');
+    while let Some(change) = fields.next() {
+        if files.len() >= 300 {
+            return Err(S::PAYLOAD_TOO_LARGE);
+        }
+        let filename = fields.next().ok_or(S::INTERNAL_SERVER_ERROR)?;
+        let change = match change {
+            "A" => "added",
+            "D" => "removed",
+            _ => "modified",
+        };
+        files.push(json!({"filename":filename,"status":change}));
+    }
+    json_response(
+        json!({"status":status,"ahead_by":ahead,"behind_by":behind,"total_commits":ahead,"commits":commits,"base_commit":{"sha":base},"merge_base_commit":{"sha":common.trim()},"files":files}),
+    )
 }

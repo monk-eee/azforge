@@ -124,6 +124,206 @@ fn stalled(base: &str, request: &str) -> TcpStream {
 }
 
 #[test]
+#[cfg(unix)]
+fn orphaned_writer_holds_store_until_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    let wrapper = dir.path().join("git");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" receive-pack --stateless-rpc . "*)
+    touch refs/heads/main.lock
+    for i in $(seq 1 200); do
+      [ -e resume ] && exit 0
+      sleep 0.05
+    done
+    exit 1 ;;
+esac
+exec "{}" "$@"
+"#,
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Server::command();
+    cmd.env(
+        "PATH",
+        format!(
+            "{}:{}",
+            dir.path().canonicalize().unwrap().display(),
+            std::env::var("PATH").unwrap()
+        ),
+    )
+    .args(["--port", "0", "--admin-port", "0", "--data-dir"])
+    .arg(&store);
+    let mut server = cmd.stdout(Stdio::piped()).spawn().unwrap();
+    let line = BufReader::new(server.stdout.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    let urls: Value = serde_json::from_str(&line).unwrap();
+    let _request = stalled(
+        urls["git"].as_str().unwrap(),
+        "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nContent-Length: 4\r\n\r\n0000",
+    );
+    let repo = store.join("az-site");
+    let lock = repo.join("refs/heads/main.lock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !lock.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let restart = Server::command()
+        .args([
+            "--port",
+            "0",
+            "--admin-port",
+            "0",
+            "--shutdown-on-stdin-eof",
+            "--data-dir",
+        ])
+        .arg(&store)
+        .output()
+        .unwrap();
+    std::fs::write(repo.join("resume"), b"").unwrap();
+    assert!(!restart.status.success() && restart.stdout.is_empty() && lock.is_file());
+    let file = std::fs::File::open(store.join(".azforge-lock")).unwrap();
+    while file.try_lock().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(file);
+    drop(Server::start(&store, None));
+    assert!(!lock.exists());
+}
+
+#[test]
+fn disconnected_pushes_finish_and_leave_every_ref_writable() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    let app = Server::start(&store, None);
+    let repo = store.join("az-site");
+    let tip = git(&repo, "", &["--git-dir=.", "rev-parse", "preview"], true);
+    let pack = Command::new("git")
+        .current_dir(&repo)
+        .args(["--git-dir=.", "pack-objects", "--stdout"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(pack.status.success());
+    let mut refs = vec![];
+    for n in 0..64 {
+        let name = format!("refs/heads/cut-{n}");
+        let line = format!("{} {tip} {name}\0report-status\n", "0".repeat(40));
+        let mut body = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
+        body.extend(&pack.stdout);
+        let mut s = stalled(
+            &app.git,
+            &format!(
+                "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+        );
+        let mut interim = [0; 25];
+        s.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        s.write_all(&body).unwrap();
+        drop(s);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !repo.join(&name).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} never committed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        refs.push(format!("+main:{name}"));
+    }
+    drop(app);
+    let app = Server::start(&store, None);
+    git(&repo, "", &["--git-dir=.", "fsck", "--strict"], true);
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    git(
+        dir.path(),
+        "azforge-writer",
+        &["clone", &url, "checkout"],
+        true,
+    );
+    let mut args = vec!["push", "origin"];
+    args.extend(refs.iter().map(String::as_str));
+    git(&dir.path().join("checkout"), "azforge-writer", &args, true);
+}
+
+#[test]
+fn restart_recovers_stale_ref_locks_only_in_managed_repositories() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    drop(Server::start(&store, None));
+    let repo = store.join("az-site");
+    let outside = store.join("unrelated.lock");
+    std::fs::write(&outside, b"keep").unwrap();
+    for path in [
+        "refs/heads/main.lock",
+        "refs/heads/preview.lock",
+        "packed-refs.lock",
+    ] {
+        std::fs::write(repo.join(path), b"stale").unwrap();
+    }
+    let app = Server::start(&store, None);
+    assert_eq!(std::fs::read(outside).unwrap(), b"keep");
+    assert!(!repo.join("packed-refs.lock").exists());
+    git(&repo, "", &["--git-dir=.", "fsck", "--strict"], true);
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    git(
+        dir.path(),
+        "azforge-writer",
+        &["clone", &url, "checkout"],
+        true,
+    );
+    git(
+        &dir.path().join("checkout"),
+        "azforge-writer",
+        &[
+            "push",
+            "origin",
+            "origin/preview:refs/heads/main",
+            "main:refs/heads/preview",
+            "--force",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn idle_headers_cannot_exhaust_readiness() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let _idle: Vec<_> = (0..128)
+        .map(|_| stalled(&app.git, "GET / HTTP/1.1\r\n"))
+        .collect();
+    let ready = app
+        .http
+        .get(format!("{}/readyz", app.git))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .unwrap();
+    assert_eq!(ready.status(), 200);
+}
+
+#[test]
 fn stalled_issuance_does_not_starve_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);
@@ -202,28 +402,73 @@ fn incomplete_headers_do_not_hold_the_store_on_shutdown() {
     drop(Server::start(dir.path(), None));
 }
 
-fn import(dir: &Path, branches: bool) {
+fn import(dir: &Path, branches: bool, count: usize, base: &str) {
     let mut child = Command::new("git")
         .current_dir(dir)
+        .arg(if dir.join(".git").is_dir() {
+            "--git-dir=.git"
+        } else {
+            "--git-dir=."
+        })
         .args(["fast-import", "--quiet"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    for n in 0..60 {
+    for n in 0..count {
         let name = if branches {
             format!("many-{n}")
         } else {
             "main".to_owned()
         };
-        writeln!(input,"commit refs/heads/{name}\ncommitter Fixture <fixture@example.invalid> 17000100{n:02} +0000\ndata 6\nlocal").unwrap();
+        writeln!(input,"commit refs/heads/{name}\ncommitter Fixture <fixture@example.invalid> {} +0000\ndata 6\nlocal",1700010000+n).unwrap();
         if n == 0 || branches {
-            writeln!(input, "from refs/remotes/origin/main").unwrap()
+            writeln!(input, "from {base}").unwrap()
         }
         writeln!(input).unwrap();
     }
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn clone_large_negotiation_with_small_post_buffer() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    drop(Server::start(&store, None));
+    // Seed many distinct tips offline rather than timing a 1,500-ref push.
+    import(&store.join("az-site"), true, 1500, "refs/heads/main");
+    let app = Server::start(&store, None);
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    let response = app
+        .http
+        .post(format!("{url}/git-upload-pack"))
+        .bearer_auth("azforge-reader")
+        .body("0000")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.bytes().unwrap().is_empty());
+    git(
+        dir.path(),
+        "azforge-reader",
+        &["-c", "http.postBuffer=65536", "clone", &url, "clone"],
+        true,
+    );
+    assert_eq!(
+        git(
+            &dir.path().join("clone"),
+            "",
+            &["rev-parse", "origin/many-1499"],
+            true
+        ),
+        git(
+            &store.join("az-site"),
+            "",
+            &["rev-parse", "many-1499"],
+            true
+        )
+    );
 }
 
 #[test]
@@ -234,7 +479,7 @@ fn real_git_clone_many_heads() {
     let url = format!("{}/acme/site/_git/docs", app.git);
     git(root, "azforge-reader", &["clone", &url, "writer"], true);
     let work = root.join("writer");
-    import(&work, true);
+    import(&work, true, 60, "refs/remotes/origin/main");
     git(&work, "azforge-writer", &["push", "--all", "origin"], true);
     git(root, "azforge-reader", &["clone", &url, "fresh"], true);
     assert_eq!(
@@ -258,7 +503,7 @@ fn real_git_fetch_with_local_history() {
         git(root, "azforge-reader", &["clone", &url, who], true);
     }
     let local = root.join("reader");
-    import(&local, false);
+    import(&local, false, 60, "refs/remotes/origin/main");
     let remote = root.join("writer");
     git(
         &remote,
@@ -289,6 +534,25 @@ fn rejected_compression_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);
     let url = format!("{}/acme/site/_git/docs/git-upload-pack", app.git);
+    let member = |bytes: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    for (encoded, status) in [
+        (member(b"0000"), 200),
+        ([member(b"00"), member(b"00")].concat(), 400),
+    ] {
+        let response = app
+            .http
+            .post(&url)
+            .bearer_auth("azforge-reader")
+            .header("Content-Encoding", "gzip")
+            .body(encoded)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::copy(
         &mut std::io::repeat(0).take(8 * 1024 * 1024 + 1),
@@ -307,6 +571,123 @@ fn rejected_compression_is_bounded() {
             .unwrap();
         assert_eq!(response.status(), status);
     }
+}
+
+#[test]
+fn environment_precedence_and_blank_settings() {
+    let mut cmd = Server::command();
+    cmd.envs([
+        ("AZFORGE_PORT", "invalid"),
+        ("AZFORGE_ADMIN_PORT", "0"),
+        (
+            "AZFORGE_GITHUB_PUBLIC_URL",
+            "https://unused.example.invalid",
+        ),
+        ("AZFORGE_PUBLIC_URL", "https://shared.example.invalid"),
+        ("AZFORGE_AZURE_PUBLIC_URL", ""),
+        ("AZFORGE_SHUTDOWN_ON_STDIN_EOF", "true"),
+        ("AZFORGE_IN_MEMORY", "true"),
+        ("AZFORGE_DATA_DIR", ""),
+    ])
+    .args([
+        "--port",
+        "0",
+        "--github-public-url",
+        "https://override.example.invalid",
+    ]);
+    let app = Server::launch(cmd);
+    let token = app.token(json!({}));
+    assert_eq!(
+        app.get("/repos/octo/docs", &token, 200)["clone_url"],
+        "https://override.example.invalid/octo/docs.git"
+    );
+    assert_eq!(
+        app.get(
+            "/acme/site/_apis/git/repositories/docs?api-version=7.0",
+            "azforge-reader",
+            200
+        )["remoteUrl"],
+        "https://shared.example.invalid/acme/site/_git/docs"
+    );
+}
+
+#[test]
+fn blank_or_misspelled_identity_variables_are_named_and_rejected() {
+    for settings in [
+        vec![("azforge_azure_issuer", "private-marker")],
+        vec![
+            ("AZFORGE_AZURE_ISSUER", ""),
+            ("AZFORGE_AZURE_JWKS", ""),
+            ("AZFORGE_AZURE_MEMBER", ""),
+        ],
+        vec![
+            ("AZFORGE_AZ_ISSUER", "private-marker"),
+            ("AZFORGE_AZ_JWKS", "private-marker"),
+            ("AZFORGE_AZ_MEMBER", "private-marker"),
+        ],
+        vec![("AZFORGE_AZURE_ISSUR", "private-marker")],
+        vec![
+            ("AZFORGE_GITHUB_APP_PUBLIC_KEY", ""),
+            ("AZFORGE_GITHUB_APP_ISSUER", ""),
+        ],
+        vec![("AZFORGE_AZURE_AUDIENCE", "  ")],
+        vec![("AZFORGE_UNKNOWN", "")],
+    ] {
+        let result = Server::command()
+            .envs(settings.clone())
+            .args([
+                "--port",
+                "0",
+                "--admin-port",
+                "0",
+                "--shutdown-on-stdin-eof",
+            ])
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            settings.iter().any(|(name, _)| message.contains(name))
+                && !message.contains("private-marker")
+        );
+    }
+}
+
+#[test]
+fn environment_fails_closed_and_never_echoes_values() {
+    for name in [
+        "AZFORGE_AZURE_ISSUER",
+        "AZFORGE_AZURE_MEMBER",
+        "AZFORGE_AZURE_CA_FILE",
+        "AZFORGE_AZURE_JWKS",
+        "AZFORGE_GITHUB_APP_ISSUER",
+        "AZFORGE_GITHUB_APP_PUBLIC_KEY",
+        "AZFORGE_PORT",
+        "AZFORGE_AZURE_PUBLIC_URL",
+        "AZFORGE_TOKEN_TTL_SECONDS",
+    ] {
+        let result = Server::command()
+            .env(name, "private-marker")
+            .env("AZFORGE_SHUTDOWN_ON_STDIN_EOF", "true")
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{name}"
+        );
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-marker"));
+    }
+    let output = Server::command()
+        .env("AZFORGE_AZURE_MEMBER", "appid:private-marker:site:read")
+        .arg("--help")
+        .output()
+        .unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success()
+            && help.contains("AZFORGE_AZURE_MEMBER")
+            && !help.contains("private-marker")
+    );
 }
 
 #[test]
