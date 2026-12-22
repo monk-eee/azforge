@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import ssl
 import subprocess
+import sys
 
 HOSTS = ("api.github.com", "github.com", "dev.azure.com", "acme.visualstudio.com")
 LIMIT = 8 * 1024 * 1024
@@ -51,9 +52,31 @@ class Forward(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
 
-def main():
-    os.chdir("/proof")
+def certificate(hosts):
     os.umask(0o077)
+    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
+            "-subj", "/CN=Azforge disposable test CA", "-keyout", "ca.key", "-out", "ca.pem",
+            "-addext", "basicConstraints=critical,CA:TRUE")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-noenc", "-subj", "/CN=Azforge",
+            "-keyout", "server.key", "-out", "server.csr")
+    Path("extensions").write_text("extendedKeyUsage=serverAuth\nsubjectAltName="
+                                  + ",".join("DNS:" + host for host in hosts) + "\n")
+    openssl("x509", "-req", "-days", "1", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-in", "server.csr", "-extfile", "extensions", "-out", "server.pem")
+    Path("ca.key").unlink()
+    Path("ca.pem").chmod(0o644)
+
+
+def main():
+    if sys.argv[1:] == ["--issuer-certificate"]:
+        os.chdir("/issuer")
+        certificate(["identity"])
+        for path in ("server.key", "server.pem"):
+            os.chown(path, 65532, 65532)
+        Path("/trust/ca.pem").write_bytes(Path("ca.pem").read_bytes())
+        Path("/trust/ca.pem").chmod(0o644)
+        return
+    os.chdir("/proof")
     backends = {
         host: socket.gethostbyname("azforge-proof-azure" if host in ("dev.azure.com", "acme.visualstudio.com")
                                    else "azforge-proof-github")
@@ -61,17 +84,7 @@ def main():
     }
     if not all(ipaddress.ip_address(ip).is_private for ip in backends.values()):
         raise RuntimeError("expected a private Azforge backend")
-    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
-            "-subj", "/CN=Azforge disposable test CA", "-keyout", "ca.key", "-out", "ca.pem",
-            "-addext", "basicConstraints=critical,CA:TRUE")
-    openssl("req", "-new", "-newkey", "rsa:2048", "-noenc", "-subj", "/CN=Azforge",
-            "-keyout", "server.key", "-out", "server.csr")
-    Path("extensions").write_text("extendedKeyUsage=serverAuth\nsubjectAltName="
-                                  + ",".join("DNS:" + host for host in HOSTS) + "\n")
-    openssl("x509", "-req", "-days", "1", "-CA", "ca.pem", "-CAkey", "ca.key",
-            "-CAcreateserial", "-in", "server.csr", "-extfile", "extensions", "-out", "server.pem")
-    Path("ca.key").unlink()
-    Path("ca.pem").chmod(0o644)
+    certificate(HOSTS)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("server.pem", "server.key")
     Path("server.key").unlink()

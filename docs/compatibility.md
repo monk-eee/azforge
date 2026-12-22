@@ -129,15 +129,17 @@ upload larger than the 8 MiB request limit is not supported. It also checks
 `ghcr.io/monk-eee/azguard@sha256:1386df55cc521d7f61dc51cf80f2010c83031c32da76ade51e88726ae083f6b2`
 and prepare a trusted Linux amd64 client image with Python 3, Git, curl,
 OpenSSL 3, gh and coreutils. Use Podman with internal-network DNS. From the
-integrated checkout, set `CLIENT` to that local image and `IMAGE` to the
-unmodified `prebuilt` image. Run either mode:
+integrated checkout, set `CLIENT` to that local image, `IMAGE` to the
+unmodified `prebuilt` image and `DERIVED` to the [consumer image](../fstop/README.md#consumer-owned-signed-mode-image).
+Run the desired mode:
 
 ```sh
 uv run --offline --no-project scripts/issuer-proof.py --binary target/release/azforge --client-image "$CLIENT"
 uv run --offline --no-project scripts/issuer-proof.py --image "$IMAGE" --client-image "$CLIENT"
+uv run --offline --no-project scripts/issuer-proof.py --derived-image "$DERIVED" --client-image "$CLIENT"
 ```
 
-Both modes seed a disposable issuer with random synthetic client secrets.
+All modes seed a disposable issuer with random synthetic client secrets.
 The client calls `/{tenant}/oauth2/v2.0/token` with `client_credentials`
 and the Azure DevOps resource's `.default` scope. It requests
 `/defaultcollection/_apis//projects` on `acme.visualstudio.com` without
@@ -167,6 +169,12 @@ requires curl to reject the untrusted certificate before loading the
 ephemeral CA for curl, Git and gh. Both clone URLs come from discovery;
 there are no URL rewrites. GitHub uses a fixture App and an installation
 grant. This is not interactive Entra sign-in or an FSTOP-managed launch.
+
+`--derived-image` uses HTTPS for the issuer, a read-only public CA volume
+and the image's own settings. No runtime flags or environment overrides
+are supplied to Azforge. This mode tests the [late issuer cases](../fstop/README.md#startup-order)
+before starting the real issuer, checking its JWKS, restarting Azforge
+and exercising the same two-provider TLS and Git flow.
 
 ### Earlier two-instance DNS and TLS fixture
 
@@ -228,6 +236,7 @@ README bytes recovered through REST and fresh Git clones on both starts.
 | Azure Repos, fixture mode | Both project-list forms, repository discovery, writer Git, commits and items reads, and local preview passed with fixture labels. |
 | Azure Repos, signed mode | Linux amd64 `e5451ed`, Azguard 0.2.0, Git 2.39.5 and curl 7.88.1: project versions `1.0-preview.1`, `2.0-preview`, `4.1` and `7.0` passed. Empty-username Basic push, reader clone and REST recovered `ee0e0d193d5da67495e6182f28dab1a22d8f7362`; all seven denial checks passed. |
 | Stock image, environment only | With only `AZFORGE_AZURE_ISSUER`, `e5451ed` kept running; `d57a463` exited 2. With complete settings, one Linux amd64 `prebuilt` container from `d57a463` and packaging `95aaec4` passed all seven denials, the four project versions, private DNS, curl 7.88.1 exit 60 without the CA, and trusted `gh api repos/octo/docs` (gh 2.23.0, ID 101). Git 2.39.5 push, fresh clone and REST agreed on Azure `4e45eec31283b25c36b4f83af1a50ba3c8570a93` and GitHub `fa2d0acc596f1ada8f6ccfea5d7fad99226b8e9a`. This was a local debug binary packaged without command overrides, not a released image. |
+| Derived image | Same Linux base and clients, with the consumer Dockerfile's local `FROM` substituted for the unpublished digest. After the two expected startup failures, the same container recovered Azure `5cd435739dc02695dd09709196e2f1751f6395b2` and GitHub `b45aacc216fa22d66f411d197d16ba2a088785bc` via Git and REST. All seven denials passed. |
 | Browser handoff | Both `push` commands passed. The admin explorer file API returned the exact heading at the reported commit. This is not a browser test. |
 | Startup | On both starts, private health returned `status: ok`. Anonymous curl requests for both Smokey paths returned `401`, `application/json` and `message: Unauthorized`. This tests wire behavior, not Smokey execution or schema validation. |
 | Linux packaging | Podman 6.2.1, Linux amd64, product `0800195`: the prebuilt release smoke passed as `65534:65534`. With no external network and a read-only root, fresh clones recovered GitHub `e10b676bcbf1e45dd977b6d29b373f48b860e8a2` and Azure `50d3385784bcc0aa0916be00b5d88b9928887278` plus the pushed bytes after a named-volume restart. No arm64 result claimed. |

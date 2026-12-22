@@ -19,7 +19,9 @@ account, interactive sign-in or the Azure CLI.
 import argparse
 import base64
 from contextlib import ExitStack
+from datetime import datetime
 import errno
+from hashlib import sha256
 import io
 import ipaddress
 import json
@@ -39,7 +41,9 @@ ISSUER_IMAGE = "ghcr.io/monk-eee/azguard@sha256:1386df55cc521d7f61dc51cf80f2010c
 TENANT = "00000000-0000-4000-8000-000000000012"
 RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"
 OTHER = "00000000-0000-4000-8000-000000000099"
+ISSUER_URL = "https://identity:10050"
 AUTHORITY = f"http://127.0.0.1:10050/{TENANT}"
+SECURE_AUTHORITY = f"{ISSUER_URL}/{TENANT}"
 HOST = "acme.visualstudio.com"
 BASE = f"http://{HOST}:10070"
 COLLECTION = "/defaultcollection/_apis//"
@@ -93,65 +97,116 @@ def launch(args):
     def engine(*params, data=b""):
         return command(args.engine, *params, data=data)
 
+    startup = {}
     with ExitStack() as cleanup:
         engine("network", "create", "--internal", name)
         cleanup.callback(engine, "network", "rm", name)
         hosts = [HOST]
-        if args.image:
+        volumes = []
+        if args.image or args.derived_image:
             hosts.extend(["github.com", "api.github.com", "dev.azure.com",
                           "azforge-proof-github", "azforge-proof-azure"])
+        if args.derived_image:
+            hosts.append("identity")
+            for role, suffix in (("writer", "21"), ("reader", "22")):
+                clients[role] = ("00000000-0000-4000-8000-0000000000" + suffix, clients[role][1])
+            for folder in ("issuer", "trust"):
+                volume = name + "-" + folder + "-volume"
+                engine("volume", "create", volume)
+                cleanup.callback(engine, "volume", "rm", volume)
+                volumes.extend(["-v", f"{volume}:/{folder}"])
         aliases = [value for host in hosts for value in ("--network-alias", host)]
-        engine("create", "--pull=never", "--name", issuer, "--network", name,
-               *aliases, ISSUER_IMAGE, "serve", "--in-memory",
+        engine("run", "-d", "--pull=never", "--name", client, "--read-only",
+               "--network", name, *aliases, *volumes, "--tmpfs", "/proof:rw,exec,size=192m,mode=1777",
+               args.client_image, "sleep", "infinity")
+        cleanup.callback(engine, "rm", "-f", "-t", "1", client)
+        engine("cp", str(Path(__file__).resolve()), client + ":/proof/check.py")
+        if not args.binary:
+            for script in ("proof.py", "tls-fixture.py"):
+                engine("cp", str(Path(__file__).resolve().with_name(script)), client + ":/proof/")
+        network = "container:" + client
+        cert, mount = [], []
+        if args.derived_image:
+            cert = ["--bind", "0.0.0.0", "--public-url", ISSUER_URL, "--tls-cert", "/issuer/server.pem",
+                    "--tls-key", "/issuer/server.key"]
+            mount = ["-v", name + "-issuer-volume:/issuer:ro"]
+            startup = late_issuer(engine, cleanup, client, args.derived_image, name + "-trust-volume")
+        engine("create", "--pull=never", "--name", issuer, "--network", network,
+               *mount, ISSUER_IMAGE, "serve", "--in-memory", *cert,
                "--port", "10050", "--admin-port", "10051", "--seed", "/fixture.toml")
         cleanup.callback(engine, "rm", "-f", "-t", "1", issuer)
         engine("cp", "-", issuer + ":/", data=seed(clients))
         engine("start", issuer)
-        engine("run", "-d", "--pull=never", "--name", client, "--read-only",
-               "--network", "container:" + issuer, "--tmpfs", "/proof:rw,exec,size=192m,mode=1777",
-               args.client_image, "sleep", "infinity")
-        cleanup.callback(engine, "rm", "-f", "-t", "1", client)
-        engine("cp", str(Path(__file__).resolve()), client + ":/proof/check.py")
-        if args.image:
-            for script in ("proof.py", "tls-fixture.py"):
-                engine("cp", str(Path(__file__).resolve().with_name(script)), client + ":/proof/")
-            stock(engine, cleanup, issuer, client, clients, args.image)
-        else:
+        if args.binary:
             engine("cp", str(args.binary.resolve(strict=True)), client + ":/proof/azforge")
             engine("exec", client, "chmod", "755", "/proof/azforge")
-        mode = "--inside-tls" if args.image else "--inside"
+            mode = "--inside"
+        else:
+            if args.image:
+                startup = stock(engine, cleanup, client, clients, args.image)
+                mode = "--inside-tls"
+            else:
+                curl = ("exec", client, "curl", "-q", "--noproxy", "*", "--retry", "5", "--retry-connrefused",
+                        "--max-time", "3", "--cacert", "/trust/ca.pem", "-fsS")
+                metadata = engine(*curl, SECURE_AUTHORITY + "/v2.0/.well-known/openid-configuration")
+                startup["discovery_sha256"] = sha256(metadata).hexdigest()
+                require(json.loads(engine(*curl, SECURE_AUTHORITY + "/discovery/v2.0/keys"))["keys"],
+                        "issuer has no usable keys")
+                engine("start", client + "-forge")
+                mode = "--inside-derived"
+            engine("exec", client, "curl", "-q", "--noproxy", "*", "--retry", "5", "--retry-connrefused",
+                   "--max-time", "3", "-fsS", "http://127.0.0.1:10071/health")
+            engine("exec", "-d", client, "python3", "/proof/tls-fixture.py")
         report = engine("exec", "-i", "--user", "65534:65534", client, "python3", "/proof/check.py", mode,
                         data=json.dumps(clients).encode())
-    print(json.dumps(json.loads(report)))
+    print(json.dumps(dict(json.loads(report), **startup)))
 
 
-def stock(engine, cleanup, issuer, client, clients, image):
-    missing = issuer + "-incomplete"
+def refusal(engine, service, code):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        state = json.loads(engine("inspect", "--format", "{{json .State}}", service))
+        if not state["Running"]:
+            require(state["ExitCode"] == code, f"expected startup exit {code}, got {state['ExitCode']}")
+            elapsed = datetime.fromisoformat(state["FinishedAt"]) - datetime.fromisoformat(state["StartedAt"])
+            return {"exit": code, "seconds": round(elapsed.total_seconds(), 3)}
+        time.sleep(0.2)
+    raise RuntimeError("expected startup refusal; service stayed up")
+
+
+def late_issuer(engine, cleanup, client, image, trust):
+    service = client + "-forge"
+    engine("run", "-d", "--pull=never", "--name", service, "--network", "container:" + client,
+           "-v", trust + ":/trust:ro", image)
+    cleanup.callback(engine, "rm", "-f", "-t", "1", service)
+    absent = refusal(engine, service, 1)
+    engine("exec", client, "python3", "/proof/tls-fixture.py", "--issuer-certificate")
+    engine("start", service)
+    return {"missing_ca": absent, "issuer_down": refusal(engine, service, 1)}
+
+
+def stock(engine, cleanup, client, clients, image):
+    missing = client + "-incomplete"
     origin = "AZFORGE_AZURE_ISSUER=" + AUTHORITY + "/v2.0"
     engine("run", "-d", "--name", missing, "--pull=never", "--network", "none", "-e", origin, image)
     cleanup.callback(engine, "rm", "-f", "-t", "1", missing)
-    for _ in range(30):
-        state = json.loads(engine("inspect", "--format", "{{json .State}}", missing))
-        if not state["Running"]:
-            break
-        time.sleep(0.2)
-    require(state["ExitCode"] == 2 and not state["Running"], "incomplete configuration did not exit 2")
-    service = issuer + "-forge"
+    incomplete = refusal(engine, missing, 2)
+    service = client + "-forge"
     members = f"appid:{clients['writer'][0]}:site:contribute,oid:{clients['reader'][0]}:site:read"
-    engine("run", "-d", "--pull=never", "--name", service, "--network", "container:" + issuer,
+    engine("run", "-d", "--pull=never", "--name", service, "--network", "container:" + client,
            "-e", origin, "-e", "AZFORGE_AZURE_JWKS=" + AUTHORITY + "/discovery/v2.0/keys",
            "-e", "AZFORGE_AZURE_MEMBER=" + members, "-e", "AZFORGE_GITHUB_PUBLIC_URL=" + GITHUB,
            "-e", "AZFORGE_AZURE_PUBLIC_URL=" + AZURE, image)
     cleanup.callback(engine, "rm", "-f", "-t", "1", service)
-    engine("exec", client, "curl", "-q", "--noproxy", "*", "--retry", "5", "--retry-connrefused",
-           "--max-time", "3", "-fsS", "http://127.0.0.1:10071/health")
-    engine("exec", "-d", client, "python3", "/proof/tls-fixture.py")
+    return {"incomplete": incomplete}
 
 
 def http(url, *, token=None, form=None, status=200):
     args = ["curl", "-q", "--noproxy", "*", "--path-as-is", "--silent",
             "--max-time", "10", "--max-filesize", "1048576", "--write-out", "%{http_code}"]
     data = b""
+    if url.startswith(ISSUER_URL + "/"):
+        args += ["--cacert", "/trust/ca.pem"]
     if form:
         args += ["--data-binary", "@-"]
         data = urlencode(form).encode()
@@ -163,10 +218,10 @@ def http(url, *, token=None, form=None, status=200):
     return json.loads(raw[:-3]) if status == 200 else None
 
 
-def exercise(clients, base=BASE, clone_base=BASE):
+def exercise(clients, base=BASE, clone_base=BASE, authority=AUTHORITY):
     def issue(role, resource=RESOURCE):
         app, secret = clients[role]
-        response = http(AUTHORITY + "/oauth2/v2.0/token", form={
+        response = http(authority + "/oauth2/v2.0/token", form={
             "client_id": app, "client_secret": secret, "grant_type": "client_credentials",
             "scope": resource + "/.default",
         })
@@ -214,7 +269,7 @@ def exercise(clients, base=BASE, clone_base=BASE):
             "git": command("git", "--version").decode().strip(), "denials": 7}
 
 
-def tls(clients):
+def tls(clients, authority):
     from proof import credentials, git_client, verify_api
 
     ips = {socket.gethostbyname(host) for host in
@@ -225,7 +280,7 @@ def tls(clients):
     require(probe.returncode == 60, "untrusted CA not rejected")
     ca = "/proof/ca.pem"
     os.environ.update(CURL_CA_BUNDLE=ca, GIT_SSL_CAINFO=ca, SSL_CERT_FILE=ca, GIT_TERMINAL_PROMPT="0")
-    result = exercise(clients, "https://" + HOST, AZURE)
+    result = exercise(clients, "https://" + HOST, AZURE, authority)
     remote, grant = credentials(os.environ, API, "github", "azforge-app", clone_base=GITHUB)
     gh = command("gh", "api", "repos/octo/docs", env=dict(os.environ, GH_TOKEN=grant,
                  GH_NO_UPDATE_NOTIFIER="1", GH_PROMPT_DISABLED="1"))
@@ -242,7 +297,7 @@ def tls(clients):
     require(git("-C", "fresh", "rev-parse", "HEAD").decode().strip() == sha
             and Path("fresh/README.md").read_bytes() == content, "GitHub fresh clone mismatch")
     verify_api(os.environ, API, "github", grant, sha, content)
-    return dict(result, github=sha, incomplete_exit=2)
+    return dict(result, github=sha)
 
 
 def inside():
@@ -254,11 +309,12 @@ def inside():
         require(probe.connect_ex(("192.0.2.1", 443)) == errno.ENETUNREACH, "egress not isolated")
     require(ipaddress.ip_address(socket.gethostbyname(HOST)).is_private, "non-private Git DNS")
     clients = json.load(sys.stdin)
-    discovery = http(AUTHORITY + "/v2.0/.well-known/openid-configuration")
+    authority = SECURE_AUTHORITY if sys.argv[1] == "--inside-derived" else AUTHORITY
+    discovery = http(authority + "/v2.0/.well-known/openid-configuration")
     jwks = discovery["jwks_uri"]
-    require(jwks == AUTHORITY + "/discovery/v2.0/keys", "unexpected JWKS endpoint")
-    if sys.argv[1] == "--inside-tls":
-        print(json.dumps(tls(clients)))
+    require(jwks == authority + "/discovery/v2.0/keys", "unexpected JWKS endpoint")
+    if sys.argv[1] != "--inside":
+        print(json.dumps(tls(clients, authority)))
         return
     args = ["./azforge", "serve", "--data-dir", "/proof/data", "--bind", "0.0.0.0", "--public-url", BASE,
             "--shutdown-on-stdin-eof", "--azure-issuer", discovery["issuer"], "--azure-jwks", jwks,
@@ -281,7 +337,7 @@ def inside():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["--inside"], ["--inside-tls"]):
+    if sys.argv[1:] in (["--inside"], ["--inside-tls"], ["--inside-derived"]):
         try:
             inside()
         except RuntimeError as exc:
@@ -291,6 +347,7 @@ if __name__ == "__main__":
         source = parser.add_mutually_exclusive_group(required=True)
         source.add_argument("--binary", type=Path, help="Linux amd64 Azforge binary")
         source.add_argument("--image", help="stock prebuilt image; also needs gh and OpenSSL in client")
+        source.add_argument("--derived-image", help="consumer image from fstop/README.md with a mounted CA")
         parser.add_argument("--client-image", required=True, help="local Linux Python + Git + curl image")
         parser.add_argument("--engine", default="podman")
         launch(parser.parse_args())
