@@ -67,9 +67,25 @@ def request(env, url, token, body=None):
     return json.loads(raw[:-3])
 
 
-def credentials(env, base, provider):
+@contextmanager
+def signed_app(env):
+    # Azforge requires a regular SPKI file. Never put it inside a checkout.
+    directory = Path.cwd().resolve()
+    if any((path / ".git").exists() for path in (directory, *directory.parents)):
+        raise RuntimeError("run --signed-app from a private directory outside any checkout")
+    public = directory / f"azforge-{uuid.uuid4().hex}.pem"
+    signer = Path(__file__).with_name("sign-app.cjs")
+    try:
+        jwt = run(["node", "-", public.name], env, data=signer.read_bytes()).decode()
+        if not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", jwt, flags=re.ASCII):
+            raise RuntimeError("invalid signer response")
+        yield public, jwt
+    finally:
+        public.unlink(missing_ok=True)
+
+
+def credentials(env, base, provider, app):
     if provider == "github":
-        app = "azforge-app"
         installation = request(env, base + "/repos/octo/docs/installation", app)
         if installation["id"] != 42:
             raise RuntimeError("unexpected installation")
@@ -160,9 +176,9 @@ def git_client(env, token, checkout):
     return git
 
 
-def read_back(root, env, base, receipt, phase):
+def read_back(root, env, base, receipt, phase, app):
     provider, commit, marker = receipt["provider"], receipt["commit"], receipt["marker"]
-    remote, token = credentials(env, base, provider)
+    remote, token = credentials(env, base, provider, app)
     content = f"# {marker}\n".encode()
     verify_api(env, base, provider, token, commit, content)
     fresh = root / f"{provider}-{phase}"
@@ -179,8 +195,8 @@ def read_back(root, env, base, receipt, phase):
     receipt[phase] = {"commit": selected, "readme_sha256": sha256(checked_out).hexdigest()}
 
 
-def exercise(root, env, base, provider, *, verify=False):
-    remote, token = credentials(env, base, provider)
+def exercise(root, env, base, provider, *, verify=False, app="azforge-app"):
+    remote, token = credentials(env, base, provider, app)
     checkout = root / provider
     git = git_client(env, token, checkout)
     git("clone", "--branch", "main", remote, str(checkout), cwd=root)
@@ -203,7 +219,7 @@ def exercise(root, env, base, provider, *, verify=False):
         git("fetch", "origin", "main", cwd=observer)
         if git("rev-parse", "FETCH_HEAD", cwd=observer).decode().strip() != commit:
             raise RuntimeError("observer did not fetch the pushed commit")
-        read_back(root, env, base, receipt, "initial")
+        read_back(root, env, base, receipt, "initial", app)
     return receipt
 
 
@@ -227,17 +243,20 @@ def challenges(env, base):
 
 
 @contextmanager
-def serve(root, env, binary):
+def serve(root, env, binary, public=None):
     args = [
         binary, "serve", "--port", "0", "--admin-port", "0",
         "--data-dir", root / "data", "--shutdown-on-stdin-eof",
     ]
+    if public is not None:
+        args.extend(["--github-app-public-key", public, "--github-app-issuer", "12345"])
     log = root / "startup"
     with log.open("wb") as output, subprocess.Popen(
         args, env=env, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL
     ) as process:
         try:
-            deadline = monotonic() + 30
+            # Seeding all four repositories spawns several native Git processes.
+            deadline = monotonic() + 90
             while monotonic() < deadline:
                 if process.poll() is not None:
                     raise RuntimeError("Azforge exited during startup")
@@ -258,11 +277,19 @@ def serve(root, env, binary):
             ], env)
             if json.loads(health)["status"] != "ok":
                 raise RuntimeError("unexpected admin health response")
+            if public is not None:
+                status = run([
+                    "curl", "-q", "--noproxy", "*", "--silent", "--max-time", "3",
+                    "--header", "@-", "--output", os.devnull, "--write-out", "%{http_code}",
+                    endpoints["git"] + "/repos/octo/docs/installation",
+                ], env, data=b"Authorization: Bearer azforge-app\n")
+                if status != b"401":
+                    raise RuntimeError("signed App mode did not reject the fixture label")
             yield endpoints["git"]
         finally:
             process.stdin.close()
             try:
-                process.wait(timeout=5)
+                process.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 process.kill()
                 raise RuntimeError("Azforge did not shut down") from None
@@ -270,7 +297,7 @@ def serve(root, env, binary):
                 raise RuntimeError("Azforge exited unsuccessfully")
 
 
-def verify(root, env, binary):
+def verify(root, env, binary, public=None, app="azforge-app"):
     with binary.open("rb") as source:
         digest = file_digest(source, "sha256").hexdigest()
     versions = {
@@ -279,15 +306,18 @@ def verify(root, env, binary):
             ("azforge", binary), ("git", "git"), ("curl", "curl"), ("pandoc", "pandoc")
         )
     }
-    with serve(root, env, binary) as base:
+    if public is not None:
+        versions["node"] = run(["node", "--version"], env).decode().strip()
+    with serve(root, env, binary, public) as base:
         probes = {"initial": challenges(env, base)}
-        results = [exercise(root, env, base, p, verify=True) for p in ("github", "azure")]
-    with serve(root, env, binary) as base:
+        results = [exercise(root, env, base, p, verify=True, app=app) for p in ("github", "azure")]
+    with serve(root, env, binary, public) as base:
         probes["restart"] = challenges(env, base)
         for receipt in results:
-            read_back(root, env, base, receipt, "restart")
+            read_back(root, env, base, receipt, "restart", app)
     return {
         "schema": "azforge.proof.v2",
+        **({"github_app": "synthetic-rs256"} if public is not None else {}),
         "binary_sha256": digest,
         "versions": versions,
         "anonymous_challenges": probes,
@@ -308,6 +338,7 @@ def main():
     commands = parser.add_subparsers(required=True, dest="command")
     proof = commands.add_parser("verify", help="start a disposable fixture and verify both providers")
     proof.add_argument("--binary", type=Path, required=True)
+    proof.add_argument("--signed-app", action="store_true", help="use an ephemeral RSA App via Node")
     push = commands.add_parser("push", help="update README.md on a running synthetic fixture")
     push.add_argument("--port", type=int, default=10070)
     push.add_argument("--provider", choices=("github", "azure"), required=True)
@@ -318,7 +349,10 @@ def main():
     root.mkdir(parents=True, mode=0o700)
     try:
         env = isolated_env(root)
-        if args.command == "verify":
+        if args.command == "verify" and args.signed_app:
+            with signed_app(env) as (public, jwt):
+                result = verify(root, env, args.binary.resolve(strict=True), public, jwt)
+        elif args.command == "verify":
             result = verify(root, env, args.binary.resolve(strict=True))
         else:
             result = exercise(root, env, f"http://127.0.0.1:{args.port}", args.provider)

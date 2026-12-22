@@ -41,6 +41,32 @@ discarding the fixture, success prints an `azforge.proof.v2` JSON receipt
 with `initial` and `restart` observations. Failures exit nonzero.
 Commit IDs, markers and hashes intentionally change between runs.
 
+### Opt-in signed synthetic App
+
+Default `verify` and browser `push` still use the fixture label. To test
+[signed App requests](clients.md#signed-app-requests), use Node.js 22+ and
+run **from a private working directory outside any Git checkout**, supplying
+the absolute paths of the proof script and executable:
+
+```sh
+uv run --offline --no-project python "$AZFORGE_SOURCE/scripts/proof.py" verify --binary "$AZFORGE_BINARY" --signed-app
+```
+
+The [Node helper](../scripts/sign-app.cjs) uses `node:crypto` to generate a
+one-run 2048-bit RSA pair and sign a ten-minute RS256 App JWT. The private
+key stays in the signer process. Azforge requires a regular public SPKI file;
+the proof creates it exclusively in the external working directory and removes
+it on exit. The JWT passes through a captured pipe and curl stdin, never
+command arguments, Git or receipts. No user keys or login are required.
+
+Both service starts receive the same synthetic public key and issuer. The
+proof checks that the default App label is rejected, uses the JWT for
+installation lookup and issuance, and uses only installation grants for Git
+and repository reads. It obtains a new grant after restart. Azure Repos runs
+unchanged in both modes. Signed receipts add `github_app: synthetic-rs256`
+and the Node version. This is a test signer, not an unchanged downstream
+application, private DNS binding, TLS test or upstream GitHub validation.
+
 ### Reusable browser update
 
 Launch `azforge serve --port 10070 --admin-port 10071`. For host discovery,
@@ -83,20 +109,27 @@ staging gates.
 
 Windows, unreleased Azforge `0.1.0` debug executable, Git
 `2.56.1.windows.2`, curl `8.21.0`, Pandoc `3.15`, Python `3.14.11`.
+Signed mode also used Node `v26.13.0`.
 Binary SHA-256:
-`99e3a9abf1a20755029027013a8ddf93dd99126a0db1d3b29d28f142c56c2cc3`.
-The `azforge.proof.v2` run passed. REST and fresh clones agreed on both
-commits and exact README bytes before and after a clean service restart.
+`c50b87d41c6e8906ae0ab1c46108db9686b6b83d85173c3e4f29256464b250f5`.
+The `azforge.proof.v2` receipts below record the pushed commit and exact
+README bytes recovered through REST and fresh Git clones on both starts.
 
-| Observation | GitHub | Azure Repos |
+| Signed App mode | GitHub | Azure Repos |
 | --- | --- | --- |
-| Pushed and recovered commit | `9e5e3f9b0828ebfebe8229851c611029a3733eef` | `996366533a4578d2fc9d82301d273c27575977a8` |
-| README SHA-256, both starts | `62a0debe0a267c5acc477dba0bc994833f5956c2447b0e647af2dac6bda2b963` | `6d1d9bbb8cd4b270ad2fd4c608a8acb93722f304a3564e29b125a6ec0f31ac23` |
-| Initial preview HTML SHA-256 | `08374cb22a8cd81ca240d8ea3a0d0fb0ace117b604dcdafb2f54a9da336267c8` | `741143244c26582887dadb74a120042652aa8e90690244f30741fa7439d7f9fd` |
+| Pushed and recovered commit | `69a40ea073f242b6e92c6fae815a05263fc5dc66` | `81a666ae0cd14243b7d80e658ba6b1e8e90eabcc` |
+| README SHA-256, both starts | `20ec0ab5c0469561a8884faf01e84b774286d6e45997bbab04257d283d7ca3a0` | `66ca1c0482c3240d650284a1cf93a745fa1bb4507fcca598368d575a091e7510` |
+| Initial preview HTML SHA-256 | `d2496074c6ba1a63c11e7f57cdab4f806ba83346bb6299f14b4f37cb10012e7c` | `544254bc9f33923d1a7698e777b1ce494e5dca18801588f4a87d4b6f0fe85499` |
+
+| Default mode | GitHub | Azure Repos |
+| --- | --- | --- |
+| Pushed and recovered commit | `a1f50c29e0d7a44ba6f713ea650c41913ff6ff4e` | `e0435dce36f14327f2b80e302793dc92124eb1b7` |
+| README SHA-256, both starts | `b6576d0becfd22119a59f004b16995fe4c2ccc1644b5bc47afc54d43012a57fb` | `6f05fb212c243f12b9d814aaa5e524ce1c70f655112bb48d4ab067da4bd01cbb` |
+| Initial preview HTML SHA-256 | `57ed3472450efc8069a4cca990a451be48f986905b4da0cf5b8fe0c7d886590b` | `05cf452bdb2a4d374d2b21725fa6fa1aafd6e362e15dad2ed67db5cf3a0c5d37` |
 
 | Check | Evidence and limit |
 | --- | --- |
-| GitHub | Installation lookup, scoped `contents:write` issuance, discovered clone URL, commit and contents reads, Git and local preview passed. This uses the built-in synthetic App fixture, not upstream App authentication. |
+| GitHub | Installation lookup, scoped `contents:write` issuance, discovered clone URL, commit and contents reads, Git and local preview passed. Signed mode rejected the default fixture label on both starts and accepted the synthetic RS256 App JWT. |
 | Azure Repos | Both project-list forms, repository discovery, writer Git, commits and items reads, and local preview passed. No Entra sign-in. |
 | Browser handoff | Both `push` commands passed. The admin explorer file API returned the exact heading at the reported commit. This is not a browser test. |
 | Startup | On both starts, private health returned `status: ok`. Anonymous curl requests for both Smokey paths returned `401`, `application/json` and `message: Unauthorized`. This tests wire behavior, not Smokey execution or schema validation. |
