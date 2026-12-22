@@ -18,9 +18,8 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     let publication = req
         .extensions()
         .get::<transport::Publication>()
-        .cloned()
-        .ok_or(S::INTERNAL_SERVER_ERROR)?;
-    publication.reset();
+        .inspect(|state| state.reset())
+        .cloned();
     if req.method() == Method::GET && req.uri().path() == "/readyz" {
         return Ok(S::OK.into_response());
     }
@@ -51,7 +50,11 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
             _ => return Err(S::NOT_FOUND),
         };
         auth::authorize(app, repo, &token, write).await?;
-        let input = transport::git_body(&parts.headers, body, publication)?;
+        let input = transport::git_body(
+            &parts.headers,
+            body,
+            publication.ok_or(S::INTERNAL_SERVER_ERROR)?,
+        )?;
         let v2 = !write
             && parts
                 .headers
