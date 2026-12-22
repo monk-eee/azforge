@@ -67,7 +67,12 @@ pub struct Import {
 }
 
 impl Import {
-    pub fn load(self, path: Option<&Path>, root: &Path) -> io::Result<Vec<Definition>> {
+    pub fn load(
+        self,
+        path: Option<&Path>,
+        root: &Path,
+        tls: &crate::tls::Options,
+    ) -> io::Result<Vec<Definition>> {
         let rows = if let Some(target) = self.import {
             let parts = target.split('/').collect::<Vec<_>>();
             let (org, project, repo) = match parts.as_slice() {
@@ -132,6 +137,7 @@ impl Import {
             {
                 input
                     .check(root)
+                    .and_then(|()| tls.check_source(input))
                     .map_err(|e| io::Error::other(format!("{}: {e}", def.route)))?;
             }
         }

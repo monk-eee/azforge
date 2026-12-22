@@ -13,7 +13,8 @@ identities. Restrict its network and grant only the access needed.
 Use an unprivileged process, current Git, an empty dedicated directory
 and a disk quota. Don't mount a developer checkout or import a bare
 repository. Keep both listeners on loopback unless the data port is inside
-an isolated network. For HTTPS terminate TLS at a trusted private proxy.
+an isolated network. For [HTTPS](docs/clients.md#https), share only the
+public trust certificate with test clients, never the data directory.
 Never disable certificate verification or expose administration.
 
 ## Reporting

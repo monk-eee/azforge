@@ -82,7 +82,13 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         return Ok(S::OK.into_response());
     }
     let (parts, body) = req.into_parts();
-    let canonical = crate::azure::canonical_path(app, parts.uri.path(), &parts.headers)?;
+    let tls = parts.extensions.get::<transport::TlsName>();
+    let host = if tls.is_some() || crate::azure::route(parts.uri.path()) {
+        crate::azure::host(&parts.headers)?
+    } else {
+        String::new()
+    };
+    let canonical = crate::azure::canonical_path(app, parts.uri.path(), &host)?;
     // Octokit.NET treats a custom API host as GitHub Enterprise. Keep the
     // alias strictly on repository REST routes, never on Git or Azure URLs.
     let (prefix, path) = match canonical.strip_prefix("/api/v3") {
@@ -90,6 +96,13 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         _ => ("", canonical.as_ref()),
     };
     let git_request = crate::catalog::git_request(&app.repos, path)?;
+    if let Some(name) = tls {
+        let azure = git_request.map_or_else(
+            || crate::azure::route(path),
+            |(repo, _)| repo.project.is_some(),
+        );
+        crate::tls::check_host(app, name, &host, azure)?;
+    }
     let repository = path.strip_prefix("/repos/").and_then(|s| {
         let (owner, rest) = s.split_once('/')?;
         let (name, op) = rest.split_once('/').unwrap_or((rest, ""));

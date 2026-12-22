@@ -122,13 +122,13 @@ Admin `GET /health` returns 200 when ready. A container startup probe may
 use data `GET /readyz` without credentials (200, empty body); this does
 not expose admin health details or grant repository access. For isolated containers only,
 `--bind 0.0.0.0` exposes the data listener; admin stays loopback.
-Terminate TLS at an isolated trusted proxy; retain client certificate checks.
-Set `--public-url https://git.example.invalid:8443` to advertise its HTTP(S)
+Set `--public-url https://git.example.invalid:8443` to advertise a different HTTP(S)
 origin in GitHub `clone_url` and Azure `remoteUrl` (no credentials, path,
 query or fragment). Override just one provider or both with
 `--github-public-url` and `--azure-public-url`. Each falls back to
 `--public-url`, then the local Git endpoint. Startup, discovery and
-explorer URLs remain local. Set `--github-api-public-url` (or
+explorer URLs remain local. Both providers still accept requests at the
+listener's own address if you override just one provider. Set `--github-api-public-url` (or
 `AZFORGE_GITHUB_API_PUBLIC_URL`) for a separate REST origin. It defaults
 to the GitHub clone origin and is used for REST links, not `clone_url`
 or `html_url`.
@@ -159,10 +159,56 @@ for a file in a large repository is slower. Other pages share that count for the
 path and filters. Each repository retains up to 1,024 counts and small pages
 combined, enough for a 500-file build within a 2 MiB log-text budget.
 Larger pages aren't cached. Plain pages have separate workers from filtered
-walks. On commit lists a TCP close or reset cancels the request even before
-Git writes a row; another waiter can restart an unfinished walk. Keep the
-write side open until the response arrives. Git transfers still support
+walks. On commit lists a TLS `close_notify`, TCP close or reset cancels the
+request even before Git writes a row; another waiter can restart an unfinished
+walk. Keep the write side open until the response arrives. Git transfers still support
 half-close. Unread pipelined requests can delay detection of a disconnect.
+
+## HTTPS
+
+HTTP is the default. Enabling HTTPS replaces HTTP for both Git and REST
+on the data port. The same instance can't serve both schemes at once.
+
+```sh
+azforge serve --data-dir data --tls-generate --tls-export trust.pem \
+  --tls-host github.com --tls-host api.github.com \
+  --tls-host dev.azure.com --tls-host acme.visualstudio.com
+```
+
+Use private DNS on an isolated network only. `localhost`, `127.0.0.1`
+and `::1` are included. Admin stays on plain HTTP loopback. The advertised
+addresses use HTTPS unless you override them. To supply a PEM chain and
+key instead, replace the TLS flags with `--tls-cert chain.pem --tls-key key.pem`
+(private key mode `0600` on Unix). Keep keys outside all import sources.
+
+Mount **only** `trust.pem` read-only in clients, e.g. set `GIT_SSL_CAINFO`
+to its mounted path. The export parent must exist; a different file is
+never overwritten. Without `--tls-export`, startup JSON reports `trust`
+inside the data directory (`azforge-ca.pem` or `azforge-leaf.pem`).
+Keep `--data-dir` to reuse trust across restarts.
+
+On HTTPS, `github.com` and `api.github.com` serve GitHub only.
+`dev.azure.com` and `<org>.visualstudio.com` serve Azure only; the
+legacy name must match the organization. Distinct advertised hosts follow
+their provider. A shared origin can serve both by path. DNS names in TLS
+and HTTP `Host` must agree. These checks do not replace authentication.
+
+If revocation checks require a reachable CRL or OCSP service for a local CA,
+add `--tls-self-signed` and trust the server certificate directly instead.
+Windows Git and curl with Schannel rejected the local CA but accepted
+the directly trusted certificate with revocation checks still enabled.
+Keep verification enabled; changing this certificate's names needs a new
+data directory and fresh export.
+
+The private `local-ca.pem` or `local-leaf.pem` bundle lives in the
+data directory, never in the separate export directory. On Unix the
+bundle is owner-only (`0600`); on Windows it inherits the directory ACL.
+Use a private directory restricted to the service account. Never mount it
+in clients. CA mode reuses its CA but issues a new server certificate on
+startup for the requested names, valid for at most 30 days. Direct trust
+reuses the same leaf. Both persisted identities last 3,650 days and an
+expired or invalid bundle stops startup. Rotate trust explicitly; no
+automatic renewal runs while serving.
 
 ## Environment-only containers
 
@@ -171,7 +217,7 @@ flag in uppercase with hyphens changed to underscores. For example,
 `--admin-port` uses `AZFORGE_ADMIN_PORT` and `--data-dir` (also spelled
 `--location`) uses `AZFORGE_DATA_DIR` with `AZFORGE_LOCATION` as a
 fallback. `azforge serve --help` lists the
-names. Blank identity settings and unknown or incorrectly capitalized
+names. Blank identity or TLS settings and unknown or incorrectly capitalized
 `AZFORGE_` names stop startup. Other blank settings are ignored.
 A command-line flag overrides the
 corresponding environment setting, including the entire list for a
@@ -180,17 +226,21 @@ entries with commas, without spaces. Use `true` or `false` for switches.
 The same validation, conflicts and required groups apply to both sources.
 The server does not pass `AZFORGE_*` settings to Git subprocesses.
 
-Example for a locally built image with a `serve` start command. The
-synthetic issuer and two TLS proxies must already be reachable on the
-isolated network, with the test CA mounted read-only. The two advertised
-names must route to this same instance, not to external hosts:
+Example for a locally built image with a `serve` start command. Start
+the synthetic issuer on the isolated network first. Mount its CA read-only
+and give UID 65534 write access to an empty `public` directory. Clients
+on that network trust the exported `public/azforge.pem` read-only:
 
 ```sh
 docker run --rm --network isolated-fixtures -p 127.0.0.1:10070:10070 \
+  --network-alias github.example.invalid --network-alias azure.example.invalid \
   -v "$PWD/test-ca.pem:/certs/test-ca.pem:ro" \
+  -v "$PWD/public:/public" \
   -e AZFORGE_BIND=0.0.0.0 -e AZFORGE_PORT=10070 \
-  -e AZFORGE_GITHUB_PUBLIC_URL=https://github.example.invalid \
-  -e AZFORGE_AZURE_PUBLIC_URL=https://azure.example.invalid \
+  -e AZFORGE_TLS_GENERATE=true -e AZFORGE_TLS_EXPORT=/public/azforge.pem \
+  -e AZFORGE_TLS_HOST=github.example.invalid,azure.example.invalid \
+  -e AZFORGE_GITHUB_PUBLIC_URL=https://github.example.invalid:10070 \
+  -e AZFORGE_AZURE_PUBLIC_URL=https://azure.example.invalid:10070 \
   -e AZFORGE_AZURE_ISSUER=https://issuer.example.invalid \
   -e AZFORGE_AZURE_JWKS=https://issuer.example.invalid/keys \
   -e AZFORGE_AZURE_CA_FILE=/certs/test-ca.pem \

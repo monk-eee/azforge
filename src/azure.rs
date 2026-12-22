@@ -21,18 +21,7 @@ fn marker(part: &str) -> bool {
     part.eq_ignore_ascii_case("_git") || part.eq_ignore_ascii_case("_apis")
 }
 
-pub fn canonical_path<'a>(
-    app: &Forge,
-    path: &'a str,
-    headers: &HeaderMap,
-) -> Result<std::borrow::Cow<'a, str>, S> {
-    if !route(path) {
-        return Ok(path.into());
-    }
-    let (first, tail) = path
-        .trim_start_matches('/')
-        .split_once('/')
-        .ok_or(S::NOT_FOUND)?;
+pub fn host(headers: &HeaderMap) -> Result<String, S> {
     let mut hosts = headers.get_all("host").iter();
     let authority = hosts
         .next()
@@ -43,6 +32,21 @@ pub fn canonical_path<'a>(
     if hosts.next().is_some() || authority.as_str().contains('@') {
         return Err(S::FORBIDDEN);
     }
+    Ok(host)
+}
+
+pub fn canonical_path<'a>(
+    app: &Forge,
+    path: &'a str,
+    host: &str,
+) -> Result<std::borrow::Cow<'a, str>, S> {
+    if !route(path) {
+        return Ok(path.into());
+    }
+    let (first, tail) = path
+        .trim_start_matches('/')
+        .split_once('/')
+        .ok_or(S::NOT_FOUND)?;
     let directory = &app.repos.directory;
     let legacy = host
         .strip_suffix(".visualstudio.com")

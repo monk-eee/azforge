@@ -1,4 +1,9 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_compression::tokio::bufread::GzipDecoder;
 use axum::{
@@ -16,7 +21,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf};
 use tokio::{
     net::TcpListener,
     sync::watch,
@@ -24,14 +29,36 @@ use tokio::{
 };
 use tokio_util::io::StreamReader;
 
+type TlsReader = BufReader<ReadHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>>;
+
 // Hyper deliberately stops polling for EOF with half_close enabled. Keep
 // that behaviour for Git but let history reads observe a disconnected peer.
 #[derive(Clone)]
-struct Peer(Arc<tokio::net::tcp::OwnedReadHalf>);
+enum Peer {
+    Tcp(Arc<tokio::net::tcp::OwnedReadHalf>),
+    Tls(Arc<Mutex<TlsReader>>),
+}
 
 impl Peer {
+    async fn peek(&self) -> io::Result<usize> {
+        match self {
+            Self::Tcp(read) => read.as_ref().as_ref().peek(&mut [0]).await,
+            // A TCP peek cannot distinguish close_notify from more HTTP.
+            // Poll above TLS without consuming the byte buffered for Hyper.
+            Self::Tls(read) => {
+                std::future::poll_fn(|cx| {
+                    let mut read = read
+                        .lock()
+                        .map_err(|_| io::Error::other("TLS reader poisoned"))?;
+                    Pin::new(&mut *read).poll_fill_buf(cx).map_ok(<[u8]>::len)
+                })
+                .await
+            }
+        }
+    }
+
     async fn closed(&self) {
-        while let Ok(1) = self.0.as_ref().as_ref().peek(&mut [0]).await {
+        while let Ok(1..) = self.peek().await {
             // Let Hyper drain the body of a commitsBatch request. A pipelined
             // request belongs to Hyper as well, never consume its first byte.
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -59,11 +86,19 @@ async fn history(req: Request, next: Next) -> Response {
 
 impl AsyncRead for Peer {
     fn poll_read(
-        self: std::pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        let stream = self.0.as_ref().as_ref();
+        let stream = match self.into_ref().get_ref() {
+            Self::Tcp(read) => read.as_ref().as_ref(),
+            Self::Tls(read) => {
+                let mut read = read
+                    .lock()
+                    .map_err(|_| io::Error::other("TLS reader poisoned"))?;
+                return Pin::new(&mut *read).poll_read(cx, buf);
+            }
+        };
         loop {
             std::task::ready!(stream.poll_read_ready(cx))?;
             match stream.try_read_buf(buf) {
@@ -83,6 +118,9 @@ enum Phase {
 
 #[derive(Clone)]
 pub struct Publication(watch::Sender<Phase>);
+
+#[derive(Clone)]
+pub struct TlsName(pub Option<std::sync::Arc<str>>);
 
 impl Publication {
     pub fn reset(&self) {
@@ -127,7 +165,12 @@ async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut(
     }
 }
 
-pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std::io::Result<()> {
+pub async fn serve(
+    listener: TcpListener,
+    router: Router,
+    stop: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> std::io::Result<()> {
     let router = router.layer(axum::middleware::from_fn(history));
     let (drain, open) = watch::channel(());
     loop {
@@ -137,37 +180,27 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                 if let Err(e) = stream.set_nodelay(true) {
                     eprintln!("TCP_NODELAY unavailable ({:?})", e.kind());
                 }
-                let (phase, mut state) = watch::channel(Phase::Idle);
-                let (read,write)=stream.into_split();
-                let peer=Peer(Arc::new(read));
-                let stream=tokio::io::join(peer.clone(),write);
-                let service = TowerToHyperService::new(router.clone().layer(axum::Extension(Publication(phase))).layer(axum::Extension(peer)));
+                let tls = tls.clone();
+                let router = router.clone();
                 let stopping = stop.clone();
                 let guard = open.clone();
                 drop(exec::spawn_balanced(async move {
                     let _guard = guard;
-                    let connection = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .half_close(true)
-                        // Before headers finish, there is no request to drain on shutdown.
-                        .header_read_timeout(Duration::from_secs(5))
-                        .serve_connection(TokioIo::new(stream), service);
-                    tokio::pin!(connection);
-                    tokio::select! {
-                        _ = &mut connection => {},
-                        () = stopping.wait() => {
-                            if *state.borrow() != Phase::Idle {
-                                connection.as_mut().graceful_shutdown();
-                                tokio::select! {
-                                    _ = &mut connection => {},
-                                    () = async { let _ = state.wait_for(|phase| *phase != Phase::Publishing).await; } => {
-                                        // After Git exits only the response flush is
-                                        // outstanding. Don't wait for an idle peer.
-                                        let _ = tokio::time::timeout(Duration::from_secs(3), connection).await;
-                                    }
-                                }
-                            }
+                    if let Some(tls) = tls {
+                        let handshake = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream));
+                        let result = tokio::select! {
+                            () = stopping.wait() => return,
+                            result = handshake => result,
+                        };
+                        if let Ok(Ok(stream)) = result {
+                            let name = TlsName(stream.get_ref().1.server_name().map(Into::into));
+                            let (read, write) = tokio::io::split(stream);
+                            let peer = Peer::Tls(Arc::new(Mutex::new(BufReader::with_capacity(1, read))));
+                            connection(peer, write, router.layer(axum::Extension(name)), stopping).await;
                         }
+                    } else {
+                        let (read, write) = stream.into_split();
+                        connection(Peer::Tcp(Arc::new(read)), write, router, stopping).await;
                     }
                 }));
             }
@@ -177,6 +210,41 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
     drop(open);
     drain.closed().await;
     Ok(())
+}
+
+async fn connection(
+    peer: Peer,
+    write: impl tokio::io::AsyncWrite + Unpin,
+    router: Router,
+    stopping: Shutdown,
+) {
+    let stream = tokio::io::join(peer.clone(), write);
+    let router = router.layer(axum::Extension(peer));
+    let (phase, mut state) = watch::channel(Phase::Idle);
+    let service = TowerToHyperService::new(router.layer(axum::Extension(Publication(phase))));
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .half_close(true)
+        // Before headers finish, there is no request to drain on shutdown.
+        .header_read_timeout(Duration::from_secs(5))
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => {},
+        () = stopping.wait() => {
+            if *state.borrow() != Phase::Idle {
+                connection.as_mut().graceful_shutdown();
+                tokio::select! {
+                    _ = &mut connection => {},
+                    () = async { let _ = state.wait_for(|phase| *phase != Phase::Publishing).await; } => {
+                        // After Git exits only the response flush is
+                        // outstanding. Don't wait for an idle peer.
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection).await;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn public_origin(raw: &str) -> Result<String, &'static str> {
@@ -325,6 +393,99 @@ mod tests {
     #[test]
     #[allow(
         clippy::unwrap_used,
+        reason = "TLS and process failures fail the fixture"
+    )]
+    fn tls_close_notify_stops_git_before_the_first_history_row() {
+        use azuniverse_runtime::{BootOptions, boot};
+        use std::process::Stdio;
+        let repo = tempfile::tempdir_in(".").unwrap();
+        boot::block_on_with(&BootOptions::new("tls-history"), move |_| async move {
+            let mut init = crate::git::git_command(repo.path());
+            assert!(
+                init.args(["init", "--bare", "-q"])
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.cert.der().clone()).unwrap();
+            #[allow(deprecated, reason = "Match the server's ring-only provider")]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let tls = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                        .into(),
+                )
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Shutdown::new();
+            let (enter, mut entered) = tokio::sync::mpsc::channel(1);
+            let path = repo.path().to_owned();
+            let router = Router::new().route(
+                "/commits",
+                axum::routing::get(move || async move {
+                    let mut cmd = crate::git::git_command(&path);
+                    cmd.args(["log", "--stdin"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped());
+                    let mut git = crate::git::ProcessTree::spawn(cmd).await.unwrap();
+                    let pipes = (
+                        git.0.stdin().take().unwrap(),
+                        git.0.stdout().take().unwrap(),
+                    );
+                    enter.send(pipes).await.unwrap();
+                    git.0.wait().await.unwrap();
+                }),
+            );
+            let server = exec::spawn(serve(
+                listener,
+                router,
+                stop.clone(),
+                Some(Arc::new(tls).into()),
+            ));
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut socket = tokio_rustls::TlsConnector::from(Arc::new(client))
+                .connect("localhost".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
+            socket
+                .write_all(b"GET /commits HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let (input, mut output) = tokio::time::timeout(Duration::from_secs(5), entered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            socket.get_mut().1.send_close_notify();
+            socket.flush().await.unwrap();
+            // Keep TCP and Git stdin open. EOF on stdout must come from Git exiting.
+            let result = tokio::time::timeout(Duration::from_secs(5), output.read_u8()).await;
+            drop(input);
+            stop.trigger();
+            server.await.unwrap().unwrap();
+            assert_eq!(
+                result.unwrap().unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
         reason = "Failed socket operations fail this regression"
     )]
     fn disconnect_drops_a_pending_history_request_before_any_output() {
@@ -343,7 +504,7 @@ mod tests {
                     drop(held);
                 }),
             );
-            let server = exec::spawn(serve(listener, router, stop.clone()));
+            let server = exec::spawn(serve(listener, router, stop.clone(), None));
             let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
             socket
                 .write_all(b"GET /commits HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -379,7 +540,7 @@ mod tests {
                 axum::routing::get(|| async { std::thread::current().name().unwrap().to_owned() }),
             );
             let stop = Shutdown::new();
-            let server = exec::spawn(serve(listener, router, stop.clone()));
+            let server = exec::spawn(serve(listener, router, stop.clone(), None));
             let mut workers = std::collections::HashSet::new();
             for _ in 0..4 {
                 let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();

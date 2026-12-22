@@ -17,6 +17,16 @@ a local NTFS drive for its data; other drive types aren't fully tested. Git
 2.56.1 refuses to open repositories on a network drive, so Azforge doesn't
 start there with it. On Linux, 2.34.1 is the oldest Git we've tested.
 
+## Direct HTTPS
+
+An [isolated Linux container check](https://github.com/monk-eee/azforge/actions/runs/51059476330)
+used one listener for `github.com`, `api.github.com`, `dev.azure.com` and
+`acme.visualstudio.com`, with no proxy. Git 2.47.3 pushed and cloned both
+repositories, curl 8.14.1 checked provider routes, and PyGithub 2.6.1
+read GitHub metadata. All three worked after restart with the same mounted
+certificate. Windows Git and curl using Schannel rejected the private CA
+when revocation was unavailable and passed with [direct trust](clients.md#https).
+
 ## Run the checks yourself
 
 You'll need Python 3.12 or later, uv, Git, curl and Pandoc. From the
