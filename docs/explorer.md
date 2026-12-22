@@ -15,6 +15,10 @@ If you're building an explorer, send `GET` requests to the local admin address (
 GitHub first. Add `?q=fern` to find matches anywhere in `owner/repo` or
 `organization/project/repo`, ignoring case.
 
+To refresh one ref without paging, add `?branch=main` or `?tag=v1` to
+`/explorer/repos/{id}/refs`. Send one name and no cursor. If it’s gone,
+both arrays are empty. Annotated tags return the commit ID.
+
 If you get `nextCursor`, repeat the same request with its value as `cursor`.
 Keep the original commit ID even if the branch moves. If the ref list
 or repository list changes and you get `409`, start that list again without a cursor.
