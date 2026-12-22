@@ -211,14 +211,7 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         let param = |name: &str| q.get(name).map(String::as_str);
         let filters = history_filters(param("author"), param("since"), param("until"))?;
         let path = q.get("path");
-        let commits = browse::filtered(repo, &sha, page.size, page.skip, path, &filters).await?;
-        let total = if commits.len() < page.size as usize
-            || commits.last().is_some_and(|c| c.parents.is_empty())
-        {
-            page.skip as usize + commits.len()
-        } else {
-            browse::total(repo, &sha, path, &filters).await?
-        };
+        let (commits, total) = browse::github_page(repo, &sha, &page, path, &filters).await?;
         return page.reply(
             &url,
             q,

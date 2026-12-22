@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 
-type Walk = Arc<OnceCell<Arc<str>>>;
+type Walk = Arc<OnceCell<(Arc<str>, usize)>>;
 
 pub(crate) struct History {
     walks: Mutex<HashMap<String, Walk>>,
@@ -43,8 +43,13 @@ impl History {
 
     // Keep native Git semantics (including merge simplification), but share
     // one walk for concurrent readers of an immutable tip, path and page.
-    async fn log(&self, repo: &Repo, args: &[&str]) -> Result<Arc<str>, S> {
-        let key = pages::fingerprint(args.join("\0").as_bytes());
+    async fn log(
+        &self,
+        repo: &Repo,
+        args: &[&str],
+        page: Option<u32>,
+    ) -> Result<(Arc<str>, usize), S> {
+        let key = pages::fingerprint(format!("{page:?}\0{}", args.join("\0")).as_bytes());
         let walk = {
             let mut walks = self.walks.lock().await;
             if walks.len() >= 128
@@ -69,19 +74,51 @@ impl History {
                     .acquire()
                     .await
                     .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-                let log = repo.text(args).await?;
+                let result = if let Some(size) = page {
+                    collect_page(repo.stream(args).await?, size).await?
+                } else {
+                    (repo.text(args).await?.into(), 0)
+                };
                 if self.needs_graph.swap(false, Ordering::AcqRel) {
                     repo.index_paths().await;
                 }
-                Ok::<Arc<str>, S>(log.into())
+                Ok::<_, S>(result)
             })
             .await?;
         // Large pages are served in full but not retained between requests.
-        if log.len() > 16 * 1024 {
+        if log.0.len() > 16 * 1024 {
             self.walks.lock().await.remove(&key);
         }
         Ok(log.clone())
     }
+}
+
+// Counting for rel="last" must traverse to the end. For path queries,
+// retain only one page while counting records from that same Git walk.
+async fn collect_page(body: axum::body::Body, size: u32) -> Result<(Arc<str>, usize), S> {
+    use futures_util::StreamExt;
+    let mut data = body.into_data_stream();
+    let mut bytes = Vec::new();
+    let limit = size as usize * FIELDS;
+    let mut fields = 0;
+    while let Some(chunk) = data.next().await {
+        let chunk = chunk.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        let mut end = if fields < limit { chunk.len() } else { 0 };
+        for (i, b) in chunk.iter().enumerate() {
+            if *b == 0 {
+                fields += 1;
+                if fields == limit {
+                    end = i + 1;
+                }
+            }
+        }
+        bytes.extend_from_slice(&chunk[..end]);
+    }
+    if !fields.is_multiple_of(FIELDS) {
+        return Err(S::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let log = String::from_utf8(bytes).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)?;
+    Ok((log.into(), fields / FIELDS))
 }
 
 pub fn is_sha(s: &str) -> bool {
@@ -124,27 +161,45 @@ pub async fn history(
     filtered(repo, sha, max, skip, path, &[]).await
 }
 
-pub async fn total(
+pub async fn github_page(
     repo: &Repo,
     sha: &str,
+    page: &pages::Github,
     path: Option<&String>,
     filters: &[String],
-) -> Result<usize, S> {
-    let mut args = vec!["--literal-pathspecs", "rev-list", "--count"];
-    args.extend(filters.iter().map(String::as_str));
-    args.extend([sha, "--"]);
+) -> Result<(Vec<Commit>, usize), S> {
+    if page.skip > i32::MAX as u32 {
+        return Err(S::BAD_REQUEST);
+    }
     if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
         check_path(path)?;
-        args.push(path);
+        let offset = format!("--skip={}", page.skip);
+        let mut args = vec!["--literal-pathspecs", "log", &offset, "-z", LOG_FORMAT];
+        args.extend(filters.iter().map(String::as_str));
+        args.extend([sha, "--", path]);
+        let (log, count) = repo.history.log(repo, &args, Some(page.size)).await?;
+        return Ok((parse_log(&log)?, page.skip as usize + count));
     }
-    repo.history
-        .log(repo, &args)
+    let rows = filtered(repo, sha, page.size, page.skip, None, filters).await?;
+    if rows.len() < page.size as usize {
+        let count = page.skip as usize + rows.len();
+        return Ok((rows, count));
+    }
+    let mut args = vec!["rev-list", "--count"];
+    args.extend(filters.iter().map(String::as_str));
+    args.extend([sha, "--"]);
+    let count = repo
+        .history
+        .log(repo, &args, None)
         .await?
+        .0
         .trim()
         .parse()
-        .map_err(|_| S::INTERNAL_SERVER_ERROR)
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    Ok((rows, count))
 }
 
+const FIELDS: usize = 11;
 const LOG_FORMAT: &str =
     "--format=%H%x00%s%x00%an%x00%aI%x00%T%x00%P%x00%ae%x00%cn%x00%ce%x00%cI%x00%B";
 
@@ -186,7 +241,7 @@ pub async fn filtered(
     let log = if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
         check_path(path)?;
         args.push(path);
-        repo.history.log(repo, &args).await?
+        repo.history.log(repo, &args, None).await?.0
     } else {
         repo.text(&args).await?.into()
     };
@@ -195,11 +250,11 @@ pub async fn filtered(
 
 fn parse_log(log: &str) -> Result<Vec<Commit>, S> {
     let fields = log.split_terminator('\0').collect::<Vec<_>>();
-    if !fields.len().is_multiple_of(11) {
+    if !fields.len().is_multiple_of(FIELDS) {
         return Err(S::UNSUPPORTED_MEDIA_TYPE);
     }
     Ok(fields
-        .as_chunks::<11>()
+        .as_chunks::<FIELDS>()
         .0
         .iter()
         .map(|c| Commit {

@@ -115,7 +115,7 @@ fn azure_changed_files_on_commit_batch_and_diff() {
     assert_eq!(diff["allChangesIncluded"], true);
     for body in [
         json!({"ids":[id]}),
-        json!({"itemVersion":{"version":"preview","versionType":"branch"},"compareVersion":{"version":"main"}}),
+        json!({"itemVersion":{"version":"main","versionType":"branch"},"compareVersion":{"version":"preview"}}),
     ] {
         let response = app
             .http
@@ -179,7 +179,22 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
             next,
             "{path}"
         );
+        if next {
+            assert!(
+                response.headers()["link"]
+                    .to_str()
+                    .unwrap()
+                    .contains("page=2>; rel=\"last\"")
+            );
+            let page: Value = response.json().unwrap();
+            assert_eq!(page.as_array().unwrap().len(), 1);
+            assert_eq!(page[0]["commit"]["message"], "Preview");
+        }
     }
+    assert_eq!(
+        gh("path=README.md&page=2&per_page=1", 200)[0]["commit"]["message"],
+        "Seed docs"
+    );
     assert_eq!(
         gh("page=2&per_page=1", 200)[0]["commit"]["message"],
         "Seed docs"

@@ -249,6 +249,8 @@ Append `api-version=7.1` to these repository-relative requests:
   ten changes, including folder entries. Paths start with `/`.
 - `POST /commitsBatch` accepts `{"ids":["<commit SHA>"]}` or a history
   query with `itemVersion`, optional `compareVersion` and `itemPath`.
+  With both versions, walk from `compareVersion`, excluding the history
+  reachable from `itemVersion`.
   For example, `{"itemVersion":{"version":"preview","versionType":"branch"}}`.
   Use `$skip` and `$top` to page through `value`.
 - `GET /diffs/commits?baseVersion=main&targetVersion=preview` returns

@@ -321,7 +321,8 @@ pub async fn batch(repo: &Repo, q: &Params, b: Batch) -> Reply {
             None => browse::resolve(repo, &repo.default_branch).await?,
         };
         if let Some(other) = b.compare_version {
-            sha = format!("{}..{sha}", other.resolve(repo).await?);
+            // Azure walks from compareVersion and excludes itemVersion.
+            sha = format!("{sha}..{}", other.resolve(repo).await?);
         }
         browse::filtered(repo, &sha, top, skip, b.item_path.as_ref(), &filters).await?
     };
