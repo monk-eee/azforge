@@ -12,6 +12,16 @@ than the Azure CLI.
 | Azure CLI 2.74.0 with `azure-devops` 1.0.11 | Use the Azure Repos API directly instead. | General CLI discovery isn't supported. Git discovery only covers five read operations. |
 | Azguard 0.2.0 | Azforge accepts tokens from the local issuer. A writer can push; a reader can clone but can't push. | Azforge won't start if it can't read the certificate or fetch the signing keys. |
 
+## Direct HTTPS
+
+An [isolated Linux container check](https://github.com/monk-eee/azforge/actions/runs/51059476330)
+used one listener for `github.com`, `api.github.com`, `dev.azure.com` and
+`acme.visualstudio.com`, with no proxy. Git 2.47.3 pushed and cloned both
+repositories, curl 8.14.1 checked provider routes, and PyGithub 2.6.1
+read GitHub metadata. All three worked after restart with the same mounted
+certificate. Windows Git and curl using Schannel rejected the private CA
+when revocation was unavailable and passed with [direct trust](clients.md#https).
+
 ## Run the checks yourself
 
 You'll need Python 3.12 or later, uv, Git, curl and Pandoc. From the
