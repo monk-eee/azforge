@@ -42,7 +42,7 @@ pub(crate) fn plain(meta: &std::fs::Metadata) -> bool {
 }
 
 // Resolve existing parents even when the data directory is about to be created.
-fn location(path: &Path, reject_links: bool) -> io::Result<PathBuf> {
+fn location(path: &Path) -> io::Result<PathBuf> {
     let mut full = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {
@@ -58,15 +58,19 @@ fn location(path: &Path, reject_links: bool) -> io::Result<PathBuf> {
             _ => full.push(component),
         }
         match std::fs::symlink_metadata(&full) {
-            Ok(meta) if reject_links && !plain(&meta) => {
-                return Err(io::Error::other("links are not allowed in import paths"));
-            }
             Ok(_) => full = full.canonicalize()?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
     Ok(full)
+}
+
+pub(crate) fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error + '_ {
+    move |e| {
+        let path = path.to_string_lossy().replace(char::is_control, "?");
+        io::Error::new(e.kind(), format!("{path}: {e}"))
+    }
 }
 
 // A process killed during an import cannot run TempDir's destructor. Only
@@ -94,12 +98,21 @@ pub fn recover(root: &Path) -> io::Result<()> {
 impl Source {
     pub fn check(&self, root: &Path) -> io::Result<()> {
         let (Self::Folder(path) | Self::Bare(path)) = self;
-        let input = location(path, true)?;
-        let store = location(root, false)?;
+        let normalized: PathBuf = path.components().collect();
+        if let Ok(meta) = std::fs::symlink_metadata(&normalized)
+            && !plain(&meta)
+        {
+            return Err(at(path)(io::Error::other(
+                "expected a plain import directory, not a link or special file",
+            )));
+        }
+        let input = location(path).map_err(at(path))?;
+        let store = location(root).map_err(at(root))?;
         if store.starts_with(&input) || input.starts_with(&store) {
-            return Err(io::Error::other(
-                "source and data directory must not overlap",
-            ));
+            return Err(io::Error::other(format!(
+                "source {} and data directory must not overlap",
+                path.display()
+            )));
         }
         Ok(())
     }
@@ -115,12 +128,12 @@ pub async fn folder(
         return Err(io::Error::other("expected a plain folder"));
     }
     out.write_all(format!("commit refs/heads/{branch}\ncommitter Fixture <fixture@example.invalid> 1700000000 +0000\ndata 6\nImport\n").as_bytes()).await?;
-    let mut stack = vec![fs::read_dir(root).await?];
+    let mut stack = vec![(PathBuf::from("."), fs::read_dir(root).await?)];
     let mut count = 0u64;
     let mut total = 0u64;
     let mut last = std::time::Instant::now();
-    while let Some(dir) = stack.last_mut() {
-        let Some(entry) = dir.next_entry().await? else {
+    while let Some((parent, dir)) = stack.last_mut() {
+        let Some(entry) = dir.next_entry().await.map_err(at(parent))? else {
             stack.pop();
             continue;
         };
@@ -128,50 +141,64 @@ pub async fn folder(
         if entry.file_name().eq_ignore_ascii_case(".git") {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).await?;
+        let rel = path.strip_prefix(root).map_err(io::Error::other)?;
+        let meta = fs::symlink_metadata(&path).await.map_err(at(rel))?;
         if !plain(&meta) {
-            return Err(io::Error::other("expected regular files without links"));
+            return Err(at(rel)(io::Error::other(
+                "expected regular files without links",
+            )));
         }
         if meta.is_dir() {
-            stack.push(fs::read_dir(path).await?);
+            stack.push((rel.to_owned(), fs::read_dir(&path).await.map_err(at(rel))?));
             continue;
         }
-        let rel = path.strip_prefix(root).map_err(io::Error::other)?;
-        let mut quoted = String::new();
-        for part in rel.iter() {
-            if !quoted.is_empty() {
-                quoted.push('/');
+        async {
+            let mut quoted = String::new();
+            for part in rel.iter() {
+                if !quoted.is_empty() {
+                    quoted.push('/');
+                }
+                let part = part
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("expected UTF-8 names"))?;
+                if part.chars().any(char::is_control) {
+                    return Err(io::Error::other("invalid file name"));
+                }
+                quoted.push_str(&part.replace('\\', "\\\\").replace('"', "\\\""));
             }
-            let part = part
-                .to_str()
-                .ok_or_else(|| io::Error::other("expected UTF-8 names"))?;
-            if part.chars().any(char::is_control) {
-                return Err(io::Error::other("invalid file name"));
+            let mut file = fs::File::open(&path).await?;
+            let size = file.metadata().await?.len();
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o100 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = false;
+            let mode = if executable { "100755" } else { "100644" };
+            out.write_all(format!("M {mode} inline \"{quoted}\"\ndata {size}\n").as_bytes())
+                .await?;
+            let mut remaining = size;
+            while remaining > 0 {
+                let n = tokio::io::copy(&mut (&mut file).take(remaining.min(8 * 1024 * 1024)), out)
+                    .await?;
+                if n == 0 {
+                    return Err(io::Error::other("source file changed during import"));
+                }
+                total += n;
+                remaining -= n;
+                if last.elapsed().as_secs() >= 1 {
+                    eprintln!("Import: {count} files, {total} bytes");
+                    last = std::time::Instant::now();
+                }
             }
-            quoted.push_str(&part.replace('\\', "\\\\").replace('"', "\\\""));
-        }
-        let mut file = fs::File::open(path).await?;
-        let size = file.metadata().await?.len();
-        out.write_all(format!("M 100644 inline \"{quoted}\"\ndata {size}\n").as_bytes())
-            .await?;
-        let mut remaining = size;
-        while remaining > 0 {
-            let n =
-                tokio::io::copy(&mut (&mut file).take(remaining.min(8 * 1024 * 1024)), out).await?;
-            if n == 0 {
+            if file.read(&mut [0]).await? != 0 {
                 return Err(io::Error::other("source file changed during import"));
             }
-            total += n;
-            remaining -= n;
-            if last.elapsed().as_secs() >= 1 {
-                eprintln!("Import: {count} files, {total} bytes");
-                last = std::time::Instant::now();
-            }
+            out.write_all(b"\n").await
         }
-        if file.read(&mut [0]).await? != 0 {
-            return Err(io::Error::other("source file changed during import"));
-        }
-        out.write_all(b"\n").await?;
+        .await
+        .map_err(at(rel))?;
         count += 1;
     }
     eprintln!("Imported {count} files, {total} bytes");

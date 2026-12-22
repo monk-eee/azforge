@@ -92,7 +92,7 @@ pub async fn seed(
     definitions: Vec<crate::catalog::Definition>,
     catalog: crate::catalog::Catalog,
 ) -> io::Result<crate::catalog::Catalog> {
-    use futures_util::{StreamExt, TryStreamExt};
+    use futures_util::StreamExt;
     let path = root.to_owned();
     let store_lock = Arc::new(
         exec::spawn_blocking(move || lock_store(&path))
@@ -100,12 +100,27 @@ pub async fn seed(
             .map_err(io::Error::other)??,
     );
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let rows = futures_util::stream::iter(definitions)
-        .map(|definition| open(root, definition, store_lock.clone()))
-        .buffered(workers)
-        .try_collect()
-        .await?;
-    Ok(catalog.attach(rows))
+    // Finish independent imports even when another repository cannot publish.
+    let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
+        .map(|(index, definition)| {
+            let lock = store_lock.clone();
+            async move {
+                let route = definition.route.clone();
+                let result = open(root, definition, lock)
+                    .await
+                    .map_err(|e| io::Error::other(format!("repository {route}: {e}")));
+                (index, result)
+            }
+        })
+        .buffer_unordered(workers.max(2))
+        .collect::<Vec<_>>()
+        .await;
+    rows.sort_unstable_by_key(|(index, _)| *index);
+    Ok(catalog.attach(
+        rows.into_iter()
+            .map(|(_, row)| row)
+            .collect::<io::Result<_>>()?,
+    ))
 }
 
 async fn open(
@@ -151,14 +166,21 @@ async fn open(
                 false,
             )?;
             drop(output);
-            crate::import::folder(path, &definition.default_branch, &mut input).await?;
+            crate::import::folder(path, &definition.default_branch, &mut input)
+                .await
+                .map_err(crate::import::at(path))?;
             drop(input);
             if !git.0.wait().await?.success() {
-                return Err(io::Error::other("folder import failed"));
+                return Err(io::Error::other(format!(
+                    "could not import folder {}",
+                    path.display()
+                )));
             }
         }
         if let Some(crate::import::Source::Bare(path)) = &definition.source {
-            let branch = crate::bare::import(path, staging.path(), &store_lock).await?;
+            let branch = crate::bare::import(path, staging.path(), &store_lock)
+                .await
+                .map_err(crate::import::at(path))?;
             fs::write(
                 staging.path().join("HEAD"),
                 format!("ref: refs/heads/{branch}\n"),
@@ -166,7 +188,7 @@ async fn open(
             .await?;
         }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
-        fs::rename(staging.path(), &dir).await?;
+        publish(staging.path(), &dir).await?;
         let _ = staging.keep();
         fs::remove_file(dir.join("azforge-pending")).await?;
     }
@@ -212,6 +234,53 @@ async fn open(
         background_stop: azuniverse_runtime::Shutdown::new(),
         history: Arc::default(),
     })
+}
+
+async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for millis in [20, 40, 80, 160, 320, 400] {
+        match fs::rename(staged, dir).await {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            }
+            result => return result,
+        }
+    }
+    fs::rename(staged, dir).await
+}
+
+#[cfg(all(windows, test))]
+#[tokio::test]
+#[allow(clippy::unwrap_used, reason = "test fixture")]
+async fn publish_waits_for_a_brief_handle_but_not_a_permanent_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    let root = tempfile::tempdir_in(".").unwrap();
+    let staged = root.path().join("staging");
+    let path = staged.join("HEAD");
+    let target = root.path().join("published");
+    fs::create_dir(&staged).await.unwrap();
+    fs::write(&path, b"fixture").await.unwrap();
+    let handle = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let (result, ()) = tokio::join!(publish(&staged, &target), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(handle);
+    });
+    result.unwrap();
+    let _held = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(target.join("HEAD"))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), publish(&target, &staged))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
 }
 
 async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
