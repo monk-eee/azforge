@@ -27,11 +27,14 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     let canonical = crate::azure::canonical_path(app, parts.uri.path(), &parts.headers)?;
     let path = canonical.as_ref();
     let git_request = crate::catalog::git_request(&app.repos, path)?;
+    let repository = path.strip_prefix("/repos/").and_then(|s| {
+        let (owner, rest) = s.split_once('/')?;
+        let (name, op) = rest.split_once('/').unwrap_or((rest, ""));
+        Some((owner, name, op))
+    });
     let installation_route = git_request.is_some_and(|(repo, _)| repo.project.is_none())
         || matches!(path, "/installation/token" | "/rate_limit")
-        || path
-            .strip_prefix("/repos/")
-            .is_some_and(|rest| !rest.ends_with("/installation"));
+        || repository.is_some_and(|(_, _, op)| op != "installation");
     let token = auth::credential(&parts.headers, installation_route)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
@@ -97,8 +100,7 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
         return installation(app, account);
     }
-    if let Some((owner, rest)) = path.strip_prefix("/repos/").and_then(|s| s.split_once('/')) {
-        let (name, op) = rest.split_once('/').unwrap_or((rest, ""));
+    if let Some((owner, name, op)) = repository {
         let repo = app
             .repos
             .route(&format!("/{owner}/{name}"))
