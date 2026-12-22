@@ -299,18 +299,26 @@ async fn publish_waits_for_a_brief_handle_but_not_a_permanent_one() {
 static INDEX_CORES: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new((*crate::CPUS / 2).max(1)));
 
+// Git's own maintenance can write a commit graph without paths, and later
+// split writes never add them, so finding a graph isn't enough.
 fn has_path_index(dir: &Path) -> bool {
     use std::io::Read;
     let info = dir.join("objects/info");
-    if info.join("commit-graphs/commit-graph-chain").is_file() {
-        return true;
-    }
-    // The file starts with a short table naming its sections.
-    let mut head = Vec::new();
-    std::fs::File::open(info.join("commit-graph"))
-        .and_then(|file| file.take(256).read_to_end(&mut head))
-        .is_ok()
-        && head.windows(4).any(|name| name == b"BIDX")
+    let has_paths = |graph: &Path| {
+        // The file starts with a short table naming its sections.
+        let mut head = Vec::new();
+        std::fs::File::open(graph)
+            .and_then(|file| file.take(256).read_to_end(&mut head))
+            .is_ok()
+            && head.windows(4).any(|name| name == b"BIDX")
+    };
+    let layers = info.join("commit-graphs");
+    has_paths(&info.join("commit-graph"))
+        || std::fs::read_to_string(layers.join("commit-graph-chain")).is_ok_and(|chain| {
+            chain
+                .lines()
+                .all(|id| has_paths(&layers.join(format!("graph-{id}.graph"))))
+        })
 }
 
 async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
@@ -676,8 +684,8 @@ impl Repo {
             .await
             .map_err(io::Error::other)?;
         let mut args = vec!["commit-graph", "write", "--reachable", "--changed-paths"];
-        // A split write only adds new commits. It never adds paths to a
-        // graph written without them, which Git's own cleanup can leave.
+        // A split write only adds new commits. A whole one also repairs a
+        // graph that has no paths.
         if indexed {
             args.push("--split");
         }

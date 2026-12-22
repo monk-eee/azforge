@@ -364,12 +364,18 @@ fn path_index_is_built_at_start_repaired_and_extended_by_a_push() {
     let app = Server::start(dir.path(), None);
     wait(&has_paths);
     drop(app);
-    // Git's own cleanup can write a graph that has no paths in it.
+    // Git's own maintenance can write a graph that has no paths in it.
     std::fs::remove_file(&whole).unwrap();
-    git(&repo, "", &["commit-graph", "write", "--reachable"], true);
-    assert!(!has_paths());
+    git(
+        &repo,
+        "",
+        &["commit-graph", "write", "--reachable", "--split"],
+        true,
+    );
+    let chain = repo.join("objects/info/commit-graphs/commit-graph-chain");
+    assert!(chain.is_file());
     let app = Server::start(dir.path(), None);
-    wait(&has_paths);
+    wait(&|| has_paths() && !chain.exists());
     let token = app.token(json!({"permissions":{"contents":"write"}}));
     let url = format!("{}/octo/docs.git", app.git);
     git(dir.path(), &token, &["clone", &url, "checkout"], true);
@@ -387,10 +393,7 @@ fn path_index_is_built_at_start_repaired_and_extended_by_a_push() {
         true,
     );
     git(&work, &token, &["push", "origin", "HEAD:next"], true);
-    wait(&|| {
-        repo.join("objects/info/commit-graphs/commit-graph-chain")
-            .is_file()
-    });
+    wait(&|| chain.is_file());
     drop(app);
     git(&repo, "", &["commit-graph", "verify"], true);
 }
