@@ -31,8 +31,8 @@ pub(crate) struct History {
     needs_graph: AtomicBool,
 }
 
-impl Default for History {
-    fn default() -> Self {
+impl History {
+    pub(crate) fn new(indexed: bool) -> Self {
         Self {
             walks: Mutex::default(),
             // An unfiltered page must not queue behind unrelated path searches.
@@ -40,14 +40,20 @@ impl Default for History {
             // Native walks spend part of their lifetime starting Git and
             // waiting on pipes. Allow overlap without unbounded processes.
             slots: Semaphore::new((2 * *crate::CPUS).clamp(4, 16)),
-            needs_graph: AtomicBool::new(true),
+            needs_graph: AtomicBool::new(!indexed),
         }
     }
-}
 
-impl History {
     pub(crate) fn changed(&self) {
         self.needs_graph.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn needs_graph(&self) -> bool {
+        self.needs_graph.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_needs_graph(&self) -> bool {
+        self.needs_graph.swap(false, Ordering::AcqRel)
     }
 
     // Counts use the same budget; never retain client-supplied keys verbatim.
@@ -94,8 +100,9 @@ impl History {
                         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
                     (String::from_utf8_lossy(&repo.bytes(args).await?).into(), 0)
                 };
-                if self.needs_graph.swap(false, Ordering::AcqRel) {
-                    repo.index_paths().await;
+                // Normally idle: this retries an index that failed to build.
+                if self.needs_graph() {
+                    repo.index_paths();
                 }
                 Ok::<_, S>(result)
             })
@@ -277,31 +284,6 @@ pub async fn history(
     path: Option<&String>,
 ) -> Result<Vec<Commit>, S> {
     filtered(repo, sha, max, skip, path, &Filters::default()).await
-}
-
-pub async fn single_path_page(
-    repo: &Repo,
-    sha: &str,
-    skip: u32,
-    path: &String,
-    filters: &Filters,
-) -> Result<(Vec<Commit>, bool), S> {
-    if skip == 0 && filters == &Filters::default() {
-        let commits = history(repo, sha, 1, 0, Some(path)).await?;
-        let more = match commits.first() {
-            Some(row) => {
-                crate::objects::earlier_change(repo, &row.sha, path.trim_matches('/')).await?
-            }
-            None => Some(false),
-        };
-        if let Some(more) = more {
-            return Ok((commits, more));
-        }
-    }
-    let mut commits = filtered(repo, sha, 2, skip, Some(path), filters).await?;
-    let more = commits.len() > 1;
-    commits.truncate(1);
-    Ok((commits, more))
 }
 
 pub async fn github_page(

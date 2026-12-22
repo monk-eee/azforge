@@ -150,12 +150,12 @@ GitHub `/git/refs/heads` and `/git/matching-refs/{ref}` return the whole
 matching set, not a page. GitHub directory contents default to 1,000 children;
 use Git trees for larger directories. Check `truncated` on recursive trees.
 
-Unlike GitHub, `commits?path=README.md&per_page=1` omits `rel="last"`.
-This latest-file query checks the parent tree to decide whether to send
-`rel="next"`. When that can't answer the question (for example a merge,
-a re-added file or a filtered query), it looks for a second match.
-Other filtered GitHub history requests count matching commits for the
-exact `last` link. Other pages share that count for the same commit SHA,
+GitHub history requests with a path or filter count every matching commit,
+so the `last` link is exact. `commits?path=README.md&per_page=1` therefore
+gives both a file's latest commit and, as the last page, how many commits
+changed it. Azforge indexes which files each commit changed in the background
+after an import and after each push. Until that finishes, the first request
+for a file in a large repository is slower. Other pages share that count for the same commit SHA,
 path and filters. Each repository retains up to 1,024 counts and small pages
 combined, enough for a 500-file build within a 2 MiB log-text budget.
 Larger pages aren't cached. Plain pages have separate workers from filtered

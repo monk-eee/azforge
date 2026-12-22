@@ -416,6 +416,9 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         addresses["trust"] = json!(path);
     }
     println!("{addresses}");
+    for repo in app.repos.rows() {
+        repo.index_paths();
+    }
     tokio::try_join!(
         shutdown_on_signal(stop.clone(), shutdown_on_stdin_eof),
         auth::reap(&app, stop.clone()),
@@ -426,6 +429,9 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         transport::serve(listener, service, stop.clone(), tls.map(|t| t.acceptor)),
         transport::serve(admin_listener, admin_router, stop.clone(), None)
     )?;
+    for repo in app.repos.rows() {
+        repo.stop_background();
+    }
     for repo in app.repos.rows() {
         repo.drain_push().await;
     }
