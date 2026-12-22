@@ -31,7 +31,7 @@ from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
 
-from common import client_env, drop_cache, git, link_tree, remove
+from common import WINDOWS, client_env, drop_cache, git, link_tree, remove
 import datagen
 from load import Connection, get
 from metrics import Meter, Tree, mib
@@ -64,8 +64,10 @@ class Target:
 
     def __init__(self, bench, kind, home, tls=None):
         self.bench, self.kind, self.home, self.tls = bench, kind, home, tls
-        # OpenSSL on Windows too: its own TLS wants a revocation server for this certificate.
-        self.settings = {"http.sslBackend": "openssl", "http.sslCAInfo": str(tls[0])} if tls else {}
+        self.settings = {"http.sslCAInfo": str(tls[0])} if tls else {}
+        if tls and WINDOWS:
+            # Windows' own TLS wants a revocation server for this certificate.
+            self.settings["http.sslBackend"] = "openssl"
         self.root = bench.work / "run" / f"{kind}-{time():.6f}"
         shutil.copytree(bench.template, self.root)
         remove(self.root / "gh-docs")
