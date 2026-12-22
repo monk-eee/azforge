@@ -326,16 +326,16 @@ async fn pump(
     tx: &mpsc::Sender<Bytes>,
     writer: bool,
 ) -> io::Result<()> {
-    let mut chunk = vec![0u8; 32 * 1024];
     loop {
-        let n = stdout.read(&mut chunk).await?;
+        let mut chunk = Vec::with_capacity(64 * 1024);
+        let n = stdout.read_buf(&mut chunk).await?;
         if n == 0 {
             return Ok(());
         }
         if writer && tx.is_closed() {
             continue;
         }
-        let sent = tokio::time::timeout(IDLE, tx.send(Bytes::copy_from_slice(&chunk[..n]))).await?;
+        let sent = tokio::time::timeout(IDLE, tx.send(Bytes::from(chunk))).await?;
         if !writer && sent.is_err() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -488,8 +488,8 @@ impl Repo {
             v2,
         )
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-        // One in-flight buffer plus one queued buffer overlaps socket and pipe I/O.
-        let (tx, rx) = mpsc::channel(1);
+        // Allow the pipe to run ahead while Hyper flushes a socket write.
+        let (tx, rx) = mpsc::channel(4);
         let task = exec::spawn(async move {
             let _transfer = transfer;
             let mut guard = None;
