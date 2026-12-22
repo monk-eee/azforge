@@ -24,6 +24,28 @@ use tokio::{
 };
 use tokio_util::io::StreamReader;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Idle,
+    Publishing,
+    Flushing,
+}
+
+#[derive(Clone)]
+pub struct Publication(watch::Sender<Phase>);
+
+impl Publication {
+    pub fn reset(&self) {
+        self.0.send_replace(Phase::Idle);
+    }
+    pub fn start(&self) {
+        self.0.send_replace(Phase::Publishing);
+    }
+    pub fn finish(&self) {
+        self.0.send_replace(Phase::Flushing);
+    }
+}
+
 pub async fn local_admin(req: Request, next: Next) -> Result<Response, S> {
     let mut hosts = req.headers().get_all("host").iter();
     let host = hosts
@@ -64,7 +86,8 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                 if let Err(e) = stream.set_nodelay(true) {
                     eprintln!("TCP_NODELAY unavailable ({:?})", e.kind());
                 }
-                let service = TowerToHyperService::new(router.clone());
+                let (phase, mut state) = watch::channel(Phase::Idle);
+                let service = TowerToHyperService::new(router.clone().layer(axum::Extension(Publication(phase))));
                 let stopping = stop.clone();
                 let guard = open.clone();
                 drop(exec::spawn_balanced(async move {
@@ -78,8 +101,19 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => {},
-                        // Writers already publishing refs drain independently of HTTP.
-                        () = stopping.wait() => {}
+                        () = stopping.wait() => {
+                            if *state.borrow() != Phase::Idle {
+                                connection.as_mut().graceful_shutdown();
+                                tokio::select! {
+                                    _ = &mut connection => {},
+                                    () = async { let _ = state.wait_for(|phase| *phase != Phase::Publishing).await; } => {
+                                        // After Git exits only the response flush is
+                                        // outstanding. Don't wait for an idle peer.
+                                        let _ = tokio::time::timeout(Duration::from_secs(3), connection).await;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }));
             }
@@ -135,9 +169,10 @@ pub async fn bounded(body: Body, limit: usize) -> Result<Bytes, S> {
 pub struct Input {
     body: Body,
     gzip: bool,
+    pub publication: Publication,
 }
 
-pub fn git_body(headers: &HeaderMap, body: Body) -> Result<Input, S> {
+pub fn git_body(headers: &HeaderMap, body: Body, publication: Publication) -> Result<Input, S> {
     let mut encodings = headers.get_all("content-encoding").iter();
     let encoding = encodings
         .next()
@@ -149,12 +184,20 @@ pub fn git_body(headers: &HeaderMap, body: Body) -> Result<Input, S> {
         return Err(S::UNSUPPORTED_MEDIA_TYPE);
     }
     if encoding.eq_ignore_ascii_case("identity") {
-        return Ok(Input { body, gzip: false });
+        return Ok(Input {
+            body,
+            gzip: false,
+            publication,
+        });
     }
     if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
         return Err(S::UNSUPPORTED_MEDIA_TYPE);
     }
-    Ok(Input { body, gzip: true })
+    Ok(Input {
+        body,
+        gzip: true,
+        publication,
+    })
 }
 
 // Only idle peers time out; no total deadline applies to pack generation or transfer.
