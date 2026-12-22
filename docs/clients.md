@@ -237,6 +237,9 @@ file open, `.azforge-grants.next` contains the latest committed snapshot
 and takes precedence on restart. Keep both files together. A failed write
 returns 500; a failed revocation still blocks the token in memory but
 may not survive restart. Protect the data directory against modification.
+If the grant file is damaged, restore both files from a consistent backup
+or move both aside with the server stopped. The second option invalidates
+all cached grants; issue new tokens after restarting. Repositories are separate.
 Restarting rechecks the installation, App key,
 permissions and repository selection. Without `--data-dir`, grants are
 disposable. The fixture
@@ -288,7 +291,11 @@ address the same repository. REST calls also accept either
 Other `*.visualstudio.com` organizations are denied. Empty path segments
 are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
 
-`/acme/_apis/git/repositories` and `/defaultcollection/_apis/git/repositories`
+With `Host: garden.visualstudio.com`, `/garden/_apis/git/repositories`
+selects the **project** `garden`, even though it's also the organization
+name. Use `/DefaultCollection/_apis/git/repositories` for the whole organization.
+
+With the default local host, `/acme/_apis/git/repositories` and `/defaultcollection/_apis/git/repositories`
 list only readable projects' repositories. Append `/{id}` or `/{name}`;
 if two readable projects contain `docs`, select by ID or scope to a project.
 Filter refs by prefix with `/refs?filter=heads/main&api-version=7.0`.
