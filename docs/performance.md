@@ -33,21 +33,22 @@ commits that changed the file, which is why a long history takes longer.
 **Memory.** Azforge streams data rather than holding it. Cloning the 1 GiB
 repository used 15 MiB of memory for the server and Git together, and pushing it
 for the first time used about 150 MiB, slightly less than plain Git. 32 clones
-at once used 108 MiB, against 77 MiB for plain Git. The system also keeps the
+at once used 108 MiB, against 77 MiB for plain Git. Building the file history
+index for the 1 GiB repository used 123 MiB. The system also keeps the
 repository's files in spare memory, and takes that back when something else
 needs it.
 
 ## Where it's slower than plain Git
 
-- **The first push of a large repository** took 6% longer for 172 MiB and 12%
+- **The first push of a large repository** took 6% longer for 172 MiB and 11%
   longer for 1 GiB. Azforge verifies every object it receives, which plain Git
   doesn't do unless you turn it on. With that check on, plain Git took about as
   long as Azforge. Later pushes only send what's new, so they're quick.
 - **Commit counts for one file in a very long history.** With 54,000 commits and
   64 programs asking about different files, a typical first answer took 0.8
   seconds, against 0.6 for plain `git log -1`, which doesn't count. Getting
-  through all 500 files was still faster, 6.5 seconds against 7.7, because
-  Azforge has far fewer very slow answers.
+  through all 500 files was still faster, 6.5 seconds against 7.7. With one
+  program asking, one of two tests came out 16% slower and the other faster.
 - **The same request on a short history.** `git log -1` is so quick there that
   counting costs more than it saves. Getting through every file once took 1.3 to
   1.8 times as long in the 1.4 MiB repository and the one with 10,000 branches.
@@ -60,10 +61,14 @@ needs it.
   server was ready in 1.6 seconds and finished indexing in about 30. Meanwhile a
   small read took 0.33 ms instead of 0.21, and the slowest 1% took 5 ms. This
   happens once, not at every start.
-- **Sending a large pack from the container.** Azforge took 7% longer for one
-  download and 10% longer for four at once, but no longer with 16 or 32. Real
-  clones took the same time as plain Git, because the Git client does most of
-  the work.
+- **Sending a large pack.** Without a Git client to slow things down, Azforge
+  typically took up to 6% longer. In the container that was 7% for one download
+  and 10% for four at once, but no extra time with 16 or 32. Real clones
+  took the same time as plain Git, because the Git client does most of the work.
+- **Cloning 1 GiB with nothing cached.** This typically took 6% longer, but
+  ranged from 5% faster to 11% slower.
+- **A clone during constant pushes, in the container.** One clone typically took
+  17% longer, but ranged from 5% faster to 19% slower.
 
 Listing every file in a large repository also slows down other requests while it
 runs. That's [a known problem](https://github.com/monk-eee/azforge/issues/25).
@@ -73,7 +78,13 @@ runs. That's [a known problem](https://github.com/monk-eee/azforge/issues/25).
 Azforge and plain Git took turns serving the same repository on the same
 machine, a GitHub-hosted Ubuntu runner. "Plain Git" is `git http-backend`, Git's
 own HTTP server, behind a minimal web server. For API reads it's one `git`
-command per request. Every figure on this page comes from
+command per request.
+
+In the file history tests Azforge had already built its index, except in the one
+right after an import. Plain Git had none, but Git can build the same index with
+`git commit-graph write --reachable --changed-paths`.
+
+Every figure on this page comes from
 [one run](https://github.com/monk-eee/azforge/actions/runs/51172381182) of
 [this commit](https://github.com/monk-eee/azforge/commit/a9444ec51dc6eb0ff85a8459276ad1fd18836122),
 the 0.1.0 candidate. Its summary has the spread of every measurement.
@@ -81,12 +92,9 @@ the 0.1.0 candidate. Its summary has the spread of every measurement.
 The same tests on the 172 MiB repository inside the Linux container gave the
 same picture as the table, apart from HTTPS, which wasn't tested there.
 
-Some timings varied too much to trust, so they aren't quoted here:
-
-- Clones and shallow clones of the 1.4 MiB repository. Repeats of the same test
-  differed by ten times or more, for plain Git as well as Azforge.
-- In the container, one clone during constant pushes. It ranged from 5% faster
-  than plain Git to 19% slower.
+Clones and shallow clones of the 1.4 MiB repository varied too much to trust, so
+they aren't quoted here. Repeats of the same test differed by ten times or more,
+for plain Git as well as Azforge.
 
 The repositories are generated, so everyone measures the same thing:
 

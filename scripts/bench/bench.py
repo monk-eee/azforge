@@ -59,6 +59,16 @@ class WindowClosed(Exception):
     """The time allowed for this run is over."""
 
 
+def wait_for_index(repository, seconds=60):
+    """Wait until Azforge has saved the index that makes file history quick."""
+    end = monotonic() + seconds
+    while not any(path.is_file() and path.suffix != ".lock"
+                  for path in (repository / "objects" / "info").rglob("*graph*")):
+        if monotonic() > end:
+            raise RuntimeError(f"no path index after {seconds} seconds, so this would time the wrong thing")
+        sleep(0.05)
+
+
 class Target:
     """One running server with a disposable copy of the dataset."""
 
@@ -213,7 +223,7 @@ class Bench:
         self.scratch.mkdir(parents=True)
         self.deadline = monotonic() + args.minutes * 60 if args.minutes else None
         log = self.work / "results.jsonl"
-        self.done, self.failed = Counter(), Counter()
+        self.done, self.failed, self.problems = Counter(), Counter(), Counter()
         for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
             row = json.loads(line)
             if row["place"] == args.place:
@@ -234,6 +244,9 @@ class Bench:
         key = (row["dataset"], row["scenario"], row["system"], row.get("n"))
         self.done[key] += 1
         self.failed[key] += not row["ok"]
+        # An earlier build may refuse work. That's often why it's being compared.
+        if row["system"] != "old" and (not row["ok"] or row.get("refused") or row.get("push_errors")):
+            self.problems[f"{row['dataset']} {row['scenario']} {row['system']}"] += 1
 
     def record(self, scenario, system, **fields):
         row = dict(place=self.args.place, dataset=self.info["name"], scenario=scenario, system=system,
@@ -464,10 +477,7 @@ class Bench:
             target = Target(self, system, self.home)
             try:
                 if system == "new":
-                    end = monotonic() + 60
-                    while monotonic() < end and not any(
-                            p.is_file() for p in (target.root / "gh-docs" / "objects" / "info").rglob("*graph*")):
-                        sleep(0.05)
+                    wait_for_index(target.root / "gh-docs")
                     sleep(1)
 
                 def one(index):
@@ -746,6 +756,8 @@ def main():
     finally:
         bench.results.close()
         remove(bench.work / "run")
+    if bench.problems:
+        sys.exit("failed or refused: " + ", ".join(f"{name} ({count})" for name, count in bench.problems.items()))
 
 
 if __name__ == "__main__":

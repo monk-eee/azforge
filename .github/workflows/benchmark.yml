@@ -90,7 +90,7 @@ jobs:
             (cd "target/$side" && rustup show active-toolchain && cargo build --release --locked)
           done
       - name: Check the measurements
-        run: python3 scripts/bench/test_metrics.py
+        run: python3 -m unittest discover -s scripts/bench -p 'test_*.py'
       - name: Measure
         run: |
           set -o pipefail
@@ -152,6 +152,7 @@ jobs:
           path: target/results
       - name: Write the comparison
         run: |
+          set -o pipefail
           rm -rf target/results/benchmark-trace
           {
             echo "### Azforge compared with plain Git"
