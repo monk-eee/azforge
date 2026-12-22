@@ -38,10 +38,8 @@ as packing objects during a clone. When you import several bare repositories
 at once, they share those cores so Git needs less memory than if each import
 started a thread per core.
 
-**RELEASE BLOCKER: Confirm the file-history change in #27 is on main
-before keeping the next paragraph.**
-
-GitHub file history returns an exact `last` page even with `per_page=1`.
+When GitHub file history spans multiple pages, the `last` link is exact.
+With `per_page=1`, its page number tells you how many commits changed the file.
 Azforge indexes changed paths in the background after imports and pushes.
 The first request for a file in a large repository can take longer while
 the index is being built.

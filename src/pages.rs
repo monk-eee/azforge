@@ -39,17 +39,6 @@ impl Github {
     }
 
     pub fn reply(&self, base: &str, q: &Params, value: Value, total: usize) -> Reply {
-        self.links(base, q, value, self.more(total), Some(total))
-    }
-
-    pub fn links(
-        &self,
-        base: &str,
-        q: &Params,
-        value: Value,
-        more: bool,
-        total: Option<usize>,
-    ) -> Reply {
         let mut response = json_response(value)?;
         let mut links = Vec::new();
         let mut add = |page: u32, relation: &str| -> Result<(), S> {
@@ -64,10 +53,8 @@ impl Github {
             add(1, "first")?;
             add(self.number - 1, "prev")?;
         }
-        if more {
+        if self.more(total) {
             add(self.number.checked_add(1).ok_or(S::BAD_REQUEST)?, "next")?;
-        }
-        if more && let Some(total) = total {
             add(
                 total
                     .div_ceil(self.size as usize)

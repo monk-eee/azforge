@@ -282,12 +282,8 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
             "{path}"
         );
         if next {
-            assert!(
-                !response.headers()["link"]
-                    .to_str()
-                    .unwrap()
-                    .contains("rel=\"last\"")
-            );
+            let links = response.headers()["link"].to_str().unwrap();
+            assert!(links.contains("page=2>; rel=\"last\""), "{links}");
             let page: Value = response.json().unwrap();
             assert_eq!(page.as_array().unwrap().len(), 1);
             assert_eq!(page[0]["commit"]["message"], "Preview");
@@ -349,15 +345,55 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
         app.get(&format!("{latest}&$skip=1"), "azforge-reader", 200)["value"][0]["comment"],
         "Seed docs"
     );
-    let repo = dir.path().join("az-site");
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !repo
-        .join("objects/info/commit-graphs/commit-graph-chain")
-        .is_file()
-    {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+}
+
+#[test]
+fn path_index_is_built_at_start_repaired_and_extended_by_a_push() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let repo = dir.path().join("gh-docs");
+    let whole = repo.join("objects/info/commit-graph");
+    let wait = |ready: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let has_paths =
+        || std::fs::read(&whole).is_ok_and(|graph| graph.windows(4).any(|name| name == b"BIDX"));
+    let app = Server::start(dir.path(), None);
+    wait(&has_paths);
+    drop(app);
+    // Git's own maintenance can write a graph that has no paths in it.
+    std::fs::remove_file(&whole).unwrap();
+    git(
+        &repo,
+        "",
+        &["commit-graph", "write", "--reachable", "--split"],
+        true,
+    );
+    let chain = repo.join("objects/info/commit-graphs/commit-graph-chain");
+    assert!(chain.is_file());
+    let app = Server::start(dir.path(), None);
+    wait(&|| has_paths() && !chain.exists());
+    let token = app.token(json!({"permissions":{"contents":"write"}}));
+    let url = format!("{}/octo/docs.git", app.git);
+    git(dir.path(), &token, &["clone", &url, "checkout"], true);
+    let work = dir.path().join("checkout");
+    git(
+        &work,
+        &token,
+        &["push", "origin", "origin/preview:refs/heads/main"],
+        true,
+    );
+    git(
+        &work,
+        &token,
+        &["commit", "--allow-empty", "-m", "Next"],
+        true,
+    );
+    git(&work, &token, &["push", "origin", "HEAD:next"], true);
+    wait(&|| chain.is_file());
     drop(app);
     git(&repo, "", &["commit-graph", "verify"], true);
 }
