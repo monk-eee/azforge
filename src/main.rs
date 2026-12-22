@@ -277,6 +277,8 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<()> {
     std::sync::LazyLock::force(&CPUS);
+    #[cfg(target_os = "linux")]
+    std::sync::LazyLock::force(&git::CORES);
     let cli = cli();
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.
@@ -332,6 +334,8 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         .load(clock.clone())
         .await
         .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
+    #[cfg(windows)]
+    git::require_supported().await?;
     let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));
     tokio::fs::create_dir_all(&root)
         .await
