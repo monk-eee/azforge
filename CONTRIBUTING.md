@@ -21,7 +21,11 @@ cargo deny --all-features --locked check
 
 Add a regression for a fix and update the affected contract and changelog.
 Give exact commands, outcomes and remaining gaps in the pull request.
-CI runs Rust checks on Linux, macOS and Windows and dependency policy on Linux.
+CI runs Rust checks on Linux, Intel macOS and Windows and dependency policy
+on Linux. A newer push to a PR cancels that PR's older checks only.
+Release runs the full suite on Apple silicon before packaging its archive.
+Linux and Windows archives and the image smoke tests can finish while a Mac
+is queued. Publishing still requires all checks, six archives and both image tests.
 
 ## Release preparation
 
