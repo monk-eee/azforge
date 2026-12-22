@@ -69,8 +69,7 @@ class Target:
         if self.kind == "plain":
             args = [sys.executable, str(HERE / "baseline.py"), "--root", str(self.root)]
         else:
-            args = [str(self.bench.server), "serve", "--port", "0", "--admin-port", "0", "--data-dir",
-                    str(self.root), "--shutdown-on-stdin-eof", *self.bench.server_args]
+            args = self.bench.command(self.root)
         self.log = open(self.bench.work / f"{self.kind}.log", "ab")
         begin = monotonic()
         self.process = self.tree.spawn(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
@@ -84,6 +83,9 @@ class Target:
         if self.kind == "azforge":
             urlopen(f"{self.url}/readyz", timeout=30).read()
             self.startup = monotonic() - begin
+            if self.bench.image:
+                # Account for the container, not for the client that started it.
+                self.tree.roots = [int(self.bench.engine("inspect", "-f", "{{.State.Pid}}", self.bench.container))]
             request = Request(f"{self.url}/app/installations/42/access_tokens", method="POST",
                               data=b'{"permissions":{"contents":"write"}}',
                               headers={"Authorization": "Bearer azforge-app"})
@@ -98,6 +100,8 @@ class Target:
             self.process.wait(10)
         except subprocess.TimeoutExpired:
             self.process.kill()
+            if self.bench.image and self.kind == "azforge":
+                self.bench.engine("kill", self.bench.container)
         self.tree.close()
         self.process.wait()
         self.process.stdout.close()
@@ -191,7 +195,8 @@ class SlowClient:
 class Bench:
     def __init__(self, args):
         self.args, self.work = args, args.work.resolve()
-        self.server, self.server_args = args.server.resolve(), args.server_arg
+        self.server, self.server_args, self.image = args.server, args.server_arg, args.image
+        self.containers, self.container = 0, None
         self.scratch = self.work / "run" / "clients"
         remove(self.work / "run")
         self.scratch.mkdir(parents=True)
@@ -206,10 +211,22 @@ class Bench:
         self.template = self.work / "run" / "template"
         self.template.mkdir()
         # Let Azforge lay out its own data directory; plain Git serves the same one.
-        subprocess.run([str(self.server), "serve", "--port", "0", "--admin-port", "0", "--data-dir",
-                        str(self.template), "--shutdown-on-stdin-eof"], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, check=True, env=client_env())
+        subprocess.run(self.command(self.template), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       check=True, env=client_env())
         self.counter = 0
+
+    def command(self, root):
+        serve = ["serve", "--port", "0", "--admin-port", "0", "--shutdown-on-stdin-eof", *self.server_args]
+        if not self.image:
+            return [str(self.server.resolve()), *serve, "--data-dir", str(root)]
+        self.containers += 1
+        self.container = f"azforge-proof-perf-{os.getpid()}-{self.containers}"
+        return [self.args.engine, "run", "--rm", "-i", "--name", self.container, "--network", "host",
+                "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{root}:/data", self.image, *serve,
+                "--data-dir", "/data"]
+
+    def engine(self, *args):
+        return subprocess.check_output([self.args.engine, *args], env=client_env(), text=True)
 
     def tally(self, row):
         key = (row["dataset"], row["scenario"], row["system"], row.get("n"))
@@ -594,7 +611,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(required=True)
     run = commands.add_parser("run", help="measure a server build")
-    run.add_argument("--server", type=Path, required=True, help="path to the azforge binary")
+    source = run.add_mutually_exclusive_group(required=True)
+    source.add_argument("--server", type=Path, help="path to the azforge binary")
+    source.add_argument("--image", help="container image to measure instead (Linux hosts only)")
+    run.add_argument("--engine", default="docker", help="container command used with --image")
     run.add_argument("--server-arg", action="append", default=[], help="extra `azforge serve` argument")
     run.add_argument("--work", type=Path, required=True, help="scratch and results; large needs 25 GiB free")
     run.add_argument("--data", type=Path, help="where generated repositories are cached (default: --work)")

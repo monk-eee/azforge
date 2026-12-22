@@ -4,21 +4,21 @@ name: Benchmark
 on:
   workflow_dispatch:
     inputs:
+      source:
+        description: Azforge branch, tag or commit to measure (blank for the selected branch)
+        required: false
+        type: string
       reps:
         description: Repetitions per test (blank for the defaults)
         required: false
         type: string
-  # Needed until this file reaches the default branch.
+  # Needed until this file reaches the default branch. Measures the branch named below.
   push:
     branches: [perf/benchmark]
-    paths: [".github/workflows/benchmark.yml", "scripts/bench/*.py", "src/**", "Cargo.lock"]
+    paths: [".github/workflows/benchmark.yml", "scripts/bench/*.py"]
 
 permissions:
   contents: read
-
-concurrency:
-  group: benchmark-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   measure:
@@ -36,6 +36,10 @@ jobs:
           - name: large
             key: large
             datasets: large
+          - name: medium, in the container image
+            key: container
+            datasets: medium
+            image: azforge-proof-perf:bench
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -44,14 +48,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustup show
-      - run: cargo build --release --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source || (github.event_name == 'push' && 'perf/streaming') || github.sha }}
+          path: target/source
+      - name: Build
+        working-directory: target/source
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          if [ -n "$IMAGE" ]; then
+            docker build --quiet --target source --tag "$IMAGE" .
+          else
+            rustup show
+            cargo build --release --locked
+          fi
       - name: Describe the machine
         run: |
           {
             echo "### ${{ matrix.name }}"
             echo
-            echo "\`$(git rev-parse --short HEAD)\` on $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')),"
+            echo "\`$(git -C target/source rev-parse --short HEAD)\` on $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')),"
             echo "$(free -g | awk '/^Mem/ {print $2}') GiB memory, $(git --version), kernel $(uname -r)"
           } >> "$GITHUB_STEP_SUMMARY"
           df -h .
@@ -59,11 +77,18 @@ jobs:
         env:
           DATASETS: ${{ matrix.datasets }}
           REPS: ${{ inputs.reps }}
+          IMAGE: ${{ matrix.image }}
         run: |
           mkdir -p "$WORK"
+          if [ -n "$IMAGE" ]; then
+            server=(--image "$IMAGE")
+          else
+            server=(--server target/source/target/release/azforge)
+          fi
+          label="$(git -C target/source rev-parse --short HEAD)"
           # shellcheck disable=SC2086
-          python3 -u scripts/bench/bench.py run --server target/release/azforge --work "$WORK" \
-            --label "$(git rev-parse --short HEAD)" --datasets $DATASETS ${REPS:+--reps "$REPS"}
+          python3 -u scripts/bench/bench.py run "${server[@]}" --work "$WORK" \
+            --label "$label" --datasets $DATASETS ${REPS:+--reps "$REPS"}
       - name: Summarise
         if: always()
         run: |
