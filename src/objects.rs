@@ -116,6 +116,41 @@ fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result
     Err(S::SERVICE_UNAVAILABLE.into())
 }
 
+fn exact_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
+    // A filesystem lookup may return a differently cased loose ref. gix
+    // reports the spelling it was asked for, not the spelling on disk.
+    match db.refs.try_find_loose(exact) {
+        Ok(Some(r)) if r.name.as_bstr() == exact => {
+            let path = r.name.to_path()?;
+            let stored = db
+                .git_dir()
+                .join(path)
+                .canonicalize()
+                .map_err(gix::Error::from_error)?;
+            if stored.ends_with(path) {
+                return Ok(r.target.try_id().map(ToOwned::to_owned));
+            }
+        }
+        Err(e)
+            if !e.downcast_any_ref::<std::io::Error>().is_some_and(|io| {
+                io.kind() == std::io::ErrorKind::InvalidFilename
+                    || cfg!(windows) && matches!(io.raw_os_error(), Some(87 | 123 | 206))
+            }) =>
+        {
+            return Err(e);
+        }
+        _ => {}
+    }
+    // Packed names need not be representable as files on this machine.
+    let Some(packed) = db.refs.cached_packed_buffer()? else {
+        return Ok(None);
+    };
+    Ok(packed
+        .try_find(exact)?
+        .filter(|r| r.name.as_bstr() == exact)
+        .map(|r| r.target()))
+}
+
 pub async fn resolve(
     repo: &Repo,
     name: &str,
@@ -138,11 +173,8 @@ pub async fn resolve(
                     if <&gix::refs::FullNameRef>::try_from(exact.as_str()).is_err() {
                         continue;
                     }
-                    if let Some(r) = db.try_find_reference(exact.as_str())?
-                        && r.name().as_bstr() == exact.as_str()
-                        && let Some(id) = r.try_id()
-                    {
-                        return Ok(Some(id.detach()));
+                    if let Some(id) = exact_ref(db, &exact)? {
+                        return Ok(Some(id));
                     }
                 }
                 Ok(None)

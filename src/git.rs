@@ -92,7 +92,7 @@ pub async fn seed(
     definitions: Vec<crate::catalog::Definition>,
     catalog: crate::catalog::Catalog,
 ) -> io::Result<crate::catalog::Catalog> {
-    use futures_util::{StreamExt, TryStreamExt};
+    use futures_util::StreamExt;
     let path = root.to_owned();
     let store_lock = Arc::new(
         exec::spawn_blocking(move || lock_store(&path))
@@ -100,12 +100,27 @@ pub async fn seed(
             .map_err(io::Error::other)??,
     );
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let rows = futures_util::stream::iter(definitions)
-        .map(|definition| open(root, definition, store_lock.clone()))
-        .buffered(workers)
-        .try_collect()
-        .await?;
-    Ok(catalog.attach(rows))
+    // Finish independent imports even when another repository cannot publish.
+    let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
+        .map(|(index, definition)| {
+            let lock = store_lock.clone();
+            async move {
+                let route = definition.route.clone();
+                let result = open(root, definition, lock)
+                    .await
+                    .map_err(|e| io::Error::other(format!("repository {route}: {e}")));
+                (index, result)
+            }
+        })
+        .buffer_unordered(workers.max(2))
+        .collect::<Vec<_>>()
+        .await;
+    rows.sort_unstable_by_key(|(index, _)| *index);
+    Ok(catalog.attach(
+        rows.into_iter()
+            .map(|(_, row)| row)
+            .collect::<io::Result<_>>()?,
+    ))
 }
 
 async fn open(
@@ -151,14 +166,21 @@ async fn open(
                 false,
             )?;
             drop(output);
-            crate::import::folder(path, &definition.default_branch, &mut input).await?;
+            crate::import::folder(path, &definition.default_branch, &mut input)
+                .await
+                .map_err(crate::import::at(path))?;
             drop(input);
             if !git.0.wait().await?.success() {
-                return Err(io::Error::other("folder import failed"));
+                return Err(io::Error::other(format!(
+                    "could not import folder {}",
+                    path.display()
+                )));
             }
         }
         if let Some(crate::import::Source::Bare(path)) = &definition.source {
-            let branch = crate::bare::import(path, staging.path(), &store_lock).await?;
+            let branch = crate::bare::import(path, staging.path(), &store_lock)
+                .await
+                .map_err(crate::import::at(path))?;
             fs::write(
                 staging.path().join("HEAD"),
                 format!("ref: refs/heads/{branch}\n"),
@@ -215,6 +237,15 @@ async fn open(
 }
 
 async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for millis in [20, 40, 80, 160, 320, 400] {
+        match fs::rename(staged, dir).await {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            }
+            result => return result,
+        }
+    }
     fs::rename(staged, dir).await
 }
 
