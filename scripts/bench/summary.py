@@ -126,14 +126,21 @@ def report(work: Path):
         headings = [names[name] for name in ("plain", *builds)] + [f"{names[name]} / plain" for name in builds]
         if any(not scenario.startswith("rest-") for scenario, _ in tests):
             table(["Git over HTTP, seconds", *headings], lines(False, times("seconds", "s")))
+            if first.get("checked"):
+                shares = ", ".join(f"{names[name]} takes {ratio(first[name], first['checked'], 'seconds')} as long"
+                                   for name in builds if any(row["ok"] for row in first.get(name, [])))
+                print("\nAzforge checks every object in a push, which plain Git does not do unless told to. With that "
+                      f"check on, plain Git's first push takes {result(first['checked'], 'seconds', 's')}"
+                      + (f"; {shares}." if shares else "."))
         if any(scenario.startswith("rest-") for scenario, _ in tests):
             table(["API reads, typical ms", *headings], lines(True, times("p50_ms", " ms")))
             batch = [[f"{TESTS[scenario]}, {n} at once", spread([r["p50_ms"] for r in systems["batch"]], " ms"),
                       spread([r["rps"] for r in systems["batch"]])]
                      for (scenario, n), systems in tests.items() if "batch" in systems]
-            print("\nReading the same files from a `git cat-file --batch` process that is already running, one per "
-                  "client, for comparison with a server that never starts Git:")
-            table(["", "Typical", "Reads/s"], batch)
+            if batch:
+                print("\nReading the same files from a `git cat-file --batch` process that is already running, one per "
+                      "client, for comparison with a server that never starts Git:")
+                table(["", "Typical", "Reads/s"], batch)
         print("\n<details><summary>Throughput, slowest requests, memory and CPU</summary>")
         if any(scenario.startswith("rest-") for scenario, _ in tests):
             def rates(systems, builds=builds):
@@ -145,7 +152,7 @@ def report(work: Path):
         print("\nPeak memory in MiB for the server and every Git process it started, added together. *Private* is "
               "heap and stacks. *Total* also counts program code and the parts of the repository Git has mapped, "
               "which the system can drop when it needs the memory. Plain Git includes the Python test server "
-              "(about 10 MiB private), except for reads, where it is only the Git commands.")
+              "(about 10 MiB private). It has no figures for reads, where most commands finish too quickly to measure.")
 
         def usage(systems, builds=builds):
             every = [row for rows in systems.values() for row in rows]

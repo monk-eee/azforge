@@ -57,6 +57,7 @@ class Handler(BaseHTTPRequestHandler):
             REQUEST_METHOD=self.command, CONTENT_TYPE=self.headers.get("content-type", ""),
             GIT_PROTOCOL=self.headers.get("git-protocol", ""), REMOTE_ADDR="127.0.0.1",
             HTTP_CONTENT_ENCODING=self.headers.get("content-encoding", ""),
+            settings=self.server.settings,
         )
         child = subprocess.Popen([self.server.backend], env=env, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
@@ -116,9 +117,11 @@ class Server(ThreadingHTTPServer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--check-objects", action="store_true", help="verify every pushed object")
     args = parser.parse_args()
     server = Server(("127.0.0.1", 0), Handler)
     server.root = args.root
+    server.settings = {"receive.fsckObjects": "true"} if args.check_objects else {}
     core = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip())
     server.backend = str(core / ("git-http-backend.exe" if WINDOWS else "git-http-backend"))
     print(json.dumps({"git": f"http://127.0.0.1:{server.server_port}"}), flush=True)

@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 env:
-  NEW: ${{ inputs.new || (github.event_name == 'push' && '2bd2a9cf499f10409a03ec4b783f458794441427') || github.sha }}
+  NEW: ${{ inputs.new || (github.event_name == 'push' && '29647b94ed542a8ffc7b775b39b579962b83c471') || github.sha }}
   OLD: ${{ inputs.old || 'd9321f6214fbbe1804df37c13798c504e65fa469' }}
 
 jobs:
@@ -43,9 +43,22 @@ jobs:
           - name: medium, in the container image
             key: container
             args: --datasets medium
-          - name: small operations with and without TCP_NODELAY
-            key: nodelay
-            args: --datasets small medium --scenarios clone shallow fetch push-small --reps 10
+          # One change at a time: each compares a commit with the one before it.
+          - name: only the download change
+            key: only-download
+            args: --datasets medium large --scenarios clone shallow pack parallel-clone parallel-pack
+            old: fb2f0c808b8358aeb14875c0d4af40ef7b68ae88
+            new: 046fc557d5f779f22bf8088608e29fa7ee3d14e3
+          - name: only the push change
+            key: only-push
+            args: --datasets medium large --scenarios push-small push-all clone-while-pushing
+            old: 046fc557d5f779f22bf8088608e29fa7ee3d14e3
+            new: 80a2bc80756e610d4c607b662b6104b5c17c6443
+          - name: only the history change
+            key: only-history
+            args: --datasets medium large --scenarios history rest-commit
+            old: 80a2bc80756e610d4c607b662b6104b5c17c6443
+            new: 29647b94ed542a8ffc7b775b39b579962b83c471
           - name: system calls
             key: trace
             args: --datasets medium --trace
@@ -63,20 +76,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ${{ env.NEW }}
+          ref: ${{ matrix.new || env.NEW }}
           path: target/new
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ${{ matrix.key == 'nodelay' && env.NEW || env.OLD }}
+          ref: ${{ matrix.old || env.OLD }}
           path: target/old
       - name: Build
         run: |
           mkdir -p "$WORK"
-          if [ "$KEY" = nodelay ]; then
-            sed -i 's/set_nodelay(true)/set_nodelay(false)/' target/old/src/transport.rs
-            if git -C target/old diff --quiet; then echo "no TCP_NODELAY to switch off"; exit 1; fi
-          fi
           if [ "$KEY" = container ]; then
             docker build --quiet --target source --tag azforge-proof-perf-new target/new
             docker build --quiet --target source --tag azforge-proof-perf-old target/old
@@ -118,7 +127,7 @@ jobs:
             old=/usr/local/bin/azforge-old
           fi
           name=Old
-          if [ "$KEY" = nodelay ]; then name="New without TCP_NODELAY"; fi
+          case "$KEY" in only-*) name="Commit before" ;; esac
           # shellcheck disable=SC2086
           "${run[@]}" python3 -u scripts/bench/bench.py run --server "$new" --old "$old" --old-name "$name" \
             --work "$WORK" --place "$PLACE" $ARGS | tee "$WORK/output.txt"
@@ -156,7 +165,7 @@ jobs:
           path: target/results
       - name: Write the comparison
         run: |
-          rm -rf target/results/benchmark-nodelay target/results/benchmark-trace
+          rm -rf target/results/benchmark-only-* target/results/benchmark-trace
           {
             echo "### Azforge compared with plain Git"
             echo

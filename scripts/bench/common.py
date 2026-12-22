@@ -10,12 +10,12 @@ import sys
 WINDOWS = sys.platform == "win32"
 
 
-def client_env(token=None, **extra):
+def client_env(token=None, settings=None, **extra):
     """An environment where Git ignores the user's own configuration."""
     env = {key: os.environ[key] for key in
            ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE")
            if key in os.environ}
-    settings = {"gc.auto": "0", "maintenance.auto": "false", "safe.directory": "*",
+    settings = {**(settings or {}), "gc.auto": "0", "maintenance.auto": "false", "safe.directory": "*",
                 "user.name": "Fixture", "user.email": "fixture@example.invalid"}
     if token:
         settings["http.extraHeader"] = f"Authorization: Bearer {token}"

@@ -41,6 +41,8 @@ HERE = Path(__file__).parent
 CLIENT_TIMEOUT = 1800
 FULL = ["startup", "clone", "cold-clone", "shallow", "fetch", "push-small", "push-all", "pack",
         "parallel-clone", "parallel-pack", "clone-while-pushing", "slow-client", "history", "rest"]
+# "rest-commit" is the part of "rest" that reads path history.
+CHOICES = [*FULL, "rest-commit"]
 PLANS = {
     "small": dict(reps=7, scenarios=["startup", "clone", "shallow", "fetch", "push-small", "push-all",
                                      "parallel-clone", "history", "rest"], parallel=[1, 4, 16, 32]),
@@ -70,8 +72,9 @@ class Target:
 
     def start(self):
         self.tree = Tree()
-        if self.kind == "plain":
+        if self.kind not in self.bench.builds:
             args = [sys.executable, str(HERE / "baseline.py"), "--root", str(self.root)]
+            args += ["--check-objects"] if self.kind == "checked" else []
         else:
             args = self.bench.command(self.kind, self.root)
         self.log = open(self.bench.work / f"{self.kind}.log", "ab")
@@ -84,7 +87,7 @@ class Target:
         self.url = json.loads(line)["git"]
         self.port = int(self.url.rsplit(":", 1)[1])
         self.token = None
-        if self.kind != "plain":
+        if self.kind in self.bench.builds:
             urlopen(f"{self.url}/readyz", timeout=30).read()
             self.startup = monotonic() - begin
             request = Request(f"{self.url}/app/installations/42/access_tokens", method="POST",
@@ -291,14 +294,14 @@ class Bench:
                     raise WindowClosed
                 self.record(scenario, system, pair=pair, **operation(system))
 
-    def single(self, scenario, reps, act, prepare=None):
+    def single(self, scenario, reps, act, prepare=None, systems=None):
         def operation(system):
             target = self.targets[system]
             context = prepare(target) if prepare else None
             with self.meter(target) as (clients, usage):
                 result = act(clients, target, context)
             return {**usage, **result}
-        self.turns(scenario, reps, operation)
+        self.turns(scenario, reps, operation, systems)
 
     def parallel(self, scenario, n, reps, act, around=None):
         def operation(system):
@@ -357,7 +360,10 @@ class Bench:
             if result["ok"] and git(["rev-parse", "main"], cwd=target.root / "gh-other") != self.info["main"]:
                 raise RuntimeError("push reported success but main is wrong")
             return result
-        self.single("push-all", reps, act, prepare)
+        # Azforge checks every pushed object. Git can too, but does not by default.
+        self.targets["checked"] = Target(self, "checked", self.home)
+        self.single("push-all", reps, act, prepare, (*self.systems, "checked"))
+        self.targets.pop("checked").close()
 
     def fetch(self, reps):
         def prepare(_target):
@@ -464,6 +470,8 @@ class Bench:
             "commit-recent": commit([info["file"]]), "commit-old": commit([info["midway"]]),
             "commit-varied": commit(files), "branches": [("branches", ["for-each-ref", "refs/heads"])],
         }
+        if "rest" not in (self.args.scenarios or ["rest"]):
+            reads = {name: requests for name, requests in reads.items() if name.startswith("commit")}
         for name, requests in reads.items():
             paths = [f"{base}/{path}" for path, _ in requests]
             commands_used = [command for _, command in requests]
@@ -474,7 +482,7 @@ class Bench:
                         with self.meter(target) as (clients, usage):
                             samples = self.load(clients, target, paths, n, seconds)
                         return {**usage, **summarise(samples, n, seconds)}
-                    # Here the Git commands are what is being measured, so meter those.
+                    # Many of these commands finish too quickly to sample, so report no memory for them.
                     commands = Tree()
                     try:
                         with Meter(commands) as meter:
@@ -482,7 +490,7 @@ class Bench:
                             samples = run(commands, commands_used, n, seconds)
                     finally:
                         commands.close()
-                    return {**meter.result, "server_cores": None, **summarise(samples, n, seconds)}
+                    return {"other_cores": meter.result["other_cores"], **summarise(samples, n, seconds)}
                 extra = ("batch",) if name.startswith("file") else ()
                 self.turns(f"rest-{name}", min(reps, 3), operation, (*self.systems, *extra), n)
         # The most this load generator can drive, using a request that does no work.
@@ -563,7 +571,8 @@ class Bench:
         self.push_repo = self.path("pusher")
         link_tree(self.home / "client-push.git", self.push_repo)
         reps = self.args.reps or plan["reps"]
-        wanted = [s for s in plan["scenarios"] if not self.args.scenarios or s in self.args.scenarios]
+        chosen = self.args.scenarios or plan["scenarios"]
+        wanted = [s for s in plan["scenarios"] if s in chosen or (s == "rest" and "rest-commit" in chosen)]
         self.targets = {}
         try:
             if "startup" in wanted:
@@ -641,7 +650,7 @@ def main():
     run.add_argument("--data", type=Path, help="where generated repositories are cached (default: --work)")
     run.add_argument("--place", default="this machine", help="where this ran, for the report")
     run.add_argument("--datasets", nargs="+", choices=PLANS, default=["small", "many-refs", "medium"])
-    run.add_argument("--scenarios", nargs="+", choices=FULL)
+    run.add_argument("--scenarios", nargs="+", choices=CHOICES)
     run.add_argument("--reps", type=int)
     run.add_argument("--minutes", type=float, help="start nothing new after this long; rerun to continue")
     run.add_argument("--trace", action="store_true", help="count system calls with strace instead of timing (Linux)")
