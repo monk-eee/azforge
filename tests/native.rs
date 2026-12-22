@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "native/regressions.rs"]
+mod regressions;
+
 struct Server {
     child: Child,
     git: String,
@@ -35,6 +38,9 @@ impl Server {
         Self::configured(dir, host, None)
     }
     fn configured(dir: &Path, host: Option<&str>, app_key: Option<&Path>) -> Self {
+        Self::with_args(dir, host, app_key, &[])
+    }
+    fn with_args(dir: &Path, host: Option<&str>, app_key: Option<&Path>, extra: &[&str]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_azforge"));
         if let Some(path) = app_key {
             cmd.args(["serve", "--github-app-public-key"])
@@ -43,7 +49,7 @@ impl Server {
         } else {
             cmd.arg("serve");
         }
-        cmd.env_remove("AZUNIVERSE_ADMIN_URL");
+        cmd.args(extra).env_remove("AZUNIVERSE_ADMIN_URL");
         if let Some(host) = host {
             cmd.env("AZUNIVERSE_ADMIN_URL", host);
         }

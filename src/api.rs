@@ -1,10 +1,6 @@
-use crate::{
-    Forge, Reply, auth, browse,
-    git::{LIMIT, Repo},
-};
+use crate::{Forge, Reply, auth, browse, git::Repo, transport};
 use axum::{
     Json,
-    body::to_bytes,
     extract::{Query, Request},
     http::{Method, StatusCode as S},
     response::IntoResponse,
@@ -22,13 +18,30 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     if req.method() == Method::GET && req.uri().path() == "/readyz" {
         return Ok(S::OK.into_response());
     }
-    let token = auth::credential(req.headers())?;
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
+    let installation_route = path.starts_with("/octo/")
+        || path == "/installation/token"
+        || path
+            .strip_prefix("/repos/octo/")
+            .is_some_and(|rest| !matches!(rest.split_once('/'), Some((_, "installation"))));
+    let token = auth::credential(&parts.headers, installation_route)?;
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.slots.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| S::SERVICE_UNAVAILABLE)?
+    .map_err(|_| S::SERVICE_UNAVAILABLE)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
     for repo in &app.repos {
-        if let Some(tail) = path.strip_prefix(repo.route) {
+        let tail = path.strip_prefix(repo.route).or_else(|| {
+            repo.route
+                .strip_suffix(".git")
+                .and_then(|short| path.strip_prefix(short))
+        });
+        if let Some(tail) = tail {
             let advertise = tail == "/info/refs" && method == Method::GET;
             let service = if advertise {
                 q.get("service").ok_or(S::BAD_REQUEST)?.as_str()
@@ -43,11 +56,9 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
                 _ => return Err(S::NOT_FOUND),
             };
             auth::authorize(app, repo, &token, write).await?;
-            let bytes = to_bytes(body, LIMIT)
-                .await
-                .map_err(|_| S::PAYLOAD_TOO_LARGE)?;
+            let bytes = transport::git_body(&parts.headers, body).await?;
             auth::authorize(app, repo, &token, write).await?;
-            return repo.rpc(write, advertise, &bytes).await;
+            return repo.rpc(write, advertise, bytes, permit).await;
         }
     }
     if method == Method::DELETE && path == "/installation/token" {
@@ -57,9 +68,8 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
         return Ok(S::NO_CONTENT.into_response());
     }
     if method == Method::POST && path == "/app/installations/42/access_tokens" {
-        let bytes = to_bytes(body, 16384)
-            .await
-            .map_err(|_| S::PAYLOAD_TOO_LARGE)?;
+        crate::app_jwt::authorize(app, &parts.headers, &token)?;
+        let bytes = transport::bounded(body, 16384).await?;
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
         return auth::issue(app, &bytes).await;
     }
@@ -86,7 +96,7 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
 async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
     if op.is_empty() {
         return json_response(
-            json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.git,repo.route)}),
+            json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.public_url,repo.route)}),
         );
     }
     if let Some(path) = op.strip_prefix("contents/") {
@@ -101,7 +111,10 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         );
     }
     if let Some(reference) = op.strip_prefix("commits/") {
-        let sha = browse::resolve(repo, reference).await?;
+        let reference = percent_encoding::percent_decode_str(reference)
+            .decode_utf8()
+            .map_err(|_| S::BAD_REQUEST)?;
+        let sha = browse::resolve(repo, &reference).await?;
         let message = repo.text(&["log", "-1", "--format=%B", &sha]).await?;
         let tree = repo
             .text(&["rev-parse", &format!("{sha}^{{tree}}")])
@@ -111,10 +124,13 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         );
     }
     if let Some(reference) = op.strip_prefix("git/trees/") {
-        let tree = if browse::is_sha(reference) {
-            reference.to_owned()
+        let reference = percent_encoding::percent_decode_str(reference)
+            .decode_utf8()
+            .map_err(|_| S::BAD_REQUEST)?;
+        let tree = if browse::is_sha(&reference) {
+            reference.into_owned()
         } else {
-            browse::resolve(repo, reference).await?
+            browse::resolve(repo, &reference).await?
         };
         let items = browse::tree(repo, &tree, "", q.contains_key("recursive")).await?;
         return json_response(json!({"sha":tree,"tree":items,"truncated":false}));
@@ -157,7 +173,7 @@ async fn azure(app: &Forge, path: &str, token: &str, q: &Params) -> Reply {
         .find(|r| r.project == Some(name))
         .ok_or(S::NOT_FOUND)?;
     let id = "00000000-0000-4000-8000-000000000201";
-    let item = json!({"id":id,"name":"docs","project":project,"defaultBranch":"refs/heads/main","remoteUrl":format!("{}{}",app.git,repo.route)});
+    let item = json!({"id":id,"name":"docs","project":project,"defaultBranch":"refs/heads/main","remoteUrl":format!("{}{}",app.public_url,repo.route)});
     if rest.is_empty() {
         return json_response(json!({"count":1,"value":[item]}));
     }
@@ -168,6 +184,9 @@ async fn azure(app: &Forge, path: &str, token: &str, q: &Params) -> Reply {
     }
     if op.is_empty() {
         return json_response(item);
+    }
+    if op == "refs" {
+        return azure_refs(repo, q).await;
     }
     let sha = browse::resolve(
         repo,
@@ -193,16 +212,29 @@ async fn azure(app: &Forge, path: &str, token: &str, q: &Params) -> Reply {
                 json!({"objectId":object,"commitId":sha,"path":format!("/{path}"),"content":content}),
             )
         }
-        "refs" => {
-            let (branches, tags) = browse::refs(repo).await?;
-            let mut values = Vec::new();
-            for (kind, items) in [("heads", branches), ("tags", tags)] {
-                for item in items {
-                    values.push(json!({"name":format!("refs/{kind}/{}",item["name"].as_str().ok_or(S::INTERNAL_SERVER_ERROR)?),"objectId":item["sha"]}))
-                }
-            }
-            json_response(json!({"count":values.len(),"value":values}))
-        }
         _ => Err(S::NOT_FOUND),
     }
+}
+
+async fn azure_refs(repo: &Repo, q: &Params) -> Reply {
+    if q.keys()
+        .any(|key| !matches!(key.as_str(), "api-version" | "filter"))
+    {
+        return Err(S::BAD_REQUEST);
+    }
+    let prefix = q.get("filter").map_or("", String::as_str);
+    let (branches, tags) = browse::refs(repo).await?;
+    let mut values = Vec::new();
+    for (kind, items) in [("heads", branches), ("tags", tags)] {
+        for item in items {
+            let name = format!(
+                "{kind}/{}",
+                item["name"].as_str().ok_or(S::INTERNAL_SERVER_ERROR)?
+            );
+            if name.starts_with(prefix) {
+                values.push(json!({"name":format!("refs/{name}"),"objectId":item["sha"]}))
+            }
+        }
+    }
+    json_response(json!({"count":values.len(),"value":values}))
 }

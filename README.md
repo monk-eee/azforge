@@ -39,7 +39,8 @@ There is no upstream, Azure token exchange, SSH, LFS or native
 TLS termination. For HTTPS use a private TLS proxy with a trusted test
 certificate, not disabled certificate verification.
 
-Four concurrent operations, 8 MiB Git request/output limits, 20 seconds
+Four concurrent operations, 8 MiB Git requests (before and after
+gzip decoding), streamed clone and fetch responses, 20 seconds
 per native command, a 64 MiB pre-push storage budget per repository and
 16,384 entries per inspection are intended for small documentation sites.
 Use a filesystem quota for a hard disk limit: ref/pack overhead can exceed
@@ -77,7 +78,9 @@ Linux, macOS and Windows, and a Linux image for both architectures at
 `ghcr.io/monk-eee/azforge`. Linux archives target glibc 2.35 or later.
 Unlike a direct `serve` invocation, the prebuilt container is intended for
 an isolated network and binds its Git port to all container interfaces.
-Do not expose it publicly. The release workflow requires the container
+Publish only to loopback (`-p 127.0.0.1:10070:10070`). The synthetic
+credentials are public: never expose this port to untrusted clients.
+The release workflow requires the container
 packaging to be present before preview or publication. Crates.io publishing
 and a Homebrew tap are follow-ups. See the [changelog](CHANGELOG.md),
 [contributor guide](CONTRIBUTING.md) and [security policy](SECURITY.md).

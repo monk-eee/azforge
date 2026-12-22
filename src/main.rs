@@ -3,6 +3,7 @@ mod app_jwt;
 mod auth;
 mod browse;
 mod git;
+mod transport;
 
 use axum::{
     Json, Router,
@@ -30,6 +31,9 @@ enum Cli {
         admin_port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         bind: Ipv4Addr,
+        /// Origin advertised by provider APIs (does not change local discovery)
+        #[arg(long,value_parser=transport::public_origin)]
+        public_url: Option<String>,
         #[arg(long, alias = "location")]
         data_dir: Option<PathBuf>,
         #[arg(long, conflicts_with = "data_dir")]
@@ -52,17 +56,15 @@ struct Forge {
     clock: Arc<dyn azuniverse_clock::Clock>,
     ttl: u32,
     git: String,
+    public_url: String,
     repos: Vec<git::Repo>,
     tokens: Mutex<auth::Tokens>,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
 }
 type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
-    let Ok(_permit) = app.slots.try_acquire() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
     match tokio::time::timeout(Duration::from_secs(45), api::handle(&app, req)).await {
         Ok(Ok(r)) => r,
         Ok(Err(StatusCode::UNAUTHORIZED)) => (
@@ -133,6 +135,7 @@ async fn main() -> io::Result<()> {
         port,
         admin_port,
         bind,
+        public_url,
         data_dir,
         shutdown_on_stdin_eof,
         token_ttl_seconds,
@@ -180,9 +183,10 @@ async fn main() -> io::Result<()> {
         clock: Arc::new(azuniverse_clock::SystemClock),
         ttl: token_ttl_seconds,
         git: git.clone(),
+        public_url: public_url.unwrap_or_else(|| git.clone()),
         repos,
         tokens: Mutex::default(),
-        slots: Semaphore::new(4),
+        slots: Arc::new(Semaphore::new(4)),
     });
     let stop = Shutdown::new();
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
@@ -197,6 +201,7 @@ async fn main() -> io::Result<()> {
             }),
         )
         .fallback(browse::admin)
+        .layer(axum::middleware::from_fn(transport::local_admin))
         .with_state(app.clone());
     let service = Router::new().fallback(data).with_state(app);
     println!("{}", json!({"admin":admin,"git":git}));
@@ -206,18 +211,8 @@ async fn main() -> io::Result<()> {
             announce(stop.clone(), admin, git, port).await;
             Ok(())
         },
-        async {
-            let s = stop.clone();
-            axum::serve(listener, service)
-                .with_graceful_shutdown(async move { s.wait().await })
-                .await
-        },
-        async {
-            let s = stop.clone();
-            axum::serve(admin_listener, admin_router)
-                .with_graceful_shutdown(async move { s.wait().await })
-                .await
-        }
+        transport::serve(listener, service, stop.clone()),
+        transport::serve(admin_listener, admin_router, stop.clone())
     )?;
     Ok(())
 }

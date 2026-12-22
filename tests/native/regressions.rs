@@ -1,0 +1,368 @@
+use super::*;
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+};
+
+#[test]
+fn token_scheme_only_authorizes_installation_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(dir.path(), None);
+    let read = app.token(json!({"repositories":["docs"]}));
+    for (path, token, status) in [
+        ("/repos/octo/docs", read.as_str(), 200),
+        ("/repos/octo/other", &read, 403),
+        ("/repos/octo/docs/installation", "azforge-app", 401),
+        (
+            "/acme/_apis/projects?api-version=7.0",
+            "azforge-reader",
+            401,
+        ),
+    ] {
+        let res = app
+            .http
+            .get(format!("{}{path}", app.git))
+            .header("authorization", format!("token {token}"))
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), status);
+    }
+}
+
+#[test]
+fn optional_grant_request_body_and_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(dir.path(), None);
+    for body in ["", "null", "{}"] {
+        let res = app
+            .http
+            .post(format!("{}/app/installations/42/access_tokens", app.git))
+            .bearer_auth("azforge-app")
+            .body(body)
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), 201);
+        let grant: Value = res.json().unwrap();
+        assert_eq!(grant["permissions"]["contents"], "read");
+        let timestamp = grant["expires_at"].as_str().unwrap();
+        assert!(timestamp.ends_with('Z') && !timestamp.contains('.'));
+    }
+    assert_eq!(app.issue(json!({"repositories":null})).status(), 422);
+}
+
+#[test]
+fn refs_filter_is_a_prefix_not_an_ignored_selector() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(dir.path(), None);
+    let base = "/acme/site/_apis/git/repositories/docs/refs?api-version=7.0";
+    let refs = app.get(&format!("{base}&filter=heads%2Fpre"), "azforge-reader", 200);
+    assert_eq!(refs["count"], 1);
+    assert_eq!(refs["value"][0]["name"], "refs/heads/preview");
+    assert_eq!(
+        app.get(&format!("{base}&filter=tags/"), "azforge-reader", 200)["count"],
+        0
+    );
+    app.get(
+        &format!("{base}&filterContains=main"),
+        "azforge-reader",
+        400,
+    );
+}
+
+#[test]
+fn encoded_refs_and_extensionless_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(&dir.path().join("store"), None);
+    let token = app.token(json!({"permissions":{"contents":"write"}}));
+    let url = format!("{}/octo/docs.git", app.git);
+    git(dir.path(), &token, &["clone", &url, "writer"], true);
+    git(
+        &dir.path().join("writer"),
+        &token,
+        &["push", "origin", "HEAD:refs/heads/feature/x"],
+        true,
+    );
+    let commit = app.get("/repos/octo/docs/commits/feature%2Fx", &token, 200);
+    let tree = app.get("/repos/octo/docs/git/trees/feature%2Fx", &token, 200);
+    assert_eq!(commit["sha"], tree["sha"]);
+    git(
+        dir.path(),
+        &token,
+        &["clone", url.trim_end_matches(".git"), "reader"],
+        true,
+    );
+}
+
+#[test]
+fn cumulative_pack_size_does_not_break_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(&dir.path().join("store"), None);
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    let token = "azforge-writer";
+    git(dir.path(), token, &["clone", &url, "writer"], true);
+    let work = dir.path().join("writer");
+    let mut bytes = vec![0; 5 * 1024 * 1024];
+    use ring::rand::SecureRandom;
+    for name in ["first.bin", "second.bin"] {
+        ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
+        std::fs::write(work.join(name), &bytes).unwrap();
+        git(&work, token, &["add", name], true);
+        git(&work, token, &["commit", "-m", name], true);
+        git(&work, token, &["push", "origin", "main"], true);
+    }
+    git(dir.path(), token, &["clone", &url, "fresh"], true);
+    assert!(std::fs::read(dir.path().join("fresh/second.bin")).unwrap() == bytes);
+}
+
+fn stalled(base: &str, request: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(base.strip_prefix("http://").unwrap()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream
+}
+
+#[test]
+fn stalled_issuance_does_not_starve_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(dir.path(), None);
+    let request = "POST /app/installations/42/access_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nAuthorization: Bearer invalid\r\n\r\n";
+    let mut bad: Vec<_> = (0..4).map(|_| stalled(&app.git, request)).collect();
+    let mut buf = [0u8; 32];
+    for s in &mut bad {
+        let n = s.read(&mut buf).unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 401"));
+    }
+    let mut idle: Vec<_> = (0..4)
+        .map(|_| stalled(&app.git, &request.replace("invalid", "azforge-app")))
+        .collect();
+    assert_eq!(
+        app.http
+            .get(format!("{}/readyz", app.git))
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    let n = idle[0].read(&mut buf).unwrap();
+    assert!(buf[..n].starts_with(b"HTTP/1.1 408"));
+}
+
+#[test]
+fn parallel_reads_wait_for_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(dir.path(), None);
+    let token = app.token(json!({}));
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                app.get("/repos/octo/docs/commits/main", &token, 200);
+            });
+        }
+    });
+}
+
+#[test]
+fn admin_rejects_remote_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(dir.path(), None);
+    for (host, status) in [
+        ("localhost", 200),
+        ("127.0.0.1:10071", 200),
+        ("rebind.example.invalid", 403),
+        ("localhost.example.invalid", 403),
+    ] {
+        let res = app
+            .http
+            .get(format!("{}/explorer/repos", app.admin))
+            .header("host", host)
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), status);
+    }
+}
+
+#[test]
+fn incomplete_headers_do_not_hold_the_store_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Server::start(dir.path(), None);
+    let mut stream = stalled(&app.git, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n");
+    app.admin("/health");
+    drop(app.child.stdin.take());
+    let mut bytes = Vec::new();
+    let result = stream.read_to_end(&mut bytes);
+    drop(stream);
+    assert!(
+        !matches!(result,Err(ref e) if matches!(e.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock))
+    );
+    drop(app);
+    drop(Server::start(dir.path(), None));
+}
+
+fn import(dir: &Path, branches: bool) {
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for n in 0..60 {
+        let name = if branches {
+            format!("many-{n}")
+        } else {
+            "main".to_owned()
+        };
+        writeln!(input,"commit refs/heads/{name}\ncommitter Fixture <fixture@example.invalid> 17000100{n:02} +0000\ndata 6\nlocal").unwrap();
+        if n == 0 || branches {
+            writeln!(input, "from refs/remotes/origin/main").unwrap()
+        }
+        writeln!(input).unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn real_git_clone_many_heads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = Server::start(&root.join("store"), None);
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    git(root, "azforge-reader", &["clone", &url, "writer"], true);
+    let work = root.join("writer");
+    import(&work, true);
+    git(&work, "azforge-writer", &["push", "--all", "origin"], true);
+    git(root, "azforge-reader", &["clone", &url, "fresh"], true);
+    assert_eq!(
+        git(
+            &root.join("fresh"),
+            "",
+            &["rev-parse", "origin/many-59"],
+            true
+        ),
+        git(&work, "", &["rev-parse", "many-59"], true)
+    );
+}
+
+#[test]
+fn real_git_fetch_with_local_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = Server::start(&root.join("store"), None);
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    for who in ["reader", "writer"] {
+        git(root, "azforge-reader", &["clone", &url, who], true);
+    }
+    let local = root.join("reader");
+    import(&local, false);
+    let remote = root.join("writer");
+    git(
+        &remote,
+        "",
+        &["commit", "--allow-empty", "-m", "Remote update"],
+        true,
+    );
+    git(&remote, "azforge-writer", &["push", "origin", "main"], true);
+    git(
+        &local,
+        "azforge-reader",
+        &[
+            "-c",
+            "fetch.negotiationAlgorithm=consecutive",
+            "fetch",
+            "origin",
+        ],
+        true,
+    );
+    assert_eq!(
+        git(&local, "", &["rev-parse", "origin/main"], true),
+        git(&remote, "", &["rev-parse", "HEAD"], true)
+    );
+}
+
+#[test]
+fn rejected_compression_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::start(dir.path(), None);
+    let url = format!("{}/acme/site/_git/docs/git-upload-pack", app.git);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::copy(
+        &mut std::io::repeat(0).take(8 * 1024 * 1024 + 1),
+        &mut encoder,
+    )
+    .unwrap();
+    let body = encoder.finish().unwrap();
+    for (encoding, status) in [("gzip", 413), ("x-gzip", 413), ("unsupported", 415)] {
+        let response = app
+            .http
+            .post(&url)
+            .bearer_auth("azforge-reader")
+            .header("Content-Encoding", encoding)
+            .body(body.clone())
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+}
+
+#[test]
+fn public_origin_only_changes_provider_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Server::with_args(
+        dir.path(),
+        None,
+        None,
+        &[
+            "--bind",
+            "0.0.0.0",
+            "--public-url",
+            "https://git.example.invalid:8443/",
+        ],
+    );
+    let token = app.token(json!({}));
+    assert_eq!(
+        app.get("/repos/octo/docs", &token, 200)["clone_url"],
+        "https://git.example.invalid:8443/octo/docs.git"
+    );
+    assert_eq!(
+        app.get(
+            "/acme/site/_apis/git/repositories/docs?api-version=7.0",
+            "azforge-reader",
+            200
+        )["remoteUrl"],
+        "https://git.example.invalid:8443/acme/site/_git/docs"
+    );
+    assert_eq!(
+        app.admin("/explorer/repos")["repos"][0]["cloneUrl"],
+        format!("{}/octo/docs.git", app.git)
+    );
+    for invalid in [
+        "ftp://example.invalid",
+        "http://user@example.invalid",
+        "http://example.invalid/a",
+        "https://example.invalid?x",
+        "http://example.invalid#fragment",
+    ] {
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_azforge"))
+                .args([
+                    "serve",
+                    "--port",
+                    "0",
+                    "--admin-port",
+                    "0",
+                    "--shutdown-on-stdin-eof",
+                    "--public-url",
+                    invalid
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}

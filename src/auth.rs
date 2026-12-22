@@ -17,13 +17,15 @@ pub struct Grant {
 }
 pub type Tokens = HashMap<String, Grant>;
 
-pub fn credential(headers: &HeaderMap) -> Result<String, S> {
+pub fn credential(headers: &HeaderMap, installation_route: bool) -> Result<String, S> {
     let (scheme, value) = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split_once(' '))
         .ok_or(S::UNAUTHORIZED)?;
-    if scheme.eq_ignore_ascii_case("bearer") {
+    if scheme.eq_ignore_ascii_case("bearer")
+        || (installation_route && scheme.eq_ignore_ascii_case("token"))
+    {
         return Ok(value.to_owned());
     }
     if scheme.eq_ignore_ascii_case("basic") {
@@ -100,6 +102,10 @@ enum Access {
 }
 
 pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
+    let body = match body.trim_ascii() {
+        b"" | b"null" => b"{}".as_slice(),
+        other => other,
+    };
     let req: Request = serde_json::from_slice(body).map_err(|_| S::UNPROCESSABLE_ENTITY)?;
     let installed = app.repos.iter().filter(|r| r.project.is_none());
     let repos = match (req.repositories, req.repository_ids) {
@@ -141,7 +147,9 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
         return Err(S::TOO_MANY_REQUESTS);
     }
     let token = uuid::Uuid::new_v4().to_string();
-    let expires = now + Duration::seconds(app.ttl.into());
+    let expires = (now + Duration::seconds(app.ttl.into()))
+        .replace_nanosecond(0)
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
     let expires_at = expires
         .format(&Rfc3339)
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
@@ -183,9 +191,10 @@ mod tests {
             clock: clock.clone(),
             ttl: 1,
             git: "http://127.0.0.1".into(),
+            public_url: "http://127.0.0.1".into(),
             repos: crate::git::seed(root.path()).await.unwrap(),
             tokens: Default::default(),
-            slots: tokio::sync::Semaphore::new(1),
+            slots: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let grant = issue(&app, br#"{"repositories":["docs"]}"#).await.unwrap();
         let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();

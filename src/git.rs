@@ -1,5 +1,9 @@
 use crate::Reply;
-use axum::{http::StatusCode as S, response::IntoResponse};
+use axum::{
+    body::{Body, Bytes},
+    http::StatusCode as S,
+    response::IntoResponse,
+};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -9,7 +13,8 @@ use std::{
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{OwnedSemaphorePermit, mpsc},
 };
 
 pub const LIMIT: usize = 8 * 1024 * 1024;
@@ -122,7 +127,7 @@ async fn inspect(dir: &Path) -> io::Result<u64> {
     Ok(used)
 }
 
-async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
+fn spawn(dir: &Path, args: &[&str]) -> io::Result<(Child, ChildStdin, ChildStdout)> {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).env_clear();
     for key in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
@@ -165,7 +170,7 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = cmd.spawn()?;
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("git stdin"))?;
@@ -173,6 +178,11 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("git stdout"))?;
+    Ok((child, stdin, stdout))
+}
+
+async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
+    let (mut child, mut stdin, stdout) = spawn(dir, args)?;
     let mut result = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), async {
         let ((), _, status) = tokio::try_join!(
@@ -204,6 +214,70 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
     .await?
 }
 
+// A clone may span many individually bounded pushes. Backpressure keeps only
+// two chunks queued, and the operation retains its slot until Git exits.
+async fn upload(
+    dir: &Path,
+    args: &[&str],
+    input: Bytes,
+    permit: OwnedSemaphorePermit,
+) -> Result<Body, S> {
+    let (mut child, mut stdin, mut stdout) =
+        spawn(dir, args).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+    let task = tokio::spawn(async move {
+        let _slot = permit;
+        let transfer = async {
+            let (_, _, status) = tokio::try_join!(
+                async {
+                    stdin.write_all(&input).await?;
+                    drop(stdin);
+                    Ok(())
+                },
+                async {
+                    let mut chunk = [0u8; 32 * 1024];
+                    loop {
+                        let n = stdout.read(&mut chunk).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        tx.send(Bytes::copy_from_slice(&chunk[..n]))
+                            .await
+                            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    }
+                    Ok(())
+                },
+                child.wait()
+            )?;
+            if !status.success() {
+                return Err(io::Error::other("upload-pack failed"));
+            }
+            Ok(())
+        };
+        tokio::select! {
+            ()=tx.closed()=>Err(io::ErrorKind::BrokenPipe.into()),
+            result=tokio::time::timeout(Duration::from_secs(20),transfer)=>result?,
+        }
+    });
+    let first = rx.recv().await.ok_or(S::BAD_REQUEST)?;
+    let stream = futures_util::stream::try_unfold(
+        (Some(first), rx, task),
+        |(first, mut rx, task)| async move {
+            let next = match first {
+                Some(data) => Some(data),
+                None => rx.recv().await,
+            };
+            if let Some(data) = next {
+                Ok::<_, io::Error>(Some((data, (None, rx, task))))
+            } else {
+                task.await.map_err(io::Error::other)??;
+                Ok(None)
+            }
+        },
+    );
+    Ok(Body::from_stream(stream))
+}
+
 impl Repo {
     pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, S> {
         run(&self.dir, args, &[]).await.map_err(|e| match e.kind() {
@@ -215,7 +289,13 @@ impl Repo {
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
     }
-    pub async fn rpc(&self, write: bool, advertise: bool, input: &[u8]) -> Reply {
+    pub async fn rpc(
+        &self,
+        write: bool,
+        advertise: bool,
+        input: Bytes,
+        permit: OwnedSemaphorePermit,
+    ) -> Reply {
         let op = if write { "receive-pack" } else { "upload-pack" };
         let mut args = vec![op, "--stateless-rpc"];
         let mut output = Vec::new();
@@ -228,6 +308,13 @@ impl Repo {
             "result"
         };
         args.push(".");
+        let headers = [
+            ("content-type", format!("application/x-git-{op}-{kind}")),
+            ("cache-control", "no-store".into()),
+        ];
+        if !write && !advertise {
+            return Ok((headers, upload(&self.dir, &args, input, permit).await?).into_response());
+        }
         let _guard = if write && !advertise {
             let guard = self.push.try_lock().map_err(|_| S::CONFLICT)?;
             let used = inspect(&self.dir)
@@ -241,17 +328,10 @@ impl Repo {
             None
         };
         output.extend(
-            run(&self.dir, &args, input)
+            run(&self.dir, &args, &input)
                 .await
                 .map_err(|_| S::BAD_REQUEST)?,
         );
-        Ok((
-            [
-                ("content-type", format!("application/x-git-{op}-{kind}")),
-                ("cache-control", "no-store".into()),
-            ],
-            output,
-        )
-            .into_response())
+        Ok((headers, output).into_response())
     }
 }
