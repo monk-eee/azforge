@@ -68,7 +68,7 @@ pub struct Import {
 
 impl Import {
     pub fn load(self, path: Option<&Path>, root: &Path) -> io::Result<Vec<Definition>> {
-        let rows = if let Some(target) = self.import {
+        let mut rows = if let Some(target) = self.import {
             let parts = target.split('/').collect::<Vec<_>>();
             let (org, project, repo) = match parts.as_slice() {
                 [owner, name] if owner.starts_with("github:") => (&owner[7..], None, *name),
@@ -126,6 +126,7 @@ impl Import {
         } else {
             samples()
         };
+        restore_ids(root, &mut rows)?;
         for def in &rows {
             if let Some(input) = &def.source
                 && !root.join(&def.id).try_exists()?
@@ -176,6 +177,73 @@ fn config_error(path: &Path, error: SeedError) -> io::Error {
         "invalid TOML setting or value".to_owned()
     };
     io::Error::other(format!("{}:{line}:{column}: {detail}", path.display()))
+}
+
+// Early stores recorded only a hash of the case-sensitive route. Recognize
+// exact and lowercase legacy names, and remember the original route on open.
+fn restore_ids(root: &Path, rows: &mut [Definition]) -> io::Result<()> {
+    if rows.iter().all(|r| r.sample) {
+        return Ok(());
+    }
+    let mut routes = std::collections::HashMap::new();
+    if root.try_exists()? {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let id = entry.file_name();
+            if !id.to_string_lossy().starts_with("repo-") || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let marker = entry.path().join("azforge-route");
+            let meta = match marker.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if !meta.is_file() || meta.len() > 65536 {
+                return Err(io::Error::other("invalid repository route marker"));
+            }
+            let route = std::fs::read_to_string(&marker)?;
+            if id != std::ffi::OsStr::new(&format!("repo-{}", key(&route).0)) {
+                return Err(io::Error::other("repository route does not match store"));
+            }
+            if let Some(other) = routes.insert(route.to_ascii_lowercase(), route) {
+                return Err(io::Error::other(format!(
+                    "ambiguous stores: repo-{} and {}",
+                    key(&other).0,
+                    id.to_string_lossy()
+                )));
+            }
+        }
+    }
+    for row in rows {
+        let lower = row.route.to_ascii_lowercase();
+        let mut original = routes.get(&lower);
+        for candidate in [&row.route, &lower] {
+            let id = format!("repo-{}", key(candidate).0);
+            if root.join(&id).try_exists()? {
+                if let Some(prev) = original
+                    && prev != candidate
+                {
+                    return Err(io::Error::other(format!(
+                        "ambiguous stores: repo-{} and {id}",
+                        key(prev).0
+                    )));
+                }
+                original = Some(candidate);
+            }
+        }
+        let route = original.unwrap_or(&lower);
+        let (hash, number) = key(route);
+        row.id = format!("repo-{hash}");
+        row.number = number;
+        if let Some((scope, _)) = route.trim_start_matches('/').split_once("/_git/")
+            && row.project.is_some()
+        {
+            row.project_id = uuid::Uuid::parse_str(&key(scope).0[..32])
+                .map_err(io::Error::other)?
+                .to_string();
+        }
+    }
+    Ok(())
 }
 
 fn name(v: &str, github_repo: bool) -> io::Result<()> {
@@ -231,7 +299,7 @@ pub(crate) fn branch(v: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn key(value: &str) -> (String, u64) {
+pub(crate) fn key(value: &str) -> (String, u64) {
     let hash = digest(&SHA256, value.as_bytes());
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&hash.as_ref()[..8]);

@@ -361,7 +361,7 @@ fn interrupted_packs_release_disk_without_restart() {
             .sum()
     }
     let before = disk(&repo.join("objects"));
-    for _ in 0..100 {
+    for attempt in 1..=100 {
         let mut peer = stalled(
             &app.git,
             &format!(
@@ -376,10 +376,14 @@ fn interrupted_packs_release_disk_without_restart() {
             std::thread::sleep(Duration::from_millis(5));
         }
         peer.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = Vec::new();
-        peer.read_to_end(&mut response).unwrap();
+        // A disconnected writer need not read an HTTP error. Wait for the
+        // actual disk cleanup before starting another interrupted upload.
+        drop(peer);
         while quarantine(&repo).is_some() {
-            assert!(std::time::Instant::now() < deadline);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "upload {attempt} left a quarantine"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }

@@ -35,6 +35,12 @@ to reopen it. Once a folder or bare repository has been imported, Azforge
 doesn't check its source again. Branch and tag lookups are case-sensitive,
 even when the filesystem isn't.
 
+Changing only capitalization of a repository or its owner keeps the same data and IDs.
+Older builds recorded only a hash of the original spelling. For an older
+mixed-case name, start once with its original spelling before changing
+case. If both the original and lowercase stores exist, startup reports
+both directories rather than choosing one.
+
 ### Start with a folder
 
 Add `folder = "pages"` beside `name` to make one commit from that folder.
@@ -136,7 +142,10 @@ GitHub `/git/refs/heads` and `/git/matching-refs/{ref}` return the whole
 matching set, not a page. GitHub directory contents default to 1,000 children;
 use Git trees for larger directories. Check `truncated` on recursive trees.
 
-The first filtered GitHub history page counts matching commits for the
+Unlike GitHub, `commits?path=README.md&per_page=1` omits `rel="last"`.
+This latest-file query reads one extra matching commit to decide whether
+to send `rel="next"` instead of walking the whole history for a count.
+Other filtered GitHub history requests count matching commits for the
 exact `last` link. Other pages share that count for the same commit SHA,
 path and filters. Each repository retains up to 1,024 counts and small pages
 combined, enough for a 500-file build within a 2 MiB log-text budget.
@@ -216,16 +225,20 @@ Asking for more than the installation grants returns 422.
 
 Installation grants expire after `--token-ttl-seconds` (1–3600, default
 3600) or on `DELETE /installation/token` authenticated with that grant.
-Expiry is checked on every use. Background cleanup removes expired grants
-from memory and disk at least once per minute, even without new requests.
+Expiry is checked on every use. Background cleanup checks for expired
+grants at least once per minute, even without new requests.
 There is no 1,024-grant cap. Selecting more than 500 repositories returns
 422. A repository outside the selection returns 404 on GitHub REST; a
 readable repository without the necessary permission returns 403.
 Only one GitHub App installation per owner is supported. A second
 `[[github]]` for the same owner prevents startup.
 With `--data-dir`, `.azforge-grants` preserves grant fingerprints,
-scope and absolute expiry, not bearer values. Protect the data directory
-against modification. Restarting rechecks the installation, App key,
+scope and absolute expiry, not bearer values. If another program holds the
+file open, `.azforge-grants.next` contains the latest committed snapshot
+and takes precedence on restart. Keep both files together. A failed write
+returns 500; a failed revocation still blocks the token in memory but
+may not survive restart. Protect the data directory against modification.
+Restarting rechecks the installation, App key,
 permissions and repository selection. Without `--data-dir`, grants are
 disposable. The fixture
 App bearer is not an installation grant and cannot clone or push.
@@ -271,7 +284,8 @@ Authenticated `OPTIONS /acme/_apis/git` advertises the commit, changes,
 batch, diff and item routes at 7.1 for an organization the caller can read.
 The legacy `Host: acme.visualstudio.com` header selects the same organization.
 With this header both `/site/_git/docs` and `/DefaultCollection/site/_git/docs`
-address the same repository.
+address the same repository. REST calls also accept either
+`/site/_apis/git/repositories` or `/DefaultCollection/site/_apis/git/repositories`.
 Other `*.visualstudio.com` organizations are denied. Empty path segments
 are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
 
@@ -317,9 +331,9 @@ Append `api-version=7.1` to these repository-relative requests:
 Changed-file pages count both the new path (`rename` or `edit, rename`)
 and the old path (`delete, sourceRename`). Deletes carry `originalObjectId`
 but not `objectId`. `changeCounts` covers the full change, including
-folders. Rename detection follows Git's `-M` similarity rules. Moving a
-directory may show a folder deletion and addition rather than a folder
-rename. Batch summaries do not include changes.
+folders. Rename detection follows Git's `-M` similarity rules. **Limitation:**
+moved folders appear as an addition and a deletion, not a folder rename.
+Batch summaries do not include changes.
 
 The fixed seed commits are `9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89`
 on `main` and `9845e2e061c0cf571858384c03b6b1f8ff8f403e` on `preview`.

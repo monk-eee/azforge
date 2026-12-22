@@ -14,7 +14,11 @@ pub fn route(path: &str) -> bool {
     if matches!(parts.next(), Some("repos" | "users" | "orgs" | "app")) {
         return false;
     }
-    matches!(parts.next(), Some("_apis" | "_git")) || matches!(parts.next(), Some("_apis" | "_git"))
+    parts.take(2).any(marker)
+}
+
+fn marker(part: &str) -> bool {
+    part.eq_ignore_ascii_case("_git") || part.eq_ignore_ascii_case("_apis")
 }
 
 pub fn canonical_path<'a>(
@@ -44,16 +48,16 @@ pub fn canonical_path<'a>(
         .strip_suffix(".visualstudio.com")
         .map(|org| directory.host_org(org).ok_or(S::FORBIDDEN))
         .transpose()?;
-    if let Some(org) = legacy
-        && tail.starts_with("_git/")
-    {
-        return Ok(format!("/{org}{path}").into());
-    }
     if first.eq_ignore_ascii_case("defaultcollection") {
         let org = legacy
             .or_else(|| directory.only_org())
             .ok_or(S::FORBIDDEN)?;
         return Ok(format!("/{org}/{tail}").into());
+    }
+    if let Some(org) = legacy
+        && tail.split('/').next().is_some_and(marker)
+    {
+        return Ok(format!("/{org}{path}").into());
     }
     if legacy.is_some_and(|org| !org.eq_ignore_ascii_case(first)) {
         return Err(S::FORBIDDEN);

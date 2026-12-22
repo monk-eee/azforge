@@ -201,6 +201,14 @@ async fn open(
         return Err(io::Error::other("not an Azforge fixture"));
     }
     recover(&dir, true).await?;
+    if !definition.sample && !fs::try_exists(dir.join("azforge-route")).await? {
+        let lower = definition.route.to_ascii_lowercase();
+        if *id == format!("repo-{}", crate::config::key(&definition.route).0)
+            && definition.route != lower
+        {
+            fs::write(dir.join("azforge-route"), &definition.route).await?;
+        }
+    }
     if definition.sample {
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
     } else if matches!(&definition.source, Some(crate::import::Source::Bare(_))) {
@@ -237,16 +245,23 @@ async fn open(
 }
 
 async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
+    let (staged, dir) = (staged.to_owned(), dir.to_owned());
+    exec::spawn_blocking(move || publish_blocking(&staged, &dir))
+        .await
+        .map_err(io::Error::other)?
+}
+
+pub(crate) fn publish_blocking(staged: &Path, dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
     for millis in [20, 40, 80, 160, 320, 400] {
-        match fs::rename(staged, dir).await {
+        match std::fs::rename(staged, dir) {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+                std::thread::sleep(std::time::Duration::from_millis(millis));
             }
             result => return result,
         }
     }
-    fs::rename(staged, dir).await
+    std::fs::rename(staged, dir)
 }
 
 #[cfg(all(windows, test))]
