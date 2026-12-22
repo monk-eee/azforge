@@ -1,6 +1,6 @@
 use crate::catalog::{Definition, samples};
-use crate::import::{Source, relative};
-use azuniverse_seed::{SeedError, parse_seed_str};
+use crate::import::{Source, at, relative};
+use azuniverse_seed::{SeedError, load_seed_file};
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use std::{
@@ -113,7 +113,9 @@ impl Import {
                 .or_else(|| self.bare.map(Source::Bare));
             defs
         } else if let Some(path) = path {
-            load(path).map_err(|e| io::Error::other(format!("{}:{e}", path.display())))?
+            let size = std::fs::metadata(path).map_err(at(path))?.len();
+            let cfg = load_seed_file(path, size).map_err(|e| config_error(path, e))?;
+            definitions(cfg, path.parent().unwrap_or(Path::new("."))).map_err(at(path))?
         } else {
             samples()
         };
@@ -130,44 +132,43 @@ impl Import {
     }
 }
 
-fn load(path: &Path) -> io::Result<Vec<Definition>> {
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(io::Error::other(" expected a regular configuration file"));
+fn config_error(path: &Path, error: SeedError) -> io::Error {
+    let SeedError::Toml { offset } = error else {
+        return at(path)(io::Error::other(error));
+    };
+    // The shared loader deliberately redacts the input. Recover the location
+    // and a bare key only, never the rejected value or full source line.
+    let mut bytes = Vec::new();
+    if let Err(e) = std::fs::File::open(path).and_then(|file| {
+        file.take(offset.saturating_add(128) as u64)
+            .read_to_end(&mut bytes)
+    }) {
+        return at(path)(e);
     }
-    let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(meta.len().saturating_add(1))
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > meta.len() {
-        return Err(io::Error::other(" configuration changed while reading"));
-    }
-    let cfg = parse_seed_str(&text).map_err(|error| {
-        let SeedError::Toml { offset } = error else {
-            return io::Error::other(error);
-        };
-        let (before, rest) = text.split_at(text.floor_char_boundary(offset.min(text.len())));
-        let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
-        let column = before
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .count()
-            + 1;
-        // Report bare setting names only, never TOML values or source lines.
-        let key = rest
-            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
-            .next()
-            .unwrap_or_default();
-        let detail = if !key.is_empty() && rest[key.len()..].trim_start().starts_with('=') {
-            format!("unknown or invalid setting `{key}`")
-        } else {
-            "invalid TOML setting or value".to_owned()
-        };
-        io::Error::other(format!("{line}:{column}: {detail}"))
-    })?;
-    definitions(cfg, path.parent().unwrap_or(Path::new(".")))
+    let text = String::from_utf8_lossy(&bytes);
+    let (before, rest) = text.split_at(text.floor_char_boundary(offset.min(text.len())));
+    let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    let prefix = before.rsplit('\n').next().unwrap_or_default().trim_end();
+    let key = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        .next()
+        .unwrap_or_default();
+    let detail = if (prefix.is_empty() || prefix.ends_with(['{', ',']))
+        && !key.is_empty()
+        && rest[key.len()..].trim_start().starts_with('=')
+    {
+        format!("unknown or invalid setting `{key}`")
+    } else {
+        "invalid TOML setting or value".to_owned()
+    };
+    io::Error::other(format!("{}:{line}:{column}: {detail}", path.display()))
 }
 
 fn name(v: &str, github_repo: bool) -> io::Result<()> {

@@ -117,6 +117,15 @@ fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result
 }
 
 fn exact_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
+    #[cfg(windows)]
+    if exact.contains(['<', '>', '|', '"'])
+        || exact.split('/').any(|part| {
+            gix::validate::path::component_is_windows_device(part.into())
+                || part.encode_utf16().count() > 255
+        })
+    {
+        return packed_ref(db, exact);
+    }
     // A filesystem lookup may return a differently cased loose ref. gix
     // reports the spelling it was asked for, not the spelling on disk.
     match db.refs.try_find_loose(exact) {
@@ -141,7 +150,11 @@ fn exact_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
         }
         _ => {}
     }
-    // Packed names need not be representable as files on this machine.
+    packed_ref(db, exact)
+}
+
+// Packed names need not be representable as files on this machine.
+fn packed_ref(db: &Repository, exact: &str) -> gix::Result<Option<ObjectId>> {
     let Some(packed) = db.refs.cached_packed_buffer()? else {
         return Ok(None);
     };

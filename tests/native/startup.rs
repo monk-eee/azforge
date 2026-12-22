@@ -174,7 +174,7 @@ fn link(root: &Path, from: &str, to: &str) {
     assert!(
         Command::new("cmd.exe")
             .current_dir(root)
-            .args(["/d", "/c", "mklink", "/J", from, to])
+            .args(["/d", "/c", "mklink", "/J", &from.replace('/', "\\"), to])
             .output()
             .unwrap()
             .status
@@ -253,44 +253,21 @@ fn folder_clone_preserves_owner_execute_and_case() {
     let root = dir.path();
     let source = root.join("pages");
     fs::create_dir(&source).unwrap();
-    // Route through macOS's linked /tmp but keep all files in the checkout.
-    #[cfg(target_os = "macos")]
-    let source =
-        Path::new("/tmp/../..").join(source.canonicalize().unwrap().strip_prefix("/").unwrap());
     for (name, mode) in [("build.sh", 0o700), ("not-executable", 0o611)] {
         let path = source.join(name);
         fs::write(&path, "#!/bin/sh\nprintf 'ran'\n").unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "large synthetic import; run separately on a hosted Linux runner"]
-    fn folder_blob_over_four_gib() {
-        let dir = tempfile::tempdir_in(".").unwrap();
-        let root = dir.path();
-        let source = root.join("pages");
-        fs::create_dir(&source).unwrap();
-        let size = (1u64 << 32) + 1;
-        fs::File::create(source.join("large"))
-            .unwrap()
-            .set_len(size)
-            .unwrap();
-        let app = import::serve(root, "--folder", &source);
-        let rows = app.admin("/explorer/repos");
-        let repo = root
-            .join("data")
-            .join(rows["repos"][0]["id"].as_str().unwrap());
-        assert_eq!(
-            git(&repo, "", &["cat-file", "-s", "HEAD:large"], true),
-            size.to_string()
-        );
-    }
     fs::write(source.join("Guide"), "upper").unwrap();
     let case_sensitive = !source.join("guide").exists();
     if case_sensitive {
         fs::write(source.join("guide"), "lower").unwrap();
     }
+    // Route through macOS's linked /tmp but keep all files in the checkout.
+    #[cfg(target_os = "macos")]
+    let source =
+        Path::new("/tmp/../..").join(source.canonicalize().unwrap().strip_prefix("/").unwrap());
     import::clone_into(&import::serve(root, "--folder", &source), root, "copy");
     let copy = root.join("copy");
     assert_eq!(
@@ -309,6 +286,30 @@ fn folder_clone_preserves_owner_execute_and_case() {
     if case_sensitive {
         assert_eq!(fs::read(copy.join("guide")).unwrap(), b"lower");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "large synthetic import; run separately on a hosted Linux runner"]
+fn folder_blob_over_four_gib() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = dir.path();
+    let source = root.join("pages");
+    fs::create_dir(&source).unwrap();
+    let size = (1u64 << 32) + 1;
+    fs::File::create(source.join("large"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let app = import::serve(root, "--folder", &source);
+    let rows = app.admin("/explorer/repos");
+    let repo = root
+        .join("data")
+        .join(rows["repos"][0]["id"].as_str().unwrap());
+    assert_eq!(
+        git(&repo, "", &["cat-file", "-s", "HEAD:large"], true),
+        size.to_string()
+    );
 }
 
 #[cfg(unix)]
