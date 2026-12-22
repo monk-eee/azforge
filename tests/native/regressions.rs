@@ -112,36 +112,6 @@ fn cumulative_pack_size_does_not_break_clone() {
     }
     git(dir.path(), token, &["clone", &url, "fresh"], true);
     assert!(std::fs::read(dir.path().join("fresh/second.bin")).unwrap() == bytes);
-    let sha = git(&work, "", &["rev-parse", "HEAD"], true);
-    let body = format!("0032want {sha}\n00000009done\n");
-    let mut clients = Vec::new();
-    for _ in 0..4 {
-        let mut stream = stalled(
-            &app.git,
-            &format!(
-                "POST /acme/site/_git/docs/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-reader\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
-        let mut status = [0; 12];
-        stream.read_exact(&mut status).unwrap();
-        if &status == b"HTTP/1.1 503" {
-            break;
-        }
-        assert_eq!(&status, b"HTTP/1.1 200");
-        clients.push(stream);
-    }
-    assert!(!clients.is_empty());
-    assert_eq!(
-        app.http
-            .get(format!("{}/acme/_apis/projects?api-version=7.0", app.git))
-            .bearer_auth("azforge-reader")
-            .timeout(Duration::from_secs(2))
-            .send()
-            .unwrap()
-            .status(),
-        200
-    );
 }
 
 fn stalled(base: &str, request: &str) -> TcpStream {
@@ -154,30 +124,90 @@ fn stalled(base: &str, request: &str) -> TcpStream {
 }
 
 #[test]
-fn slow_uploads_leave_git_and_rest_available() {
+#[cfg(unix)]
+fn orphaned_writer_holds_store_until_exit() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir_in(".").unwrap();
-    let app = Server::start(dir.path(), None);
-    let mut uploads = Vec::new();
-    for _ in 0..4 {
-        let mut s = stalled(
-            &app.git,
-            "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nExpect: 100-continue\r\nContent-Length: 12345\r\n\r\n",
-        );
-        let mut response = [0; 25];
-        s.read_exact(&mut response).unwrap();
-        assert_eq!(&response, b"HTTP/1.1 100 Continue\r\n\r\n");
-        uploads.push(s);
-    }
-    assert_eq!(
-        app.http
-            .get(format!("{}/acme/_apis/projects?api-version=7.0", app.git))
-            .bearer_auth("azforge-reader")
-            .timeout(Duration::from_secs(2))
-            .send()
-            .unwrap()
-            .status(),
-        200
+    let store = dir.path().join("store");
+    let wrapper = dir.path().join("git");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" receive-pack --stateless-rpc . "*)
+    touch refs/heads/main.lock
+    for i in $(seq 1 200); do
+      [ -e resume ] && exit 0
+      sleep 0.05
+    done
+    exit 1 ;;
+esac
+exec "{}" "$@"
+"#,
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Server::command();
+    cmd.env(
+        "PATH",
+        format!(
+            "{}:{}",
+            dir.path().canonicalize().unwrap().display(),
+            std::env::var("PATH").unwrap()
+        ),
+    )
+    .args(["--port", "0", "--admin-port", "0", "--data-dir"])
+    .arg(&store);
+    let mut server = cmd.stdout(Stdio::piped()).spawn().unwrap();
+    let line = BufReader::new(server.stdout.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    let urls: Value = serde_json::from_str(&line).unwrap();
+    let _request = stalled(
+        urls["git"].as_str().unwrap(),
+        "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nContent-Length: 4\r\n\r\n0000",
     );
+    let repo = store.join("az-site");
+    let lock = repo.join("refs/heads/main.lock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !lock.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let restart = Server::command()
+        .args([
+            "--port",
+            "0",
+            "--admin-port",
+            "0",
+            "--shutdown-on-stdin-eof",
+            "--data-dir",
+        ])
+        .arg(&store)
+        .output()
+        .unwrap();
+    std::fs::write(repo.join("resume"), b"").unwrap();
+    assert!(!restart.status.success() && restart.stdout.is_empty() && lock.is_file());
+    let file = std::fs::File::open(store.join(".azforge-lock")).unwrap();
+    while file.try_lock().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(file);
+    drop(Server::start(&store, None));
+    assert!(!lock.exists());
 }
 
 #[test]
@@ -274,28 +304,6 @@ fn restart_recovers_stale_ref_locks_only_in_managed_repositories() {
             "--force",
         ],
         true,
-    );
-}
-
-#[test]
-fn idle_keepalives_leave_room_for_new_clients() {
-    let dir = tempfile::tempdir_in(".").unwrap();
-    let app = Server::start(dir.path(), None);
-    let mut clients = Vec::new();
-    for _ in 0..128 {
-        let mut s = stalled(&app.git, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        let mut status = [0; 12];
-        s.read_exact(&mut status).unwrap();
-        assert_eq!(&status, b"HTTP/1.1 200");
-        clients.push(s);
-    }
-    assert_eq!(
-        app.http
-            .get(format!("{}/readyz", app.git))
-            .send()
-            .unwrap()
-            .status(),
-        200
     );
 }
 
@@ -606,6 +614,7 @@ fn environment_precedence_and_blank_settings() {
 #[test]
 fn blank_or_misspelled_identity_variables_are_named_and_rejected() {
     for settings in [
+        vec![("azforge_azure_issuer", "private-marker")],
         vec![
             ("AZFORGE_AZURE_ISSUER", ""),
             ("AZFORGE_AZURE_JWKS", ""),

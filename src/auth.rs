@@ -198,8 +198,6 @@ mod tests {
             repos: crate::git::seed(root.path()).await.unwrap(),
             tokens: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
-            uploads: tokio::sync::Semaphore::new(1),
-            downloads: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let grant = issue(&app, br#"{"repositories":["docs"]}"#).await.unwrap();
         let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();

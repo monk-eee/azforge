@@ -29,15 +29,13 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
             .strip_prefix("/repos/octo/")
             .is_some_and(|rest| !matches!(rest.split_once('/'), Some((_, "installation"))));
     let token = auth::credential(&parts.headers, installation_route)?;
-    let slot = || async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            app.slots.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| S::SERVICE_UNAVAILABLE)?
-        .map_err(|_| S::SERVICE_UNAVAILABLE)
-    };
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.slots.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| S::SERVICE_UNAVAILABLE)?
+    .map_err(|_| S::SERVICE_UNAVAILABLE)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
     for repo in &app.repos {
@@ -61,25 +59,9 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
                 _ => return Err(S::NOT_FOUND),
             };
             auth::authorize(app, repo, &token, write).await?;
-            let buffer = app
-                .uploads
-                .try_acquire()
-                .map_err(|_| S::SERVICE_UNAVAILABLE)?;
             let bytes = transport::git_body(&parts.headers, body).await?;
-            let download = if !write && !advertise {
-                Some(
-                    app.downloads
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| S::SERVICE_UNAVAILABLE)?,
-                )
-            } else {
-                None
-            };
-            let permit = slot().await?;
-            drop(buffer);
             auth::authorize(app, repo, &token, write).await?;
-            return repo.rpc(write, advertise, bytes, (permit, download)).await;
+            return repo.rpc(write, advertise, bytes, permit).await;
         }
     }
     if method == Method::DELETE && path == "/installation/token" {
@@ -90,10 +72,6 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     }
     if method == Method::POST && path == "/app/installations/42/access_tokens" {
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
-        let _buffer = app
-            .uploads
-            .try_acquire()
-            .map_err(|_| S::SERVICE_UNAVAILABLE)?;
         let bytes = transport::bounded(body, 16384).await?;
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
         return auth::issue(app, &bytes).await;
@@ -101,7 +79,6 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     if method != Method::GET {
         return Err(S::METHOD_NOT_ALLOWED);
     }
-    let _slot = slot().await?;
     if path == "/rate_limit" {
         auth::installation(app, &token, None, false).await?;
         let rate = json!({"limit":5000,"remaining":5000,"used":0,"reset":app.clock.now_millis()/1000+3600});

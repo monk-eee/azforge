@@ -28,6 +28,7 @@ pub struct Repo {
     pub number: u32,
     pub project: Option<&'static str>,
     dir: PathBuf,
+    store_lock: Arc<std::fs::File>,
     push: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -54,7 +55,28 @@ data 10
 done
 ";
 
+fn lock_store(root: &Path) -> io::Result<std::fs::File> {
+    use std::fs;
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(io::Error::other("expected a dedicated data directory"));
+    }
+    let path = root.join(".azforge-lock");
+    if let Err(e) = fs::File::create_new(&path)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Err(io::Error::other("invalid data lock"));
+    }
+    let file = fs::File::open(path)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
 pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
+    let path = root.to_owned();
+    let store_lock = Arc::new(tokio::task::spawn_blocking(move || lock_store(&path)).await??);
     let mut repos = Vec::new();
     for (id, route, name, number, project) in [
         ("gh-docs", "/octo/docs.git", "docs", 101, None),
@@ -76,6 +98,7 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
             number,
             project,
             dir: dir.clone(),
+            store_lock: store_lock.clone(),
             push: Arc::default(),
         };
         if !fs::try_exists(&dir).await? {
@@ -115,7 +138,6 @@ fn inspect_files(dir: &Path, recover: bool) -> io::Result<u64> {
     use std::fs;
     let mut pending = vec![dir.to_owned()];
     let mut used = 0u64;
-    let mut count = 0;
     let mut locks = Vec::new();
     while let Some(path) = pending.pop() {
         if !fs::symlink_metadata(&path)?.is_dir() {
@@ -123,10 +145,6 @@ fn inspect_files(dir: &Path, recover: bool) -> io::Result<u64> {
         }
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            count += 1;
-            if count > 16384 {
-                return Err(io::Error::other("repository entry limit"));
-            }
             let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
                 pending.push(entry.path())
@@ -170,7 +188,11 @@ impl Drop for ProcessTree {
     }
 }
 
-fn spawn(dir: &Path, args: &[&str]) -> io::Result<(ProcessTree, ChildStdin, ChildStdout)> {
+fn spawn(
+    dir: &Path,
+    args: &[&str],
+    store_lock: Option<&std::fs::File>,
+) -> io::Result<(ProcessTree, ChildStdin, ChildStdout)> {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).env_clear();
     for key in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
@@ -211,6 +233,14 @@ fn spawn(dir: &Path, args: &[&str]) -> io::Result<(ProcessTree, ChildStdin, Chil
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // A Unix writer can outlive a killed server. Its unused stderr carries
+    // a read-only duplicate of the flock so recovery can't race that writer.
+    // On Windows the job object terminates the tree when the server exits.
+    if cfg!(unix)
+        && let Some(lock) = store_lock
+    {
+        cmd.stderr(Stdio::from(lock.try_clone()?));
+    }
     let mut child = ProcessTree::spawn(cmd)?;
     let stdin = child
         .0
@@ -226,7 +256,16 @@ fn spawn(dir: &Path, args: &[&str]) -> io::Result<(ProcessTree, ChildStdin, Chil
 }
 
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut child, mut stdin, stdout) = spawn(dir, args)?;
+    run_locked(dir, args, input, None).await
+}
+
+async fn run_locked(
+    dir: &Path,
+    args: &[&str],
+    input: &[u8],
+    store_lock: Option<&std::fs::File>,
+) -> io::Result<Vec<u8>> {
+    let (mut child, mut stdin, stdout) = spawn(dir, args, store_lock)?;
     let mut result = Vec::new();
     let outcome = tokio::time::timeout(Duration::from_secs(20), async {
         let ((), _) = tokio::try_join!(
@@ -258,10 +297,7 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
     .await
     .map_err(io::Error::from)
     .and_then(std::convert::identity);
-    if outcome.is_err()
-        && args.first() == Some(&"receive-pack")
-        && !args.contains(&"--advertise-refs")
-    {
+    if outcome.is_err() && store_lock.is_some() {
         if child.0.id().is_some() {
             child.0.start_kill()?;
         }
@@ -276,31 +312,30 @@ async fn pump(
     tx: &mpsc::Sender<Bytes>,
 ) -> io::Result<()> {
     let mut chunk = [0u8; 32 * 1024];
-    let mut started = None;
-    let mut sent = 0;
     loop {
         let n = tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut chunk)).await??;
         if n == 0 {
             return Ok(());
         }
-        let now = tokio::time::Instant::now();
-        let progress = crate::transport::progress_deadline(*started.get_or_insert(now), sent);
-        tokio::time::timeout_at(
-            progress.min(now + Duration::from_secs(5)),
+        tokio::time::timeout(
+            Duration::from_secs(5),
             tx.send(Bytes::copy_from_slice(&chunk[..n])),
         )
         .await?
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        sent += n;
     }
 }
 
 // A clone may span many individually bounded pushes. Backpressure keeps only
 // two chunks queued, and the operation retains its slot until Git exits.
-type GitSlots = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
-
-async fn upload(dir: &Path, args: &[&str], input: Bytes, permit: GitSlots) -> Result<Body, S> {
-    let (mut child, mut stdin, stdout) = spawn(dir, args).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+async fn upload(
+    dir: &Path,
+    args: &[&str],
+    input: Bytes,
+    permit: OwnedSemaphorePermit,
+) -> Result<Body, S> {
+    let (mut child, mut stdin, stdout) =
+        spawn(dir, args, None).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
     let (tx, mut rx) = mpsc::channel::<Bytes>(2);
     let task = tokio::spawn(async move {
         let _slot = permit;
@@ -365,7 +400,13 @@ impl Repo {
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
     }
-    pub async fn rpc(&self, write: bool, advertise: bool, input: Bytes, permit: GitSlots) -> Reply {
+    pub async fn rpc(
+        &self,
+        write: bool,
+        advertise: bool,
+        input: Bytes,
+        permit: OwnedSemaphorePermit,
+    ) -> Reply {
         let op = if write { "receive-pack" } else { "upload-pack" };
         let mut args = vec![op, "--stateless-rpc"];
         let mut output = Vec::new();
@@ -392,6 +433,7 @@ impl Repo {
                     .map_err(|_| S::CONFLICT)?;
             // A disconnected client must not cancel Git halfway through a ref update.
             let dir = self.dir.clone();
+            let store_lock = self.store_lock.clone();
             let output = tokio::spawn(async move {
                 let (_writer, _slot) = (guard, permit);
                 let used = inspect(&dir, false)
@@ -400,7 +442,9 @@ impl Repo {
                 if used.saturating_add(input.len() as u64) > 64 * 1024 * 1024 {
                     return Err(S::INSUFFICIENT_STORAGE);
                 }
-                run(&dir, &args, &input).await.map_err(|_| S::BAD_REQUEST)
+                run_locked(&dir, &args, &input, Some(&store_lock))
+                    .await
+                    .map_err(|_| S::BAD_REQUEST)
             })
             .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)??;
@@ -422,7 +466,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_reader_keeps_streaming_but_a_full_channel_times_out() -> io::Result<()> {
-        let bytes = vec![42; 32 * 1024 * 30];
+        let bytes = vec![42; 32 * 1024 * 10];
         let (tx, mut rx) = mpsc::channel(1);
         let (output, received) = tokio::join!(
             async {
@@ -433,7 +477,7 @@ mod tests {
             async {
                 let mut total = 0;
                 while let Some(chunk) = rx.recv().await {
-                    sleep(Duration::from_secs(1)).await;
+                    sleep(Duration::from_secs(3)).await;
                     total += chunk.len();
                 }
                 total

@@ -71,7 +71,7 @@ fn cli() -> Cli {
             .collect::<Vec<_>>();
         for (key, value) in std::env::vars_os() {
             let key = key.to_string_lossy();
-            if !key.starts_with("AZFORGE_") {
+            if !key.to_ascii_uppercase().starts_with("AZFORGE_") {
                 continue;
             }
             let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
@@ -142,8 +142,6 @@ struct Forge {
     repos: Vec<git::Repo>,
     tokens: Mutex<auth::Tokens>,
     slots: Arc<Semaphore>,
-    uploads: Semaphore,
-    downloads: Arc<Semaphore>,
 }
 type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
@@ -256,20 +254,6 @@ async fn main() -> io::Result<()> {
         .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
         .ok_or_else(|| io::Error::other("missing data directory"))?;
     tokio::fs::create_dir_all(&root).await?;
-    if !std::fs::symlink_metadata(&root)?.is_dir() {
-        return Err(io::Error::other("expected a dedicated data directory"));
-    }
-    let lock = std::fs::File::create_new(root.join(".azforge-lock")).or_else(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            if !std::fs::symlink_metadata(root.join(".azforge-lock"))?.is_file() {
-                return Err(io::Error::other("invalid data lock"));
-            }
-            std::fs::File::open(root.join(".azforge-lock"))
-        } else {
-            Err(e)
-        }
-    })?;
-    lock.try_lock()?;
     let repos = git::seed(&root).await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
@@ -295,8 +279,6 @@ async fn main() -> io::Result<()> {
         repos,
         tokens: Mutex::default(),
         slots: Arc::new(Semaphore::new(4)),
-        uploads: Semaphore::new(8),
-        downloads: Arc::new(Semaphore::new(2)),
     });
     let stop = Shutdown::new();
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
