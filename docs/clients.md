@@ -42,6 +42,8 @@ won't start with an older one. Older versions can't tidy up or delete
 branches while Azforge has the repository open. This applies only to the
 Git that Azforge runs, not to the Git that clones and pushes. We recommend a
 local NTFS drive for the data directory; other drive types aren't fully tested.
+On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
+which refuses to open repositories there.
 
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that

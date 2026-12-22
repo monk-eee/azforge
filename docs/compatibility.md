@@ -13,8 +13,9 @@ than the Azure CLI.
 | Azguard 0.2.0 | Azforge accepts tokens from the local issuer. A writer can push; a reader can clone but can't push. | Azforge won't start if it can't read the certificate or fetch the signing keys. |
 
 On Windows, Azforge itself needs Git for Windows 2.48.1 or newer. We recommend
-a local NTFS drive for its data; other drive types aren't fully tested. On
-Linux, 2.34.1 is the oldest Git we've tested.
+a local NTFS drive for its data; other drive types aren't fully tested. Git
+2.56.1 refuses to open repositories on a network drive, so Azforge doesn't
+start there with it. On Linux, 2.34.1 is the oldest Git we've tested.
 
 ## Run the checks yourself
 
