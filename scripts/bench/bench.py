@@ -469,6 +469,13 @@ class Bench:
             list(pool.map(loop, range(n)))
         return samples
 
+    def fresh(self):
+        """Give both servers a clean copy, in case one accepted pushes the other refused."""
+        for target in self.targets.values():
+            target.close()
+        self.targets = {kind: Target(self, kind, self.home) for kind in ("plain", "azforge")}
+        self.pushed = False
+
     def run(self, name):
         plan = PLANS[name]
         self.home, self.info = datagen.build(self.args.data or self.work, name)
@@ -481,11 +488,12 @@ class Bench:
         try:
             if "startup" in wanted:
                 self.startup(reps)
-            for kind in ("plain", "azforge"):
-                self.targets[kind] = Target(self, kind, self.home)
+            self.fresh()
             PackRequest(self.targets["plain"], self.info["main"]).drain()  # Warm the file cache.
             main = self.info["main"]
             for scenario in wanted:
+                if self.pushed:
+                    self.fresh()
                 if scenario == "clone":
                     self.single(scenario, reps, lambda c, t, _: self.clone(c, t))
                     source = (self.home / "repo.git").as_uri()
@@ -505,6 +513,7 @@ class Bench:
                         self.parallel(scenario, n, min(reps, 3), lambda _c, t: PackRequest(t, main).drain())
                 elif scenario == "clone-while-pushing":
                     for n in (1, 4):
+                        self.fresh()
                         self.parallel(scenario, n, min(reps, 3), self.clone, self.pushing)
                 elif scenario == "slow-client":
                     for n in (1, 4):
@@ -574,6 +583,12 @@ def report(args):
         else:
             total = sum(row.get("n", 1) for row in rows)
             good = sum(row.get("completed", int(row["ok"])) for row in rows)
+        if any("pushes" in row for row in rows):
+            refused = Counter()
+            for row in rows:
+                refused.update(row["push_errors"])
+            errors.update({f"concurrent push: {error}": count for error, count in refused.items()})
+            total = f"{total} clones, {sum(row['pushes'] for row in rows)} pushes"
         reasons = "; ".join(f"{error} (x{count})" for error, count in errors.most_common(2))
         return f"{good}/{total}" + (f": {reasons}" if reasons else "").replace("|", "/").replace("\n", " ")
 
