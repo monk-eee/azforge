@@ -117,7 +117,8 @@ origin in GitHub `clone_url` and Azure `remoteUrl` (no credentials, path,
 query or fragment). Override just one provider or both with
 `--github-public-url` and `--azure-public-url`. Each falls back to
 `--public-url`, then the local Git endpoint. Startup, discovery and
-explorer URLs remain local. Set `--github-api-public-url` (or
+explorer URLs remain local. Both providers still accept requests at the
+listener's own address if you override just one provider. Set `--github-api-public-url` (or
 `AZFORGE_GITHUB_API_PUBLIC_URL`) for a separate REST origin. It defaults
 to the GitHub clone origin and is used for REST links, not `clone_url`
 or `html_url`.

@@ -23,6 +23,7 @@ pub fn check_host(
         "github.com" | "api.github.com" => azure,
         "dev.azure.com" => !azure,
         _ if host.ends_with(".visualstudio.com") => !azure,
+        _ if matches_origin(&app.git) => false,
         _ => {
             let gh = matches_origin(&app.github_public_url)
                 || matches_origin(&app.github_api_public_url);

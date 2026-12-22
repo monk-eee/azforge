@@ -2,6 +2,74 @@ use super::*;
 use std::fs;
 
 #[test]
+fn single_public_origin_keeps_both_explorer_clone_urls_local() {
+    for flag in ["--github-public-url", "--azure-public-url"] {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let config = root.path().join("repos.toml");
+        fs::write(
+            &config,
+            r#"
+[[github]]
+owner = "fern"
+installation = 42
+repositories = [{name = "guide"}]
+[[azure]]
+organization = "garden"
+project = "web"
+repositories = [{name = "guide"}]
+"#,
+        )
+        .unwrap();
+        let mut app = Server::with_args(
+            root.path(),
+            None,
+            None,
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--tls-generate",
+                "--tls-self-signed",
+                flag,
+                "https://public.example.invalid",
+            ],
+        );
+        let pem = fs::read(root.path().join("azforge-leaf.pem")).unwrap();
+        app.http = Client::builder()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap())
+            .build()
+            .unwrap();
+        let token = app.token(json!({}));
+        let repos = app.admin("/explorer/repos");
+        let entries = repos["repos"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            let github = entry["provider"] == "github";
+            let auth = if github {
+                token.as_str()
+            } else {
+                "azforge-reader"
+            };
+            let url = entry["cloneUrl"].as_str().unwrap();
+            assert!(url.starts_with(&app.git));
+            let request = || {
+                app.http
+                    .get(format!("{url}/info/refs?service=git-upload-pack"))
+                    .bearer_auth(auth)
+            };
+            assert_eq!(request().send().unwrap().status(), 200, "{flag} {url}");
+            if github != (flag == "--github-public-url") {
+                let wrong = request()
+                    .header("host", "public.example.invalid")
+                    .send()
+                    .unwrap();
+                assert_eq!(wrong.status(), 421);
+            }
+        }
+    }
+}
+
+#[test]
 fn https_for_multiple_hosts_with_plain_loopback_admin() {
     let tmp = tempfile::tempdir_in(".").unwrap();
     let root = tmp.path();
