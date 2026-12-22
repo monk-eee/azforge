@@ -1,205 +1,212 @@
-# Synthetic client contract
+# Connecting a client
 
-Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults
-10070/10071; omit DIR flag for disposable state). First stdout line is JSON:
-`{"git":"http://127.0.0.1:1234","admin":"http://127.0.0.1:5678"}`.
-Admin `GET /health` returns 200 when ready. A container startup probe may
-use data `GET /readyz` without credentials (200, empty body); this does
-not expose admin health details or grant repository access. For isolated containers only,
-`--bind 0.0.0.0` exposes the data listener; admin stays loopback.
-Terminate TLS at an isolated trusted proxy; retain client certificate checks.
-Set `--public-url https://git.example.invalid:8443` to advertise its HTTP(S)
-origin in GitHub `clone_url` and Azure `remoteUrl` (no credentials, path,
-query or fragment). Override just one provider or both with
-`--github-public-url` and `--azure-public-url`. Each falls back to
-`--public-url`, then the local Git endpoint. Startup, discovery and
-explorer URLs remain local.
-Publish container ports only on loopback (`-p 127.0.0.1:10070:10070`):
-the synthetic credentials are public. Never expose the port.
+[Start Azforge](../README.md#try-it), then point your service at
+`http://127.0.0.1:10070`. Git and both APIs use that address. You don't
+need a GitHub or Azure account.
 
-Smart HTTP accepts identity or single-member gzip (`gzip` or `x-gzip`)
-requests, up to 8 MiB both on the wire and decoded. Multiple members or
-trailing bytes return 400. A successful flush-only upload-pack probe
-returns 200 with an empty body, including when Git switches to a chunked
-request for a large negotiation. See [limits and timeouts](limits.md).
+| What your service needs | Address |
+| --- | --- |
+| GitHub API | `http://127.0.0.1:10070` |
+| Azure DevOps organization | `http://127.0.0.1:10070/acme` |
+| Startup check | `http://127.0.0.1:10070/readyz` returns an empty `200` |
+| Admin health check | `http://127.0.0.1:10071/health` on the server itself |
 
-## Environment-only containers
+If you set either port to `0`, use the `git` and `admin` addresses Azforge
+prints when it starts. In a container, `127.0.0.1` means that container.
+Don't publish the admin port.
 
-Every `serve` option accepts `AZFORGE_` followed by the canonical long
-flag in uppercase with hyphens changed to underscores. For example,
-`--admin-port` uses `AZFORGE_ADMIN_PORT` and `--data-dir` (also spelled
-`--location`) uses `AZFORGE_DATA_DIR` with `AZFORGE_LOCATION` as a
-fallback. `azforge serve --help` lists the
-names. Empty variables are unset. A command-line flag overrides the
-corresponding environment setting, including the entire list for a
-repeatable flag. Separate `AZFORGE_AZURE_AUDIENCE` and `AZFORGE_AZURE_MEMBER`
-entries with commas, without spaces. Use `true` or `false` for switches.
-The same validation, conflicts and required groups apply to both sources.
-The server does not pass `AZFORGE_*` settings to Git subprocesses.
+## Try the built-in logins
 
-Example for a locally built image with a `serve` start command. The
-synthetic issuer and two TLS proxies must already be reachable on the
-isolated network, with the test CA mounted read-only. The two advertised
-names must route to this same instance, not to external hosts:
+These logins are public. Keep the server on your machine and use test data
+only. The examples use a shell like Bash, Git and curl. The GitHub example
+also uses Python 3 to read the token from the response.
+
+### GitHub
+
+The App `azforge-app` is installed on `octo/docs` and `octo/other` as
+installation `42`. Ask for a token, then use **that token** to clone.
+The App login itself can't read files.
 
 ```sh
-docker run --rm --network isolated-fixtures -p 127.0.0.1:10070:10070 \
-  -v "$PWD/test-ca.pem:/certs/test-ca.pem:ro" \
-  -e AZFORGE_BIND=0.0.0.0 -e AZFORGE_PORT=10070 \
-  -e AZFORGE_GITHUB_PUBLIC_URL=https://github.example.invalid \
-  -e AZFORGE_AZURE_PUBLIC_URL=https://azure.example.invalid \
-  -e AZFORGE_AZURE_ISSUER=https://issuer.example.invalid \
-  -e AZFORGE_AZURE_JWKS=https://issuer.example.invalid/keys \
-  -e AZFORGE_AZURE_CA_FILE=/certs/test-ca.pem \
-  -e AZFORGE_AZURE_MEMBER=appid:publisher:site:contribute,oid:viewer:site:read \
-  azforge:local
+token=$(curl -fsS -H "Authorization: Bearer azforge-app" \
+  -H "Content-Type: application/json" \
+  -d '{"repositories":["docs"],"permissions":{"contents":"read"}}' \
+  http://127.0.0.1:10070/app/installations/42/access_tokens |
+  python -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+git -c "http.extraHeader=Authorization: Bearer $token" clone \
+  http://127.0.0.1:10070/octo/docs.git github-docs
 ```
 
-An image that explicitly starts `serve --bind 0.0.0.0` overrides
-`AZFORGE_BIND`. Keep admin on its private listener. To require signed
-GitHub App requests, mount only the synthetic public key and set both
-`AZFORGE_GITHUB_APP_PUBLIC_KEY` and `AZFORGE_GITHUB_APP_ISSUER`.
+For a push, request `write` instead of `read`. Pass the same header to
+each Git command that contacts Azforge. The token lasts an hour by default.
+Get a new one after a restart.
 
-## GitHub reads
+### Azure Repos
 
-All credentials below are synthetic fixture labels, not upstream tokens.
-Use `Authorization: Bearer azforge-app` for `GET /repos/octo/docs/installation`
-and `POST /app/installations/42/access_tokens` with JSON
-`{"repositories":["docs"],"permissions":{"contents":"write"}}`.
-Alternatively select `repository_ids:[101]` or `["101"]`. Default read;
-`octo/other` (102) is also installed. Empty and `null` request bodies
-behave like `{}`; explicit null fields are invalid. Use the returned
-token as Bearer, `Authorization: token <grant>` or Basic password
-(username `x-access-token`) for `/octo/docs.git` (or `/octo/docs`) and
-`GET /repos/octo/docs/contents/README.md?ref=main`.
-`GET /repos/octo/docs/commits/main` returns `sha`. Other supported reads:
-repository metadata, `/branches` and `/git/trees/{sha}`. Both commits
-and trees accept encoded refs such as `feature%2Fx`. Omit both selectors
-to request all installed repositories. Empty or mixed selectors, unknown
-repositories and unsupported permissions fail. Installation grants expire
-after `--token-ttl-seconds` (1–3600, default 3600), on restart, or on
-`DELETE /installation/token` authenticated with that grant. The fixture
-App bearer is not an installation grant and cannot clone or push.
-
-App authentication also works at `/users/octo/installation` and
-`/orgs/octo/installation`. Other accounts return 404. Use an installation
-grant for `GET /rate_limit` (synthetic `rate`, `resources.core` and
-`resources.graphql`, not metered quotas). Under `/repos/octo/docs`:
-
-- `/git/ref/heads/main` returns a single ref; `/git/refs/heads/` an array.
-- `/contents` and `/contents/docs` list directories. Pass an entry's `sha`
-  to `/git/trees/{sha}` for directories or `/git/blobs/{sha}` for files.
-  Blob content is base64.
-- `/commits?sha=preview&per_page=1` returns the newest matching commit
-  (1–100 results, default 30). `/compare/main...preview` reports divergence,
-  up to 250 commits and the changed file names and statuses. More than 300
-  changed files returns 413.
-
-## Azure Repos reads
-
-Azure service principal `azforge-writer` (Bearer or Basic password) can
-push and read `/acme/site/_git/docs`; `azforge-reader` can only read.
-Neither can access `/acme/private/_git/docs`. Enumerate `/acme/_apis/projects`
-or `/defaultcollection/_apis/projects` and `/acme/site/_apis/git/repositories`
-with `?api-version=7.0`. All repositories start with `main` and `preview`,
-`README.md` containing `# Azforge\n` on main, and `docs/index.md`.
-Use only synthetic content. Never send credentials to external hosts.
-
-Azure repository reads under `/acme/site/_apis/git/repositories/docs`
-include `/refs`, `/commits` (`value[0].commitId`) and
-`/items?path=/README.md&includeContent=true&api-version=7.0` (`content`).
-Supply `api-version` on Azure REST requests: `1.0-preview.1`, `2.0-preview`,
-`4.1`, `6.0`, `7.0` or `7.1`. Use these paths on the local fixture only.
-The legacy `Host: acme.visualstudio.com` header selects the same organization.
-Other `*.visualstudio.com` organizations are denied. Empty path segments
-are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
-
-`/acme/_apis/git/repositories` and `/defaultcollection/_apis/git/repositories`
-list only readable projects' repositories. Append `/{id}` or `/{name}`;
-if two readable projects contain `docs`, select by ID or scope to a project.
-Filter refs by prefix with `/refs?filter=heads/main&api-version=7.0`.
-`/refs/heads` and `/refs/heads/main` also select by prefix. Unsupported
-refs query parameters return 400. `/trees/{sha}` exposes `treeEntries`
-with `relativePath`, `gitObjectType` and `objectId`.
-
-`/items?scopepath=/README.md&versionType=branch&version=preview&api-version=4.1`
-and `/blobs/{sha}?api-version=7.0` return bytes by default. Request
-`Accept: application/json`, `$format=json` or `includeContent=true` for
-JSON (UTF-8 item text, base64 blob content). `path`, `versionDescriptor.version`
-and `versionDescriptor.versionType` are also supported. Version types:
-`branch`, `tag` or `commit`.
-
-The fixed seed commits are `9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89`
-on `main` and `9845e2e061c0cf571858384c03b6b1f8ff8f403e` on `preview`.
-
-## Signed Azure requests
-
-Use a **synthetic local issuer only**. For example, with a local HTTPS key
-endpoint and a private test CA:
+`azforge-reader` can read `acme/site/docs`. `azforge-writer` can also push.
+Neither can open `acme/private/docs`, so you can use that repository to
+check how your service handles a `403`.
 
 ```sh
-azforge serve --azure-issuer https://issuer.example.invalid \
-  --azure-jwks https://127.0.0.1:8443/keys --azure-ca-file test-ca.pem \
-  --azure-member appid:publisher:site:contribute \
-  --azure-member oid:viewer:site:read
+git -c "http.extraHeader=Authorization: Bearer azforge-reader" clone \
+  http://127.0.0.1:10070/acme/site/_git/docs azure-docs
+curl -fsS -H "Authorization: Bearer azforge-reader" \
+  "http://127.0.0.1:10070/acme/site/_apis/git/repositories/docs/items?path=/README.md&api-version=7.0"
 ```
 
-Supply an issuer, key endpoint and at least one membership together.
-With these flags the Azure fixture labels stop working. Send a signed
-access token as Bearer or Basic (empty username, token as password) for
-both REST and Git. The server requires RS256, the exact issuer, unexpired
-`exp`, no future `nbf`, and `aud` containing the Azure DevOps resource
-`499b84ac-1321-427f-aa17-267ca6975798` or a repeatable `--azure-audience`
-value. Identity validation uses `azuniverse-identity` 0.3.0.
+On a fresh server, both clones have `main` and `preview`. The last command
+prints `# Azforge`, the contents of `README.md` on `main`.
 
-Each `--azure-member` maps `appid`, `oid` or `sub` to `site` or `private`
-and `read` or `contribute`. Exact matches combine. A valid token without
-membership gets 403. Only explicit `contribute` permits Git pushes.
-Token roles do not grant access.
+## Environment variables
 
-No JWKS request is made by default. When enabled, the endpoint is pinned
-to loopback or a private HTTPS address at startup. HTTP requires loopback.
-Do not include credentials, a query or fragment. Redirects and proxies
-are disabled. For HTTPS, a PEM CA bundle (up to 64 KiB) replaces native
-trust roots only for this endpoint. Verification is always enabled.
-Startup requires a valid key set. Fetches have a three-second timeout and
-1 MiB limit. Rotate with a new `kid`: unknown IDs trigger a refresh, limited
-to one attempt per five seconds. Keys expire after five minutes; if refresh
-fails then, requests fail closed until keys are available again.
+If you can't change the container's start command, set the options in its
+environment. Every `serve` flag has a matching variable. A flag wins over
+the variable. Run `azforge serve --help` for the full list.
+
+| Set this | When you need to |
+| --- | --- |
+| `AZFORGE_PORT`, `AZFORGE_ADMIN_PORT` | Change the Git and admin ports from `10070` and `10071`. |
+| `AZFORGE_BIND` | Listen on a different IPv4 address. Use `0.0.0.0` only inside an isolated container. |
+| `AZFORGE_DATA_DIR` | Keep your pushes across restarts. Use a dedicated empty directory the first time. |
+| `AZFORGE_PUBLIC_URL` | Return a proxy's address in clone URLs instead of the local address. |
+| `AZFORGE_GITHUB_PUBLIC_URL`, `AZFORGE_AZURE_PUBLIC_URL` | Override that address separately for GitHub's `clone_url` and Azure's `remoteUrl`. |
+| `AZFORGE_TOKEN_TTL_SECONDS` | Shorten the lifetime of GitHub installation tokens to test expiry. |
+
+Use an HTTP or HTTPS address with an optional port, without a path,
+credentials, query or fragment. Changing the advertised address doesn't
+set up DNS or HTTPS. Route both names to Azforge and have your client trust
+the proxy's test certificate. The explorer still uses the local address.
+
+Azforge won't start if you misspell an `AZFORGE_*` name or leave a sign-in
+setting blank, even if it contains only spaces. Remove unused settings.
+Blank ports and public URLs are ignored. Use `true` or `false` for switches.
 
 ## Signed App requests
 
-For a client that already signs GitHub App JWTs, give Azforge only the
-**public** half of a local synthetic test key pair:
+If your service already signs GitHub App requests, give Azforge the public
+key from a test key pair. Keep the private key in your service. For an App
+with ID `12345` and public key in `app-public.pem`, start Azforge like this:
 
 ```sh
-azforge serve --port 0 --admin-port 0 --github-app-public-key synthetic-public.pem --github-app-issuer 12345
+azforge serve --github-app-issuer 12345 --github-app-public-key app-public.pem
 ```
 
-Supply both flags or neither. Use one 2048–8192-bit RSA SubjectPublicKeyInfo
-PEM (`PUBLIC KEY`, at most 8 KiB). Azforge reads it once at startup, never
-fetches keys and does not accept private keys. Restart to change keys.
-Never point a real App at Azforge or share signing material in logs or Git.
+In a container, set `AZFORGE_GITHUB_APP_ISSUER` and
+`AZFORGE_GITHUB_APP_PUBLIC_KEY` to the ID and the path inside the container.
 
-In this mode the installation lookup and issuance requests require
-`Authorization: Bearer <JWT>` instead of `azforge-app`. Azforge uses
-`ring` to verify RS256 against the configured key. `iss` must exactly match
-the configured client ID or decimal App ID (string or integer). `iat` and
-`exp` are required integer Unix seconds. `iat` and optional `nbf` cannot
-be in the future; `exp` must be strictly after now and no more than ten
-minutes ahead. Maximum `exp - iat` is 660 seconds to allow a one-minute
-backdate. No label fallback, alternate algorithm, or Basic App login.
-Use the resulting installation token, not the JWT, for repository reads
-and Git. Repository scope and Azure authentication are unchanged.
+Send your signed JWT as a Bearer token instead of `azforge-app` when looking
+up the installation or asking for a token. Use the installation token for
+Git and repository reads, just like before.
 
-`cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
-exercises the flow without writing private signing keys to disk.
+## Signed Azure requests
 
-## Unsupported in 0.1.0
+If your service gets tokens from [Azguard](https://github.com/monk-eee/azguard),
+start Azguard first. Azforge needs its public signing keys before it can start.
+Use a local test tenant, not a cloud tenant.
 
-Repository writes use Git only. Pull requests, issues, statuses, checks,
-hooks, REST repository writes and API-location discovery via `OPTIONS`
-are not implemented. In particular, `az devops project list` and
-`az repos list` require that discovery step and return 405. Use the
-documented REST reads instead. Provider errors are JSON with a `message`
-and GitHub `status` or Azure `typeKey`, not complete provider parity.
+For Azguard on the same machine, set `tenant` and `client_id` in your shell
+to your test tenant ID and the application's client ID. This gives that app
+read access to `site`:
+
+```sh
+authority="http://127.0.0.1:10050/$tenant"
+AZFORGE_AZURE_ISSUER="$authority/v2.0" \
+AZFORGE_AZURE_JWKS="$authority/discovery/v2.0/keys" \
+AZFORGE_AZURE_MEMBER="appid:$client_id:site:read" \
+azforge serve
+```
+
+The built-in Azure logins no longer work. Send the access token as Bearer
+for both Git and REST, or use Basic with an empty username and the token
+as the password.
+
+| Setting | What to supply |
+| --- | --- |
+| `AZFORGE_AZURE_ISSUER` | The exact `iss` in your token, including any trailing slash. |
+| `AZFORGE_AZURE_JWKS` | The `jwks_uri` from your issuer's OpenID configuration. Use HTTPS between containers. |
+| `AZFORGE_AZURE_MEMBER` | `claim:ID:project:permission`. Match `appid`, `oid` or `sub` to `site` or `private`. Choose `read` or `contribute` (includes push). |
+| `AZFORGE_AZURE_CA_FILE` | Optional PEM file if your key endpoint uses a private test CA. |
+| `AZFORGE_AZURE_AUDIENCE` | Optional extra audiences if your service doesn't request the Azure DevOps resource. |
+
+Separate multiple memberships or audiences with commas and no spaces.
+Matching memberships add up. A valid token with no matching membership gets
+`403`. Roles in the token don't grant access.
+
+Azforge looks up the key server's IP address at startup. Restart Azforge
+if that address changes, for example after replacing the Azguard container.
+
+## GitHub API
+
+Use the App login or signed JWT for the first three rows. Use an installation
+token for everything else. GitHub accepts installation tokens as `Bearer`,
+`token` or a Basic password with username `x-access-token`.
+
+| Method and path | What you get |
+| --- | --- |
+| `GET /users/octo/installation` or `GET /orgs/octo/installation` | Installation `42`. Other accounts return `404`. |
+| `GET /repos/octo/{repo}/installation` | The installation for `docs` or `other`. |
+| `POST /app/installations/42/access_tokens` | `token`, `expires_at` and `permissions`. |
+| `DELETE /installation/token` | Revokes the token you sent. |
+| `GET /rate_limit` | Sample `rate`, `resources.core` and `resources.graphql` values. Usage isn't metered. |
+
+For these `GET` requests, start with `/repos/octo/docs` or `/repos/octo/other`.
+
+| Append | What you get |
+| --- | --- |
+| Nothing | Repository details and `clone_url`. |
+| `/branches` | Branch names and commit IDs. |
+| `/git/ref/{ref}` or `/git/refs/{prefix}` | One ref or a list of matching refs. Use `heads/main` for the main branch. |
+| `/commits` | History from `sha` (default `main`). Filter by `path` before paging with `page` (starts at 1) and `per_page` (1–100, default 30). |
+| `/commits/{ref}` | Commit ID, message and tree ID. Encode slashes in branch names as `%2F`. |
+| `/compare/{base}...{head}` | How far ahead or behind, up to 250 commits and changed file names. More than 300 files returns `413`. |
+| `/contents` or `/contents/{path}` | Directory entries or a base64 file. Use `ref` to choose a revision. |
+| `/git/trees/{sha}` | Commit tree or subtree. Add `recursive=1` to include children. |
+| `/git/blobs/{sha}` | Base64 file contents. |
+
+## Azure Repos API
+
+Use `GET` and include `api-version=7.0` on each request. Start with `/acme`.
+Add `/site` or `/private` before `/_apis` to choose a project.
+
+| Append | What you get |
+| --- | --- |
+| `/_apis/projects` | Projects you can read. Use the organization address. |
+| `/_apis/git/repositories` | Repositories you can read. |
+| `/_apis/git/repositories/{id-or-name}` | Repository details and `remoteUrl`. If both `docs` repositories are visible, use the ID or choose a project. |
+
+For the next requests, start with the repository address, such as
+`/acme/site/_apis/git/repositories/docs`.
+
+| Append | What you get |
+| --- | --- |
+| `/refs` | Branches and tags. Filter by prefix with `filter=heads/main` or `/refs/heads/main`, not both. |
+| `/commits` | History with `commitId`, `comment` and `treeId`. Filter by `itemPath`, then page with `$top` (1–1,000, default 50) and `$skip`. Each also accepts the `searchCriteria.` prefix. |
+| `/items` | A file selected by `path` or `scopePath`. |
+| `/trees/{sha}` | `treeEntries` with `relativePath`, `objectId` and `gitObjectType`. Use `recursive=true` for children. |
+| `/blobs/{sha}` | A file selected by object ID. |
+
+Items and blobs return bytes. Request `Accept: application/json`, `$format=json`
+or `includeContent=true` for JSON with UTF-8 item text or base64 blob content.
+For items and commits, select a `version` and `versionType` (`branch`, `tag`
+or `commit`). Without a revision, you get `main`.
+
+## What isn't supported
+
+Push with Git, not the REST API. There's no SSH, Git LFS, pull requests,
+issues, statuses, checks or webhooks. `az devops` and `az repos` need
+`OPTIONS` discovery and get `405`. Use the Azure REST calls above instead.
+Unsupported commit filters such as `since` get `400`.
+
+## Reference
+
+| If you're checking | Details |
+| --- | --- |
+| GitHub token scope | Send `repositories` or `repository_ids` (`101` for `docs`, `102` for `other`). Omit both to include both repositories. Empty body, `null` or `{}` requests read access. Empty lists, null fields and mixed selectors are invalid. Token lifetime: 1–3,600 seconds. |
+| App key | One 2,048–8,192-bit RSA public key in SPKI PEM format (`PUBLIC KEY`), up to 8 KiB. Restart to change keys. |
+| App JWT | RS256. `iss` must match the client ID or decimal App ID. Use integer Unix seconds. `iat` and optional `nbf` can't be in the future. `exp` must be in the next 10 minutes and at most 660 seconds after `iat`. |
+| Azure access token | RS256, unexpired `exp`, no future `nbf`. `aud` must include `499b84ac-1321-427f-aa17-267ca6975798` or a configured audience. |
+| Azure signing keys | Loopback HTTP or private HTTPS. No credentials, query, fragment, proxy or redirects. The optional CA file (64 KiB max) replaces system trust for this request only. Fetch limit: 3 seconds and 1 MiB. |
+| Key rotation | Use a new `kid`. Unknown IDs trigger a refresh at most once every 5 seconds. After 5 minutes the keys expire. If refresh fails, Azure requests get `503` until keys are available. |
+| Older Azure clients | Also accepts `1.0-preview.1`, `2.0-preview`, `4.1`, `6.0` and `7.1`. Use `/defaultcollection` instead of `/acme` with the local `Host: acme.visualstudio.com` header. Extra slashes work for REST, not Git. |
+| Azure query names | `scopepath` also works. Both revision fields accept `versionDescriptor.` or `searchCriteria.itemVersion.` prefixes. |
+| Errors | Look for `message` and GitHub `status` or Azure `typeKey`. See [limits and timeouts](limits.md) for size and speed limits. |

@@ -1,33 +1,12 @@
-# Azforge discovery and read-only explorer contract
+# Explorer API
 
-Implementation contract for Azuniverse ADR-0014, not a release or parity claim.
-`azforge serve --port 10070 --admin-port 10071 --data-dir DIR` runs on
-loopback. Both ports accept `0` for assignment. Omit the directory for a
-disposable seed. `AZUNIVERSE_ADMIN_URL` opts into the standard Azuniverse
-registration lifecycle. Announce `azforge`, the actual admin URL and a
-`git` endpoint at the data root, never credentials. Reannounce after host
-restart and deregister on graceful shutdown. Admin `GET /health` supports
-fleet probing. Neither a host nor registration success is required to serve Git.
+If you're building an explorer, send `GET` requests to the local admin address (default `http://127.0.0.1:10071`).
 
-The native workbench uses `GET /ui/api/explore/azforge/<path>?__endpoint=admin`
-with the following JSON resources on the separate loopback admin listener.
-Use percent-encoded query values, immutable commit IDs for snapshots, UTF-8
-text and bounded responses. The browser never supplies a filesystem path,
-remote host, shell command or credential.
-
-| Admin path | Response |
+| Admin path | JSON response |
 | --- | --- |
-| `/explorer/repos` | `{"repos":[{"id":"gh-docs","provider":"github","owner":"octo","name":"docs","defaultBranch":"main","cloneUrl":"http://127.0.0.1:10070/octo/docs.git","permissions":["Contents: read"]}]}` |
-| `/explorer/repos/{id}/refs` | `{"branches":[{"name":"main","sha":"..."}],"tags":[{"name":"v1","sha":"..."}]}` |
-| `/explorer/repos/{id}/commits?sha=...` | `{"commits":[{"sha":"...","subject":"...","author":"...","date":"..."}]}` |
-| `/explorer/repos/{id}/tree?sha=...&path=...` | `{"entries":[{"name":"README.md","path":"README.md","kind":"file"}]}` |
-| `/explorer/repos/{id}/file?sha=...&path=...` | `{"text":"..."}` |
-| `/explorer/repos/{id}/diff?sha=...` | `{"diff":"..."}` |
-
-Azure Repos entries use `provider: "azure"`, `organization` and `project`
-instead of `owner`. Directory entries use `kind: "dir"`; paths are relative
-to the repository root (empty for the root). Diff is the selected commit
-against its first parent, or the empty tree for a root commit. Permissions
-are display-only synthetic summaries, not grants. Render all repository
-content as text. Use non-2xx responses for invalid, missing, oversized or
-unsupported content. No upstream requests or provider administration.
+| `/explorer/repos` | `repos` with `id`, `provider`, `name`, `defaultBranch`, `cloneUrl` and `permissions`. GitHub adds `owner`; Azure adds `organization` and `project`. With signed logins, that provider returns `permissions: []` (not reported), since the explorer has no signed-in user. |
+| `/explorer/repos/{id}/refs` | `branches` and `tags`, each with `name` and `sha`. Use the full commit ID below. |
+| `/explorer/repos/{id}/commits?sha=...` | Up to 50 `commits` with `sha`, `subject`, `author` and `date`. |
+| `/explorer/repos/{id}/tree?sha=...&path=...` | `entries` with `name`, `path` and `kind` (`file` or `dir`). Omit `path` for the root. |
+| `/explorer/repos/{id}/file?sha=...&path=...` | UTF-8 `text`. Use a URL-encoded, repository-relative path. |
+| `/explorer/repos/{id}/diff?sha=...` | `diff` against the first parent, or the empty tree for the first commit. |
