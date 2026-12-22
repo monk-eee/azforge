@@ -121,14 +121,19 @@ fn prepare(input: &Path, target: &Path) -> io::Result<(PathBuf, String)> {
     Ok((std::path::absolute(objects)?, branch.into()))
 }
 
-pub async fn import(input: &Path, target: &Path, lock: &fs::File) -> io::Result<String> {
+pub async fn import(
+    input: &Path,
+    target: &Path,
+    lock: &fs::File,
+    threads: usize,
+) -> io::Result<String> {
     let source = input.to_owned();
     let dest = target.to_owned();
     let (objects, branch) =
         azuniverse_runtime::exec::spawn_blocking(move || prepare(&source, &dest))
             .await
             .map_err(io::Error::other)??;
-    let threads = format!("--threads={}", *crate::CPUS);
+    let threads = format!("--threads={threads}");
     let mut pack = git_command(target);
     pack.env("GIT_OBJECT_DIRECTORY", objects)
         .env("GIT_NO_LAZY_FETCH", "1")
