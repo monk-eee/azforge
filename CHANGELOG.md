@@ -23,6 +23,8 @@ repository, or describe several repositories in one TOML file.
   from a local issuer. Try a read-only grant, revoke a token or let it expire.
 - Keep pushes and unexpired installation grants across restarts with
   `--data-dir`. Azforge rechecks grants against your current configuration.
+  GitHub reads continue while grants are saved. If a grant file is damaged,
+  startup tells you which file to recover.
 - Supply a certificate and key or generate a certificate for several host
   names on one listener. You can trust the generated certificate directly.
 - Browse repositories and diffs with the optional Azuniverse explorer.
@@ -48,7 +50,9 @@ not general Azure CLI commands. A full documentation service hasn't been
 proven against Azforge yet.
 
 The [quick start](https://github.com/monk-eee/azforge/blob/v0.1.0/README.md)
-shows how to clone, push and read a file back. Choose the Linux container
-or a native download for Linux, macOS or Windows. Native builds need Git.
-Linux needs glibc 2.35 or newer. The macOS and Windows binaries aren't
-code-signed; a managed device may block them.
+shows how to clone, push and read a file back. The Linux container includes
+Git. The minimum server versions are Git 2.34.1 on Linux (glibc 2.35 or
+newer), Git 2.39.5 on macOS and Git for Windows 2.48.1. Use a local NTFS
+drive for the Windows data directory; other drive types are untested.
+The macOS and Windows binaries aren't code-signed; a managed device may
+block them.

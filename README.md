@@ -9,14 +9,22 @@ and made-up identities, never private code or real credentials.
 
 ## Try it
 
-With Docker:
+The Docker image includes Git. You don't need to install anything else
+to start the server:
 
 ```sh
 docker run --rm --name azforge-demo -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.0
 ```
 
-Or unpack a [native download](https://github.com/monk-eee/azforge/releases/tag/v0.1.0)
-for Linux, macOS or Windows. Put `azforge` and Git on your `PATH`, then run:
+Or unpack a [native download](https://github.com/monk-eee/azforge/releases/tag/v0.1.0).
+Put `azforge` and Git on your `PATH`. The server needs:
+
+- Git for Windows 2.48.1 or newer. Use a local NTFS drive for `--data-dir`.
+  Other drive types are untested.
+- Git 2.34.1 or newer on Linux, with glibc 2.35 or newer.
+- Git 2.39.5 or newer on macOS. Apple's command line tools include Git.
+
+Start the native server:
 
 ```sh
 azforge serve

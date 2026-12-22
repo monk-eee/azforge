@@ -4,6 +4,22 @@ You can push a commit with Git, read it back through either API and clone
 the same files after a restart. For Azure Repos, use Git or curl rather
 than the Azure CLI.
 
+## Git on the server
+
+The container includes Git. These minimums apply to the native server,
+not to clients that clone or push:
+
+- **Linux:** Git 2.34.1 or newer. The [native suite](https://github.com/monk-eee/azforge/actions/runs/51110513056/job/157829330704)
+  passed with 2.34.1, 2.39.2, 2.43.0 and 2.47.1.
+- **macOS:** Git 2.39.5 or newer. On [Intel macOS 15](https://github.com/monk-eee/azforge/actions/runs/51114249803/job/157842456037)
+  both Apple Git 2.39.5 (Apple Git-154) and Homebrew Git 2.55.0 passed.
+- **Windows:** Git for Windows 2.48.1 or newer. Use a local NTFS drive
+  for the data directory. Other drive types are untested. During concurrent
+  reads, `git repack -ad` [couldn't replace a pack](https://github.com/monk-eee/azforge/actions/runs/51110513056/job/157829331461)
+  with 2.34.1, 2.39.2, 2.43.0 or 2.47.1. The [same operation passed with 2.48.1](https://github.com/monk-eee/azforge/actions/runs/51112695384/job/157836976150).
+
+## Clients
+
 | Client and version | What works | What doesn't |
 | --- | --- | --- |
 | Git 2.39.5 and 2.47.3 on Linux, 2.56.1 on Windows | Clone, fetch and push over HTTP or HTTPS, including repositories with many branches. | No SSH or Git LFS. |

@@ -24,6 +24,9 @@ Give exact commands, outcomes and remaining gaps in the pull request.
 CI runs Rust checks on Linux, Intel macOS and Windows and dependency policy
 on Linux. A newer push to a PR cancels that PR's older checks only.
 Release runs the full suite on Apple silicon before packaging its archive.
+Only the release workflow (including previews) repeats the native suite
+with Git 2.34.1 on Linux and Git for Windows 2.48.1. It reuses the test
+binaries from the regular checks.
 Linux and Windows archives and the image smoke tests can finish while a Mac
 is queued. Publishing still requires all checks, six archives and both image tests.
 

@@ -174,6 +174,25 @@ fn mixed_case_git_marker_checks_legacy_organization() {
 }
 
 #[test]
+fn damaged_grant_store_names_active_file_and_recovery_without_echoing_data() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    for file in [".azforge-grants", ".azforge-grants.next"] {
+        fs::write(root.path().join(file), br#"{"broken":"do-not-echo"}"#).unwrap();
+        let out = Server::command()
+            .arg("--data-dir")
+            .arg(root.path())
+            .arg("--shutdown-on-stdin-eof")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(&format!("{file} at line")), "{error}");
+        assert!(error.contains("issue new tokens"));
+        assert!(!error.contains("do-not-echo"));
+    }
+}
+
+#[test]
 fn failed_snapshot_write_reports_failure_but_does_not_reauthorize() {
     let root = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(root.path(), None);
