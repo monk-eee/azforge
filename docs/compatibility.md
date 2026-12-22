@@ -6,14 +6,11 @@ than the Azure CLI.
 
 | Client and version | What works | What doesn't |
 | --- | --- | --- |
-| Git 2.39.5 and 2.47.3 on Linux, 2.56.1 on Windows | Clone, fetch and push over HTTP or HTTPS. Both providers handled 42 branches and a fetch with 60 unpushed commits. | No SSH or Git LFS. One push can't exceed 8 MiB. |
+| Git 2.39.5 and 2.47.3 on Linux, 2.56.1 on Windows | Clone, fetch and push over HTTP or HTTPS, including repositories with many branches. | No SSH or Git LFS. |
 | curl 7.88.1, 8.14.1 and 8.21.0 | Find repositories and read commits and files. The Azure Repos API also accepts the older `acme.visualstudio.com` address. | You can't edit files through the API. Push with Git instead. |
 | GitHub CLI 2.23.0 and 2.46.0 | `gh api` reads repository details with an installation token. | No pull requests or issues. |
 | Azure CLI 2.74.0 with `azure-devops` 1.0.11 | Use the Azure Repos API directly instead. | `az devops` and `az repos` stop at API discovery. Azforge returns HTTP 405 to `OPTIONS`. |
 | Azguard 0.2.0 | Azforge accepts tokens from the local issuer. A writer can push; a reader can clone but can't push. | Azforge won't start if it can't read the certificate or fetch the signing keys. |
-
-On a connection limited to about 1 MB/s, a 7 MiB push and a 42 MiB clone
-both finished. The clone included six separate pushes.
 
 ## Run the checks yourself
 
