@@ -191,12 +191,9 @@ async fn data(State(app): State<Shared>, req: Request) -> Response {
     let mut response = if git {
         let reason = match (azure, status) {
             (true, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
-                "TF401019: The Git repository does not exist or you do not have permissions for the operation requested."
+                "TF401019: The Git repository does not exist or you do not have permissions for the operation you are attempting."
             }
-            (false, StatusCode::FORBIDDEN) => {
-                "GitHub: The installation does not have the required Contents permission for this repository."
-            }
-            (false, StatusCode::NOT_FOUND) => "GitHub: Repository not found.",
+            (false, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => "Repository not found.",
             (true, StatusCode::UNAUTHORIZED) => "Azure Repos: Authentication failed.",
             (false, StatusCode::UNAUTHORIZED) => "GitHub: Invalid username or token.",
             _ => message,

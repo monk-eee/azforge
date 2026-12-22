@@ -217,17 +217,23 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     .await
 }
 
-pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> Result<String, S> {
+pub async fn entry(repo: &Repo, sha: &str, path: &str) -> Result<(String, &'static str), S> {
     let oid = id(sha)?;
     let path = path.to_owned();
     repo.read(move |db| {
         let tree = db.find_object(oid)?.peel_to_tree()?;
         let entry = tree.lookup_entry_by_path(&path)?.ok_or(S::NOT_FOUND)?;
         let mode = entry.mode();
-        if mode.is_commit() || (kind == "tree") != mode.is_tree() {
-            return Err(S::UNSUPPORTED_MEDIA_TYPE.into());
-        }
-        Ok(entry.id().to_string())
+        Ok((
+            entry.id().to_string(),
+            if mode.is_commit() {
+                "commit"
+            } else if mode.is_tree() {
+                "tree"
+            } else {
+                "blob"
+            },
+        ))
     })
     .await
 }
@@ -254,14 +260,14 @@ pub async fn tree(
                 total+=1;
                 if !recursive && (total<=skip || items.len()==take){continue;}
                 let mode=entry.mode();
-                if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE.into())}
-                let name=format!("{prefix}{}",entry.filename());
+                let name=format!("{prefix}{}",String::from_utf8_lossy(entry.filename()));
                 let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
                 let dir=mode.is_tree();
                 if recursive && dir {children.push((format!("{name}/"),entry.object_id()));}
                 if total<=skip || items.len()==take{continue;}
+                let (kind,object)=if dir {("dir","tree")}else if mode.is_commit(){("submodule","commit")}else{("file","blob")};
                 let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
-                items.push(json!({"path":full,"name":name,"kind":if dir{"dir"}else{"file"},"type":if dir{"tree"}else{"blob"},"mode":mode,"sha":entry.id().to_string()}));
+                items.push(json!({"path":full,"name":name,"kind":kind,"type":object,"mode":mode,"sha":entry.id().to_string()}));
             }
             pending.extend(children.into_iter().rev());
         }

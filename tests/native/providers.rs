@@ -113,6 +113,18 @@ fn azure_changed_files_on_commit_batch_and_diff() {
     assert_eq!(initial["changeCounts"]["Add"], 3);
     assert_eq!(initial["changes"].as_array().unwrap().len(), 2);
     assert_eq!(initial["changes"][1]["item"]["isFolder"], true);
+    let next = app.get(
+        &format!("{root}/commits/{parent}/changes?api-version=7.1&top=1&skip=1"),
+        token,
+        200,
+    );
+    assert_eq!(next["changeCounts"], initial["changeCounts"]);
+    assert_eq!(next["changes"], json!([initial["changes"][1]]));
+    app.get(
+        &format!("{root}/commits/{parent}/changes?api-version=7.1&top=-1"),
+        token,
+        400,
+    );
     let batch = app
         .http
         .post(format!("{}{root}/commitsbatch?api-version=7.1", app.git))
@@ -144,6 +156,81 @@ fn azure_changed_files_on_commit_batch_and_diff() {
         assert_eq!(batch["count"], 1);
         assert_eq!(&batch["value"][0], tip);
     }
+}
+
+#[test]
+fn octokit_enterprise_prefix_preserves_repository_scope_and_page_links() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let token = app.token(json!({"repositories":["docs"]}));
+    let response = app
+        .http
+        .get(format!(
+            "{}/api/v3/repos/OcTo/DocS/commits?sha=preview&per_page=1",
+            app.git
+        ))
+        .header("authorization", format!("Token {token}"))
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response.headers()["link"]
+            .to_str()
+            .unwrap()
+            .contains("/api/v3/repos/octo/docs/commits?")
+    );
+    app.get("/api/v3/repos/octo/docs/commits/preview", "invalid", 401);
+    app.get("/api/v3/repos/octo/other/commits/preview", &token, 403);
+    app.get(
+        "/api/v3/acme/_apis/projects?api-version=7.1",
+        "azforge-reader",
+        404,
+    );
+}
+
+#[test]
+fn azure_git_sdk_discovers_scoped_operations_and_negotiates_json_version() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let options = |org: &str, token: &str| {
+        app.http
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{}/{org}/_apis/git", app.git),
+            )
+            .bearer_auth(token)
+            .send()
+            .unwrap()
+    };
+    let token = "azforge-reader";
+    assert_eq!(options("acme", "invalid").status(), 401);
+    assert_eq!(options("unknown", token).status(), 404);
+    let data: Value = options("acme", token).json().unwrap();
+    assert!(
+        data["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["resourceName"] == "changes" && r["releasedVersion"] == "7.1")
+    );
+    let root = format!("{}/acme/site/_apis/git/repositories/docs", app.git);
+    let call = |query: &str| {
+        app.http
+            .get(format!("{root}/{query}"))
+            .header("accept", "application/json;api-version=7.1")
+            .bearer_auth(token)
+            .send()
+            .unwrap()
+    };
+    let diff: Value = call("diffs/commits?baseVersionType=0&baseVersion=main&targetVersionType=0&targetVersion=preview").json().unwrap();
+    let sha = diff["targetCommit"].as_str().unwrap();
+    let file: Value = call(&format!(
+        "items?path=/README.md&versionDescriptor.versionType=2&versionDescriptor.version={sha}"
+    ))
+    .json()
+    .unwrap();
+    assert_eq!(file["content"], "# Preview\n");
+    assert_eq!(call("items?api-version=bad").status(), 400);
 }
 
 #[test]
@@ -401,11 +488,13 @@ fn provider_links_filters_and_git_denials() {
         json!([])
     );
     let root=app.get("/acme/site/_apis/git/repositories/docs/items?version=preview&versionType=bRaNcH&api-version=7.1","azforge-reader",200);
+    assert_eq!(root["count"], 1);
+    let root = &root["value"][0];
     assert_eq!(root["isFolder"], true);
     assert_eq!(root["path"], "/");
     assert_eq!(root["gitObjectType"], "tree");
     for (route, credential, reason) in [
-        ("octo/other.git", token.as_str(), "GitHub:"),
+        ("octo/other.git", token.as_str(), "Repository not found."),
         ("acme/private/_git/docs", "azforge-reader", "TF401019"),
     ] {
         let diagnostics = git(

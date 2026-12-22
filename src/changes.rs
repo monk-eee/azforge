@@ -5,8 +5,8 @@ use crate::{
     browse::{self, Commit},
     git::Repo,
 };
-use axum::http::StatusCode as S;
-use futures_util::TryStreamExt;
+use axum::{body::Body, http::StatusCode as S, response::IntoResponse};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -14,13 +14,11 @@ use tokio::io::{AsyncBufReadExt, Split};
 use tokio_util::io::StreamReader;
 
 async fn field<R: AsyncBufReadExt + Unpin>(fields: &mut Split<R>) -> Result<Option<String>, S> {
-    fields
+    Ok(fields
         .next_segment()
         .await
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?
-        .map(String::from_utf8)
-        .transpose()
-        .map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn number(q: &Params, key: &str, default: u32) -> Result<u32, S> {
@@ -43,19 +41,37 @@ pub async fn one(repo: &Repo, id: &str) -> Result<Commit, S> {
 pub struct Changes {
     pub rows: Vec<Value>,
     pub total: usize,
-    counts: BTreeMap<&'static str, usize>,
 }
 
-// NUL framing preserves tabs, line breaks and non-ASCII filenames. Compare
-// merges to the first parent, and root commits to the empty tree.
 pub async fn files(
     repo: &Repo,
     base: Option<&str>,
     target: &str,
-    azure: bool,
     skip: u32,
     top: u32,
 ) -> Result<Changes, S> {
+    let mut changes = Changes {
+        rows: Vec::new(),
+        total: 0,
+    };
+    let mut rows = raw(repo, base, target, false).await?;
+    while let Some((_, row)) = rows.try_next().await? {
+        if changes.total >= skip as usize && changes.rows.len() < top as usize {
+            changes.rows.push(row);
+        }
+        changes.total += 1;
+    }
+    Ok(changes)
+}
+
+// NUL framing preserves tabs, line breaks and non-ASCII filenames. Compare
+// merges to the first parent, and root commits to the empty tree.
+async fn raw(
+    repo: &Repo,
+    base: Option<&str>,
+    target: &str,
+    azure: bool,
+) -> Result<impl futures_util::Stream<Item = Result<(&'static str, Value), S>> + Unpin + use<>, S> {
     let mut args = vec![
         "diff-tree",
         "--no-commit-id",
@@ -78,90 +94,168 @@ pub async fn files(
         .await?
         .into_data_stream()
         .map_err(std::io::Error::other);
-    let mut fields = StreamReader::new(stream).split(0);
-    let mut changes = Changes {
-        rows: Vec::new(),
-        total: 0,
-        counts: BTreeMap::new(),
-    };
-    while let Some(header) = field(&mut fields).await? {
-        let err = S::INTERNAL_SERVER_ERROR;
-        let parts = header
-            .trim_start_matches(':')
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>();
-        let [old, new, before, after, code] = parts.as_slice() else {
-            return Err(err);
-        };
-        let first = field(&mut fields).await?.ok_or(err)?;
-        let (name, status, kind) = match code.as_bytes().first() {
-            Some(b'A') => ("Add", "added", "add"),
-            Some(b'D') => ("Delete", "removed", "delete"),
-            Some(b'R') => ("Rename", "renamed", "rename"),
-            _ => ("Edit", "modified", "edit"),
-        };
-        let file = if kind == "rename" {
-            field(&mut fields).await?.ok_or(err)?
-        } else {
-            first.clone()
-        };
-        *changes.counts.entry(name).or_default() += 1;
-        changes.total += 1;
-        if changes.total <= skip as usize || changes.rows.len() >= top as usize {
-            continue;
-        }
-        let (mode, id) = if kind == "delete" {
-            (old, before)
-        } else {
-            (new, after)
-        };
-        let mut row = if azure {
-            let object = match *mode {
-                "040000" => "tree",
-                "160000" => "commit",
-                _ => "blob",
+    let fields = StreamReader::new(stream).split(0);
+    Ok(Box::pin(stream::try_unfold(
+        (fields, target.to_owned()),
+        move |(mut fields, target)| async move {
+            let Some(header) = field(&mut fields).await? else {
+                return Ok(None);
             };
-            let mut item = json!({"path":format!("/{file}"),"objectId":id,"gitObjectType":object,"commitId":target});
-            if object == "tree" {
-                item["isFolder"] = true.into();
-            }
-            if kind != "add" {
-                item["originalObjectId"] = json!(before);
-            }
-            json!({"changeType":kind,"item":item})
-        } else {
-            json!({"filename":file,"status":status,"sha":id})
-        };
-        if kind == "rename" {
-            if azure {
-                row["sourceServerItem"] = format!("/{first}").into();
+            let err = S::INTERNAL_SERVER_ERROR;
+            let parts = header
+                .trim_start_matches(':')
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>();
+            let [old, new, before, after, code] = parts.as_slice() else {
+                return Err(err);
+            };
+            let first = field(&mut fields).await?.ok_or(err)?;
+            let (name, status, kind) = match code.as_bytes().first() {
+                Some(b'A') => ("Add", "added", "add"),
+                Some(b'D') => ("Delete", "removed", "delete"),
+                Some(b'R') => ("Rename", "renamed", "rename"),
+                _ => ("Edit", "modified", "edit"),
+            };
+            let file = if kind == "rename" {
+                field(&mut fields).await?.ok_or(err)?
             } else {
-                row["previous_filename"] = first.into();
+                first.clone()
+            };
+            let (mode, id) = if kind == "delete" {
+                (old, before)
+            } else {
+                (new, after)
+            };
+            let mut row = if azure {
+                let object = match *mode {
+                    "040000" => "tree",
+                    "160000" => "commit",
+                    _ => "blob",
+                };
+                let mut item = json!({"path":format!("/{file}"),"objectId":id,"gitObjectType":object,"commitId":target});
+                if object == "tree" {
+                    item["isFolder"] = true.into();
+                }
+                if kind != "add" {
+                    item["originalObjectId"] = json!(before);
+                }
+                json!({"changeType":kind,"item":item})
+            } else {
+                json!({"filename":file,"status":status,"sha":id})
+            };
+            if kind == "rename" {
+                if azure {
+                    row["sourceServerItem"] = format!("/{first}").into();
+                } else {
+                    row["previous_filename"] = first.into();
+                }
             }
-        }
-        changes.rows.push(row);
-    }
-    Ok(changes)
+            Ok(Some(((name, row), (fields, target))))
+        },
+    )))
 }
 
-pub async fn commit(repo: &Repo, id: &str, q: &Params) -> Reply {
+pub async fn commit(app: &crate::Forge, repo: &Repo, id: &str, q: &Params) -> Reply {
     let count = number(q, "changeCount", 0)?;
     let c = one(repo, id).await?;
-    let mut result = c.azure();
-    if count > 0 {
-        let changes = files(
-            repo,
-            c.parents.first().map(String::as_str),
-            &c.sha,
-            true,
-            0,
-            count,
-        )
-        .await?;
-        result["changes"] = changes.rows.into();
-        result["changeCounts"] = json!(changes.counts);
+    let result = c.azure(app, repo);
+    if count == 0 {
+        return json_response(result);
     }
-    json_response(result)
+    azure_changes(
+        repo,
+        c.parents.first().map(String::as_str),
+        &c.sha,
+        result,
+        0,
+        count,
+    )
+    .await
+}
+
+pub async fn commit_changes(repo: &Repo, id: &str, q: &Params) -> Reply {
+    let skip = number(q, "skip", 0)?;
+    let top = number(q, "top", 100)?;
+    let c = one(repo, id).await?;
+    azure_changes(
+        repo,
+        c.parents.first().map(String::as_str),
+        &c.sha,
+        json!({}),
+        skip,
+        top,
+    )
+    .await
+}
+
+// Emit counts after the array so one walk suffices. A stalled reader holds
+// one chunk plus the current record, not a JSON tree and a serialized copy.
+async fn azure_changes(
+    repo: &Repo,
+    base: Option<&str>,
+    target: &str,
+    metadata: Value,
+    skip: u32,
+    top: u32,
+) -> Reply {
+    let rows = raw(repo, base, target, true).await?;
+    let diff = metadata.get("baseCommit").is_some();
+    let mut prefix = metadata.to_string();
+    prefix.pop();
+    if prefix.len() > 1 {
+        prefix.push(',')
+    }
+    prefix.push_str("\"changes\":[");
+    let chunks = stream::try_unfold(
+        Some((
+            rows,
+            BTreeMap::<&str, usize>::new(),
+            0usize,
+            prefix.into_bytes(),
+        )),
+        move |state| async move {
+            let range = skip as usize..skip as usize + top as usize;
+            let Some((mut rows, mut counts, mut n, mut out)) = state else {
+                return Ok::<_, std::io::Error>(None);
+            };
+            while let Some((kind, row)) = rows
+                .try_next()
+                .await
+                .map_err(|_| std::io::Error::other("Git diff unavailable"))?
+            {
+                *counts.entry(kind).or_default() += 1;
+                if range.contains(&n) {
+                    if n > range.start {
+                        out.push(b',')
+                    }
+                    serde_json::to_writer(&mut out, &row)?;
+                }
+                n += 1;
+                if out.len() >= 32 * 1024 {
+                    return Ok(Some((out, Some((rows, counts, n, Vec::new())))));
+                }
+            }
+            out.extend_from_slice(b"],\"changeCounts\":");
+            serde_json::to_writer(&mut out, &counts)?;
+            if diff {
+                out.extend_from_slice(b",\"allChangesIncluded\":");
+                serde_json::to_writer(&mut out, &(n <= range.end))?;
+            }
+            out.push(b'}');
+            Ok(Some((out, None)))
+        },
+    );
+    let mut chunks = Box::pin(chunks);
+    let first = chunks
+        .next()
+        .await
+        .ok_or(S::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        [("content-type", "application/json")],
+        Body::from_stream(stream::once(async { Ok(first) }).chain(chunks)),
+    )
+        .into_response())
 }
 
 pub async fn diff(repo: &Repo, q: &Params) -> Reply {
@@ -179,8 +273,8 @@ pub async fn diff(repo: &Repo, q: &Params) -> Reply {
             .map(|s| s.to_ascii_lowercase())
             .as_deref()
         {
-            Some("previous") => "^1",
-            Some("none") | None => "",
+            Some("previous" | "firstparent" | "2") => "^1",
+            Some("none" | "0") | None => "",
             _ => return Err(S::BAD_REQUEST),
         };
         tips.push(if suffix.is_empty() {
@@ -221,20 +315,9 @@ pub async fn diff(repo: &Repo, q: &Params) -> Reply {
     };
     let (behind, ahead) = (next()?, next()?);
     let skip = number(q, "$skip", 0)?;
-    let changes = files(
-        repo,
-        Some(if use_common { common } else { base }),
-        target,
-        true,
-        skip,
-        number(q, "$top", 100)?,
-    )
-    .await?;
-    json_response(
-        json!({"baseCommit":base,"targetCommit":target,"commonCommit":common,"behindCount":behind,
-        "aheadCount":ahead,"changeCounts":changes.counts,"changes":changes.rows,
-        "allChangesIncluded":changes.rows.len()+skip as usize>=changes.total}),
-    )
+    azure_changes(repo,Some(if use_common {common}else{base}),target,
+        json!({"baseCommit":base,"targetCommit":target,"commonCommit":common,"behindCount":behind,"aheadCount":ahead}),
+        skip,number(q,"$top",100)?).await
 }
 
 #[derive(Deserialize)]
@@ -281,7 +364,7 @@ impl Version {
         azure::resolve(repo, &self.version, kind).await
     }
 }
-pub async fn batch(repo: &Repo, q: &Params, b: Batch) -> Reply {
+pub async fn batch(app: &crate::Forge, repo: &Repo, q: &Params, b: Batch) -> Reply {
     let top = number(
         q,
         "$top",
@@ -300,7 +383,7 @@ pub async fn batch(repo: &Repo, q: &Params, b: Batch) -> Reply {
         if b.item_version.is_some()
             || b.compare_version.is_some()
             || b.item_path.is_some()
-            || !filters.is_empty()
+            || filters != crate::api::Filters::default()
             || ids.iter().any(|id| !browse::is_sha(id))
         {
             return Err(S::BAD_REQUEST);
@@ -326,6 +409,9 @@ pub async fn batch(repo: &Repo, q: &Params, b: Batch) -> Reply {
         }
         browse::filtered(repo, &sha, top, skip, b.item_path.as_ref(), &filters).await?
     };
-    let rows = commits.iter().map(Commit::azure).collect::<Vec<_>>();
+    let rows = commits
+        .iter()
+        .map(|c| c.azure(app, repo))
+        .collect::<Vec<_>>();
     json_response(json!({"count":rows.len(),"value":rows}))
 }
