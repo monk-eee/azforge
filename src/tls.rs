@@ -9,6 +9,7 @@ use std::{
 use tokio_rustls::TlsAcceptor;
 
 #[derive(clap::Args)]
+#[group(id = "tls")]
 pub struct Options {
     /// PEM server certificate chain for the Git and REST listener
     #[arg(long, requires = "tls_key", conflicts_with = "tls_generate")]

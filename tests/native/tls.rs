@@ -147,7 +147,9 @@ fn https_accepts_a_pem_pair_and_keeps_override() {
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let cert = root.join("server.pem");
     fs::write(&cert, identity.cert.pem()).unwrap();
-    let key = root.join("server.key");
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let key = source.join("server.key");
     let mut opts = fs::File::options();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -156,8 +158,23 @@ fn https_accepts_a_pem_pair_and_keeps_override() {
         .unwrap()
         .write_all(identity.signing_key.serialize_pem().as_bytes())
         .unwrap();
+    let store = root.join("store");
+    let denied = Server::command()
+        .args(["--shutdown-on-stdin-eof", "--tls-cert"])
+        .arg(&cert)
+        .arg("--tls-key")
+        .arg(&key)
+        .args(["--import", "github:fern/guide", "--folder"])
+        .arg(&source)
+        .arg("--data-dir")
+        .arg(&store)
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(!store.exists());
     let mut app = Server::with_args(
-        &root.join("store"),
+        &store,
         None,
         None,
         &[

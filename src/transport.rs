@@ -98,14 +98,16 @@ pub async fn serve(
                 drop(exec::spawn_balanced(async move {
                     let _guard = guard;
                     if let Some(tls) = tls {
-                        let handshake = tokio::time::timeout(Duration::from_secs(5),tls.accept(stream));
-                        let stream = tokio::select!{
-                            ()=stopping.wait()=>return,
-                            result=handshake=>match result {Ok(Ok(stream))=>stream,_=>return},
+                        let handshake = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream));
+                        let result = tokio::select! {
+                            () = stopping.wait() => return,
+                            result = handshake => result,
                         };
-                        connection(stream,router,stopping).await;
+                        if let Ok(Ok(stream)) = result {
+                            connection(stream, router, stopping).await;
+                        }
                     } else {
-                        connection(stream,router,stopping).await;
+                        connection(stream, router, stopping).await;
                     }
                 }));
             }
