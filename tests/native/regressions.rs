@@ -232,17 +232,10 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
     );
     let mut payload = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
     payload.extend(&pack.stdout);
-    let mut cut = stalled(
-        &app.git,
-        &format!(
-            "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
-            payload.len()
-        ),
-    );
-    cut.write_all(&payload).unwrap();
-    cut.write_all(b"\r\n").unwrap();
-    drop(cut);
     let mut refs = vec![];
+    // Hold every request open until Git has accepted another one. A
+    // fail-fast per-repo writer gate would return 409 instead of Continue.
+    let mut pending = Vec::new();
     for n in 0..64 {
         let name = format!("refs/heads/cut-{n}");
         let line = format!("{} {tip} {name}\0report-status\n", "0".repeat(40));
@@ -258,31 +251,53 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
         let mut interim = [0; 25];
         s.read_exact(&mut interim).unwrap();
         assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
-        s.write_all(&body).unwrap();
-        drop(s);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        pending.push((s, body));
+        if pending.len() == 4 {
+            for (mut s, body) in pending.drain(..) {
+                s.write_all(&body).unwrap();
+            }
+        }
+        refs.push(format!("+main:{name}"));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    for n in 0..64 {
         // Background maintenance may pack the ref before we observe its
         // loose file. Check its published target, not the storage format.
         let path = format!(
             "/acme/site/_apis/git/repositories/docs/refs?api-version=7.1&filter=heads/cut-{n}"
         );
-        while app.get(&path, "azforge-reader", 200)["value"][0]["objectId"] != tip {
-            if std::time::Instant::now() >= deadline {
-                assert_eq!(
-                    git(
-                        &repo,
-                        "",
-                        &["--git-dir=.", "rev-parse", "--verify", &name],
-                        true
-                    ),
-                    tip
-                );
-                panic!("{name} never became visible through the API");
+        loop {
+            let result = app.get(&path, "azforge-reader", 200);
+            if let Some(row) = result["value"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == format!("refs/heads/cut-{n}"))
+            {
+                assert_eq!(row["objectId"], tip);
+                break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cut-{n} never became visible through the API"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
-        refs.push(format!("+main:{name}"));
     }
+    // A malformed transfer schedules exclusive recovery. Start it after
+    // the overlap test so it cannot queue between two held-open requests.
+    let mut cut = stalled(
+        &app.git,
+        &format!(
+            "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            payload.len()
+        ),
+    );
+    cut.write_all(&payload).unwrap();
+    cut.write_all(b"\r\n").unwrap();
+    cut.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut response = Vec::new();
+    cut.read_to_end(&mut response).unwrap();
     drop(app);
     assert!(
         !Command::new("git")
@@ -298,12 +313,7 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
             .unwrap()
             .success()
     );
-    assert!(!std::fs::read_dir(repo.join("objects")).unwrap().any(|e| {
-        e.unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("incoming-")
-    }));
+    assert!(quarantine(&repo).is_none());
     let app = Server::start(&store, None);
     git(&repo, "", &["--git-dir=.", "fsck", "--strict"], true);
     let url = format!("{}/acme/site/_git/docs", app.git);
@@ -316,6 +326,59 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
     let mut args = vec!["push", "origin"];
     args.extend(refs.iter().map(String::as_str));
     git(&dir.path().join("checkout"), "azforge-writer", &args, true);
+}
+
+#[test]
+fn restart_cleans_real_abandoned_receive_pack_quarantine() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    drop(Server::start(&store, None));
+    let repo = store.join("az-site");
+    let tip = git(&repo, "", &["rev-parse", "preview"], true);
+    let line = format!("{} {tip} refs/heads/cut\0report-status\n", "0".repeat(40));
+    // Kill receive-pack itself, not Git for Windows' cmd\git.exe launcher.
+    #[cfg(windows)]
+    let executable = Path::new(&git(&repo, "", &["--exec-path"], true)).join("../../bin/git.exe");
+    #[cfg(not(windows))]
+    let executable = "git";
+    let mut git = Command::new(executable)
+        .current_dir(&repo)
+        .args(["receive-pack", "--stateless-rpc", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = git.stdin.take().unwrap();
+    write!(input, "{:04x}{line}0000", line.len() + 4).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let abandoned = loop {
+        if let Some(dir) = quarantine(&repo) {
+            break dir;
+        }
+        assert!(git.try_wait().unwrap().is_none());
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    git.kill().unwrap();
+    git.wait().unwrap();
+    drop(input);
+    assert!(abandoned.is_dir());
+    let legacy = repo.join("objects/incoming-legacy");
+    std::fs::create_dir(&legacy).unwrap();
+    drop(Server::start(&store, None));
+    assert!(!abandoned.exists() && !legacy.exists());
+}
+
+fn quarantine(repo: &Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(repo.join("objects"))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .find(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("incoming-") || name.starts_with("tmp_objdir-incoming-")
+        })
+        .map(|e| e.path())
 }
 
 #[test]

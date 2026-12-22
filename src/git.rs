@@ -171,7 +171,9 @@ fn inspect_files(dir: &Path) -> io::Result<()> {
             let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
                 if entry.path().parent() == Some(dir.join("objects").as_path())
-                    && entry.file_name().to_string_lossy().starts_with("incoming-")
+                    && ["incoming-", "tmp_objdir-incoming-"]
+                        .iter()
+                        .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix))
                 {
                     incoming.push(entry.path());
                 }
