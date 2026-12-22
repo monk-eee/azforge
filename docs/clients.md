@@ -33,9 +33,15 @@ rules and adds missing repositories without replacing pushes. Removing a
 name hides it, not its data. Add it back with the original default branch
 to reopen it. Once a folder or bare repository has been imported, Azforge
 doesn't check its source again. Branch and tag lookups are case-sensitive,
-even when the filesystem isn't. If Git keeps replacing refs during a
-read, Azforge retries the lookup or listing up to four attempts, then
-returns `503` rather than serving an older packed value.
+even when the filesystem isn't, and a different Unicode form or a trailing
+dot is a different name. If Git replaces refs during a read, Azforge tries
+up to four times, then returns `503` rather than an older value.
+
+On Windows, Azforge needs Git for Windows 2.48.1 or newer on its `PATH` and
+won't start with an older one. Older versions can't tidy up or delete
+branches while Azforge has the repository open. This applies only to the
+Git that Azforge runs, not to the Git that clones and pushes. Keep the data
+directory on a local NTFS drive; other drive types are untested.
 
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that

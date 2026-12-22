@@ -20,6 +20,59 @@ fn failure(root: &Path, args: &[&str]) -> String {
     String::from_utf8(result.stderr).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+fn unsupported_git_is_refused_before_writing_data() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = dir.path();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let start = || {
+        let result = Server::command()
+            .current_dir(root)
+            .env("PATH", fs::canonicalize(&bin).unwrap())
+            .args(["--port", "0", "--admin-port", "0", "--data-dir", "store"])
+            .arg("--shutdown-on-stdin-eof")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(!root.join("store").exists());
+        String::from_utf8(result.stderr).unwrap()
+    };
+    let msg = start();
+    assert!(
+        msg.contains("2.48.1") && msg.contains("no git.exe"),
+        "{msg}"
+    );
+    // A stand-in git.exe that prints the file beside it.
+    let source = root.join("git.rs");
+    fs::write(
+        &source,
+        "fn main() { let exe = std::env::current_exe().unwrap(); \
+         print!(\"{}\", std::fs::read_to_string(exe.with_file_name(\"version\")).unwrap()) }",
+    )
+    .unwrap();
+    let built = Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(bin.join("git.exe"))
+        .status()
+        .unwrap();
+    assert!(built.success());
+    for (version, expected) in [
+        (
+            "git version 2.48.0.windows.1\n",
+            "found git version 2.48.0.windows.1",
+        ),
+        ("git version unknown\n", "can't be read"),
+    ] {
+        fs::write(bin.join("version"), version).unwrap();
+        let msg = start();
+        assert!(msg.contains("2.48.1") && msg.contains(expected), "{msg}");
+    }
+}
+
 #[test]
 fn config_diagnostics_locate_unknown_keys_without_showing_values() {
     let dir = tempfile::tempdir_in(".").unwrap();
