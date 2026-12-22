@@ -25,7 +25,12 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     }
     let (parts, body) = req.into_parts();
     let canonical = crate::azure::canonical_path(app, parts.uri.path(), &parts.headers)?;
-    let path = canonical.as_ref();
+    // Octokit.NET treats a custom API host as GitHub Enterprise. Keep the
+    // alias strictly on repository REST routes, never on Git or Azure URLs.
+    let (prefix, path) = match canonical.strip_prefix("/api/v3") {
+        Some(rest) if rest.starts_with("/repos/") => ("/api/v3", rest),
+        _ => ("", canonical.as_ref()),
+    };
     let git_request = crate::catalog::git_request(&app.repos, path)?;
     let repository = path.strip_prefix("/repos/").and_then(|s| {
         let (owner, rest) = s.split_once('/')?;
@@ -83,6 +88,9 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         crate::app_jwt::authorize(app, &parts.headers, &token, id)?;
         return auth::issue(app, id, &bytes).await;
     }
+    if method == Method::OPTIONS && crate::azure::route(path) {
+        return crate::azure::locations(app, path, &token).await;
+    }
     if method == Method::POST
         && crate::azure::route(path)
         && path
@@ -130,7 +138,7 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         if access.is_none() {
             return Err(S::FORBIDDEN);
         }
-        return github(app, repo, op, &q).await;
+        return github(app, repo, op, &q, prefix).await;
     }
     if crate::azure::route(path) {
         return crate::azure::read(app, path, &token, &q, &parts.headers, None).await;
@@ -189,9 +197,9 @@ pub fn history_filters(
     Ok(args)
 }
 
-async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
+async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) -> Reply {
     let url = format!(
-        "{}/repos/{}/{}/{op}",
+        "{}{prefix}/repos/{}/{}/{op}",
         app.github_api_public_url, repo.owner, repo.name
     );
     let page = crate::pages::Github::new(q, 30)?;

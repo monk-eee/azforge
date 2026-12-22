@@ -167,6 +167,8 @@ behave like `{}`; explicit null fields are invalid. Use the returned
 token as Bearer, `Authorization: token <grant>` or Basic password
 (username `x-access-token`) for `/octo/docs.git` (or `/octo/docs`) and
 `GET /repos/octo/docs/contents/README.md?ref=main`.
+For Octokit.NET clients using a custom host, `/api/v3/repos/...` is an
+alias for the same scoped repository reads. Git clone URLs do not change.
 `GET /repos/octo/docs/commits/main` returns `sha`. Other supported reads:
 repository metadata, `/branches` and `/git/trees/{sha}`. Both commits
 and trees accept encoded refs such as `feature%2Fx`. Omit both selectors
@@ -223,6 +225,9 @@ include `/refs`, `/commits` (`value[0].commitId`) and
 `/items?path=/README.md&includeContent=true&api-version=7.0` (`content`).
 Supply `api-version` on Azure REST requests: `1.0-preview.1`, `2.0-preview`,
 `4.1`, `6.0`, `7.0` or `7.1`. Use these paths on the local fixture only.
+The Git SDK may instead send `Accept: application/json;api-version=7.1`.
+Authenticated `OPTIONS /acme/_apis/git` advertises the commit, changes,
+batch, diff and item routes at 7.1 for an organization the caller can read.
 The legacy `Host: acme.visualstudio.com` header selects the same organization.
 Other `*.visualstudio.com` organizations are denied. Empty path segments
 are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
@@ -240,13 +245,16 @@ and `/blobs/{sha}?api-version=7.0` return bytes by default. Request
 `Accept: application/json`, `$format=json` or `includeContent=true` for
 JSON (UTF-8 item text, base64 blob content). `path`, `versionDescriptor.version`
 and `versionDescriptor.versionType` are also supported. Version types:
-`branch`, `tag` or `commit`, in any case. Omit `path` and `scopePath`
+`branch`, `tag` or `commit`, in any case, or SDK values `0`, `1` or `2`
+respectively. Omit `path` and `scopePath`
 to get the root tree item at the selected version.
 
 Append `api-version=7.1` to these repository-relative requests:
 
 - `GET /commits/{id}?changeCount=10` includes change counts and the first
   ten changes, including folder entries. Paths start with `/`.
+- `GET /commits/{id}/changes?top=10&skip=0` pages `changes` and reports
+  whole-commit `changeCounts`. The default page size is 100.
 - `POST /commitsBatch` accepts `{"ids":["<commit SHA>"]}` or a history
   query with `itemVersion`, optional `compareVersion` and `itemPath`.
   With both versions, walk from `compareVersion`, excluding the history
@@ -336,9 +344,9 @@ exercises the flow without writing private signing keys to disk.
 ## Unsupported in 0.1.0
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
-hooks, REST repository writes and API-location discovery via `OPTIONS`
-are not implemented. In particular, `az devops project list` and
-`az repos list` require that discovery step and return 405. Use the
+hooks, REST repository writes and general Azure DevOps service discovery
+are not implemented. The five Git locations above do not support
+`az devops project list` or `az repos list`. Use the
 documented REST reads instead. Granting a permission does not implement
 its API. Changed files do not include patches or line statistics.
 Full Azure batch search criteria, push metadata, work items and linked

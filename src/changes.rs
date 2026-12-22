@@ -149,19 +149,38 @@ pub async fn commit(repo: &Repo, id: &str, q: &Params) -> Reply {
     let c = one(repo, id).await?;
     let mut result = c.azure();
     if count > 0 {
-        let changes = files(
-            repo,
-            c.parents.first().map(String::as_str),
-            &c.sha,
-            true,
-            0,
-            count,
-        )
-        .await?;
-        result["changes"] = changes.rows.into();
-        result["changeCounts"] = json!(changes.counts);
+        add_changes(repo, &c, &mut result, 0, count).await?;
     }
     json_response(result)
+}
+
+pub async fn commit_changes(repo: &Repo, id: &str, q: &Params) -> Reply {
+    let skip = number(q, "skip", 0)?;
+    let top = number(q, "top", 100)?;
+    let mut result = json!({});
+    add_changes(repo, &one(repo, id).await?, &mut result, skip, top).await?;
+    json_response(result)
+}
+
+async fn add_changes(
+    repo: &Repo,
+    c: &Commit,
+    result: &mut Value,
+    skip: u32,
+    top: u32,
+) -> Result<(), S> {
+    let changes = files(
+        repo,
+        c.parents.first().map(String::as_str),
+        &c.sha,
+        true,
+        skip,
+        top,
+    )
+    .await?;
+    result["changes"] = changes.rows.into();
+    result["changeCounts"] = json!(changes.counts);
+    Ok(())
 }
 
 pub async fn diff(repo: &Repo, q: &Params) -> Reply {
@@ -179,8 +198,8 @@ pub async fn diff(repo: &Repo, q: &Params) -> Reply {
             .map(|s| s.to_ascii_lowercase())
             .as_deref()
         {
-            Some("previous") => "^1",
-            Some("none") | None => "",
+            Some("previous" | "firstparent" | "2") => "^1",
+            Some("none" | "0") | None => "",
             _ => return Err(S::BAD_REQUEST),
         };
         tips.push(if suffix.is_empty() {

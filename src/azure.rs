@@ -66,6 +66,51 @@ fn list(values: Vec<Value>) -> Reply {
     json_response(json!({"count":values.len(),"value":values}))
 }
 
+// Resource IDs are the stable operation identifiers used by Azure DevOps Git clients.
+pub async fn locations(app: &Forge, path: &str, token: &str) -> Reply {
+    let org = path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_suffix("/_apis/git"))
+        .filter(|s| !s.contains('/'))
+        .ok_or(S::METHOD_NOT_ALLOWED)?;
+    let access = identity::access(app, token).await?;
+    app.repos
+        .directory
+        .azure(app.repos.rows(), org, None, None, &access)?;
+    let resources = [
+        (
+            "5bf884f5-3e07-42e9-afb8-1b872267bf16",
+            "changes",
+            "commits/{commitId}/changes",
+            1,
+        ),
+        (
+            "c2570c3b-5b3f-41b8-98bf-5407bfde8d58",
+            "commits",
+            "commits/{commitId}",
+            2,
+        ),
+        (
+            "6400dfb2-0bcb-462b-b992-5a57f8f1416c",
+            "commitsbatch",
+            "commitsbatch",
+            2,
+        ),
+        (
+            "615588d5-c0c7-4b88-88f8-e625306446e8",
+            "diffs",
+            "diffs/commits",
+            1,
+        ),
+        ("fb93c0db-47ed-4a31-8c20-47552878fb44", "items", "items", 1),
+    ];
+    list(resources.into_iter().map(|(id, name, suffix, version)| json!({
+        "id":id, "area":"git", "resourceName":name, "resourceVersion":version,
+        "minVersion":"7.1", "maxVersion":"7.1", "releasedVersion":"7.1",
+        "routeTemplate":format!("{{project}}/_apis/git/repositories/{{repositoryId}}/{suffix}")
+    })).collect())
+}
+
 pub async fn read(
     app: &Forge,
     path: &str,
@@ -83,8 +128,26 @@ pub async fn read(
         [p, "_apis", rest @ ..] => (Some(*p), rest),
         _ => return Err(S::NOT_FOUND),
     };
+    let version = q.get("api-version").map(String::as_str).or_else(|| {
+        headers
+            .get("accept")?
+            .to_str()
+            .ok()?
+            .split(',')
+            .find_map(|entry| {
+                let mut fields = entry.split(';');
+                if !fields
+                    .next()?
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+                {
+                    return None;
+                }
+                fields.find_map(|s| s.trim().strip_prefix("api-version="))
+            })
+    });
     if !matches!(
-        q.get("api-version").map(String::as_str),
+        version,
         Some("1.0-preview.1" | "2.0-preview" | "4.1" | "6.0" | "7.0" | "7.1")
     ) {
         return Err(S::BAD_REQUEST);
@@ -147,6 +210,9 @@ pub async fn read(
     match rest {
         [] => json_response(metadata(app, repo)),
         ["commits", id] if browse::is_sha(id) => crate::changes::commit(repo, id, q).await,
+        ["commits", id, "changes"] if browse::is_sha(id) => {
+            crate::changes::commit_changes(repo, id, q).await
+        }
         ["diffs", "commits"] => crate::changes::diff(repo, q).await,
         ["refs", suffix @ ..] => {
             if q.keys().any(|key| {
@@ -333,10 +399,10 @@ async fn revision(repo: &Repo, q: &Params) -> Result<String, S> {
 
 pub async fn resolve(repo: &Repo, version: &str, kind: Option<&str>) -> Result<String, S> {
     match kind.map(str::to_ascii_lowercase).as_deref() {
-        Some("branch") => crate::objects::resolve(repo, version, Some("heads")).await,
-        Some("tag") => crate::objects::resolve(repo, version, Some("tags")).await,
+        Some("branch" | "0") => crate::objects::resolve(repo, version, Some("heads")).await,
+        Some("tag" | "1") => crate::objects::resolve(repo, version, Some("tags")).await,
         None => browse::resolve(repo, version).await,
-        Some("commit") if browse::is_sha(version) => browse::resolve(repo, version).await,
+        Some("commit" | "2") if browse::is_sha(version) => browse::resolve(repo, version).await,
         _ => Err(S::BAD_REQUEST),
     }
 }
