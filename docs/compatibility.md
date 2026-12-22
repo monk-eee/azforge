@@ -210,6 +210,25 @@ verification settings.
 
 ## Observed matrix — 2026-12-22
 
+### Linux amd64 rerun at `30abd73`
+
+Source `30abd738b6669984a3b7b7ea362f1afd243011b1`, Podman, Git 2.39.5,
+curl 7.88.1, gh 2.23.0 and published Azguard 0.2.0. The Linux debug
+executable used by the transport checks and the one inside `prebuilt`
+both had SHA-256 `700a31333b70b0a96561fa6fb73496ca4eff1f060f967de27e64a418bf78ef8c`.
+These are local image results, not evidence for a published binary or arm64.
+
+| Check | Result |
+| --- | --- |
+| `proof.py transport` | All seven passed: GitHub installation `token` reads and, for both providers, fetch with 60 local commits, 42-branch clone and cumulative 12 MiB clone. |
+| `image-smoke.py` | Version 0.1.0, non-root, healthy on a read-only root with `--network none`; real Git clone, 42-branch push and fresh clone passed. |
+| `issuer-proof.py --image` | Issuer-only configuration exited 2. With complete settings, fresh Git clones and REST recovered Azure `2b48663ffd7835cfee5bdc4ec031db6603d7a601` and GitHub `f90c7730b0805936c536045d8cdc48be9802bb2b`. |
+| `issuer-proof.py --derived-image` | Missing CA and unavailable issuer each exited 1. After issuer readiness and explicit restart, Git and REST recovered Azure `4a0bf45f3bf5f744217f1a397fd999c1b5f30b29` and GitHub `a037a9a9052531b408242cfacb3baa682d1f714e`. |
+| Both issuer modes | Private DNS, rejection of the untrusted CA, trusted TLS, `gh api`, four project API versions, empty-username Basic Git and seven denials passed in each mode. |
+| Azure slow link | A loopback relay paced both directions at about 1 MB/s. A 7 MiB incompressible push took 7.73 s. After five further 7 MiB pushes at normal speed, a throttled fresh clone took 46.95 s (44,081,310 response bytes). All six SHA-256 hashes and tip `cfb2a6979e5bd647bad8abe96b5979e2ecfea4fc` matched. This was a single progress check, not a throughput benchmark. |
+
+### Earlier fixture and packaging runs
+
 Windows, unreleased Azforge `0.1.0` debug executable, Git
 `2.56.1.windows.2`, curl `8.21.0`, Pandoc `3.15`, Python `3.14.11`.
 Signed mode also used Node `v26.13.0`.
