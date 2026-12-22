@@ -88,7 +88,7 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
 pub async fn seed(
     root: &Path,
     definitions: Vec<crate::catalog::Definition>,
-    directory: crate::directory::Directory,
+    catalog: crate::catalog::Catalog,
 ) -> io::Result<crate::catalog::Catalog> {
     use futures_util::{StreamExt, TryStreamExt};
     let path = root.to_owned();
@@ -103,7 +103,7 @@ pub async fn seed(
         .buffered(workers)
         .try_collect()
         .await?;
-    crate::catalog::Catalog::new(rows, directory)
+    Ok(catalog.attach(rows))
 }
 
 async fn open(

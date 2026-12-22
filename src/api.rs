@@ -21,10 +21,8 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     let (parts, body) = req.into_parts();
     let canonical = crate::azure::canonical_path(app, parts.uri.path(), &parts.headers)?;
     let path = canonical.as_ref();
-    let git_request = crate::catalog::git_request(path)
-        .filter(|(route, _)| !route.starts_with("/repos/") && !route.contains("/_apis/"));
-    let installation_route = git_request
-        .is_some_and(|(route, _)| app.repos.route(route).is_some_and(|r| r.project.is_none()))
+    let git_request = crate::catalog::git_request(&app.repos, path)?;
+    let installation_route = git_request.is_some_and(|(repo, _)| repo.project.is_none())
         || matches!(path, "/installation/token" | "/rate_limit")
         || path
             .strip_prefix("/repos/")
@@ -32,8 +30,7 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     let token = auth::credential(&parts.headers, installation_route)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
-    if let Some((route, tail)) = git_request {
-        let repo = app.repos.route(route).ok_or(S::NOT_FOUND)?;
+    if let Some((repo, tail)) = git_request {
         let advertise = tail == "/info/refs" && method == Method::GET;
         let service = if advertise {
             q.get("service").ok_or(S::BAD_REQUEST)?.as_str()

@@ -275,11 +275,11 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         azuniverse_runtime::exec::spawn_blocking(move || import.load(config.as_deref(), &store))
             .await
             .map_err(io::Error::other)??;
-    let directory = directory::Directory::index(&definitions)?;
-    azure.resolve(&directory)?;
+    let catalog = catalog::Catalog::index(&definitions)?;
+    azure.resolve(&catalog.directory)?;
     let identity = azure.load(clock.clone()).await?;
     tokio::fs::create_dir_all(&root).await?;
-    let repos = git::seed(&root, definitions, directory).await?;
+    let repos = git::seed(&root, definitions, catalog).await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
     let port = listener.local_addr()?.port();

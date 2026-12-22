@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn rest_names_can_end_with_git_service_suffixes() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(&root.path().join("store"), None);
+    let token = app.token(json!({"permissions":{"contents":"write"}}));
+    git(
+        root.path(),
+        &token,
+        &["clone", &format!("{}/octo/docs.git", app.git), "work"],
+        true,
+    );
+    let work = root.path().join("work");
+    let files = [
+        "api/info/refs",
+        "man/git-upload-pack",
+        "man/git-receive-pack",
+    ];
+    for path in files {
+        std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+        std::fs::write(work.join(path), path).unwrap();
+    }
+    git(&work, "", &["add", "."], true);
+    git(&work, "", &["commit", "-m", "fern"], true);
+    let sha = git(&work, "", &["rev-parse", "HEAD"], true);
+    git(
+        &work,
+        &token,
+        &["push", "origin", "main", "HEAD:refs/heads/topic/info/refs"],
+        true,
+    );
+    git(
+        &work,
+        "azforge-writer",
+        &[
+            "push",
+            &format!("{}/acme/site/_git/docs", app.git),
+            "HEAD:refs/heads/topic/info/refs",
+        ],
+        true,
+    );
+    for path in files {
+        assert_eq!(
+            app.get(&format!("/repos/octo/docs/contents/{path}"), &token, 200)["content"],
+            STANDARD.encode(path)
+        );
+    }
+    assert_eq!(
+        app.get("/repos/octo/docs/commits/topic/info/refs", &token, 200)["sha"],
+        sha
+    );
+    assert_eq!(
+        app.get(
+            "/repos/octo/docs/git/ref/heads/topic/info/refs",
+            &token,
+            200
+        )["object"]["sha"],
+        sha
+    );
+    assert_eq!(
+        app.get(
+            "/acme/site/_apis/git/repositories/docs/refs/heads/topic/info/refs?api-version=7.0",
+            "azforge-reader",
+            200
+        )["value"][0]["objectId"],
+        sha
+    );
+}
+
+#[test]
 fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);

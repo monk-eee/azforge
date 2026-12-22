@@ -304,4 +304,16 @@ fn explorer_lists_all_pages_in_declaration_order() {
     assert_eq!(end["repos"][2]["name"], "guide-102");
     assert_eq!(end["repos"][2]["owner"], "fern");
     assert!(end.get("nextCursor").is_none());
+    let filtered = app.admin("/explorer/repos?q=FERN%2Fguide-102");
+    assert_eq!(filtered["repos"], json!([end["repos"][2]]));
+    let changed = app
+        .http
+        .get(format!(
+            "{}/explorer/repos?q=garden&cursor={}",
+            app.admin,
+            first["nextCursor"].as_str().unwrap()
+        ))
+        .send()
+        .unwrap();
+    assert_eq!(changed.status(), 409);
 }
