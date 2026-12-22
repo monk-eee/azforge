@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 
 #[test]
-fn https_for_multiple_hosts_and_git_with_plain_loopback_admin() {
+fn https_for_multiple_hosts_with_plain_loopback_admin() {
     let tmp = tempfile::tempdir_in(".").unwrap();
     let root = tmp.path();
     let cert = root.join("trust.pem");
@@ -66,9 +66,6 @@ fn https_for_multiple_hosts_and_git_with_plain_loopback_admin() {
         )["remoteUrl"],
         format!("{}/acme/site/_git/docs", server.git)
     );
-    let ca = format!("http.sslCAInfo={}", cert.display());
-    git(root, &token, &["-c", &ca, "clone", &url, "copy"], true);
-    assert!(root.join("copy/.git/HEAD").is_file());
 }
 
 #[test]
@@ -85,7 +82,7 @@ fn https_direct_trust_survives_restart_and_refuses_different_names() {
     let first = Server::with_args(root, None, None, &flags);
     let trust = fs::read(&cert).unwrap();
     drop(first);
-    let second = Server::with_args(root, None, None, &flags);
+    let mut second = Server::with_args(root, None, None, &flags);
     assert_eq!(fs::read(&cert).unwrap(), trust);
     let url = format!("{}/readyz", second.git);
     #[cfg(windows)]
@@ -114,15 +111,17 @@ fn https_direct_trust_survives_restart_and_refuses_different_names() {
                 .success()
         );
     }
-    #[cfg(not(windows))]
-    {
-        let client = Client::builder()
-            .no_proxy()
-            .add_root_certificate(reqwest::Certificate::from_pem(&trust).unwrap())
-            .build()
-            .unwrap();
-        assert_eq!(client.get(url).send().unwrap().status(), 200);
-    }
+    second.http = Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_pem(&trust).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(second.http.get(url).send().unwrap().status(), 200);
+    let token = second.token(json!({}));
+    let ca = format!("http.sslCAInfo={}", cert.display());
+    let clone = format!("{}/octo/docs.git", second.git);
+    git(root, &token, &["-c", &ca, "clone", &clone, "copy"], true);
+    assert!(root.join("copy/.git/HEAD").is_file());
     drop(second);
     let result = Server::command()
         .args(flags)
