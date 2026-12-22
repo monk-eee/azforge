@@ -11,6 +11,14 @@ repository, or describe several repositories in one TOML file.
 
 - Clone, fetch and push over HTTP or HTTPS with ordinary Git. Read the
   same branches, commits, changed files and file contents through the APIs.
+- Get all matching GitHub refs or a complete Azure Repos item or tree
+  listing. Follow the next page for commit histories and branch lists.
+- Keep executable scripts runnable when you import a folder on Unix.
+  Windows folder imports treat files as non-executable. Use a bare Git
+  repository to preserve file modes on either platform.
+- Find a bad TOML setting by file, line and column. If one import fails,
+  fix it and restart with the same data directory. Azforge keeps completed
+  imports and no longer needs their original sources.
 - Use built-in logins or check signed GitHub App requests and Azure tokens
   from a local issuer. Try a read-only grant, revoke a token or let it expire.
 - Keep pushes and unexpired installation grants across restarts with
@@ -20,6 +28,9 @@ repository, or describe several repositories in one TOML file.
 - Browse repositories and diffs with the optional Azuniverse explorer.
 
 ### Performance
+
+On Linux, Git can use all CPU cores available to Azforge for work such
+as packing objects during a clone.
 
 **RELEASE BLOCKER: Run Benchmark on merged main, update docs/performance.md
 with that run and the comparison with plain Git, then replace this paragraph

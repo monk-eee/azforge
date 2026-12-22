@@ -82,6 +82,8 @@ azforge serve --config azforge.toml --data-dir ./azforge-data
 ```
 
 Azforge imports each source once. Pushes change its copy, not your original.
+Keep the data directory and you can restart without the source folders or
+bare repositories, even if you need to retry another import.
 See [repository settings](docs/clients.md#your-own-repositories) and
 [GitHub App tokens](docs/clients.md#github-reads). **Omitting `permissions`
 when requesting a token gives the full installation grant**, including

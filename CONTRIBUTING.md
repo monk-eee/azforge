@@ -21,7 +21,11 @@ cargo deny --all-features --locked check
 
 Add a regression for a fix and update the affected contract and changelog.
 Give exact commands, outcomes and remaining gaps in the pull request.
-CI runs Rust checks on Linux, macOS and Windows and dependency policy on Linux.
+CI runs Rust checks on Linux, Intel macOS and Windows and dependency policy
+on Linux. A newer push to a PR cancels that PR's older checks only.
+Release runs the full suite on Apple silicon before packaging its archive.
+Linux and Windows archives and the image smoke tests can finish while a Mac
+is queued. Publishing still requires all checks, six archives and both image tests.
 
 ## Releasing
 
@@ -30,7 +34,8 @@ CI runs Rust checks on Linux, macOS and Windows and dependency policy on Linux.
    who has never seen Azforge.
 2. Run the **Release** workflow by hand. It builds every download, starts the
    container on x86-64 and Arm64, and clones a repository from it. Nothing is
-   published. Check the files it produces.
+   published. Check the files it produces. A `RELEASE BLOCKER` anywhere
+   in `CHANGELOG.md` warns on a manual preview and stops a tagged release.
 3. Check that the notes link to the performance guide instead of the release
    blocker, and that the guide uses results from merged main. Push a `vX.Y.Z`
    tag on the previewed commit to publish.

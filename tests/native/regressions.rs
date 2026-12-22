@@ -11,7 +11,7 @@ fn token_scheme_only_authorizes_installation_grants() {
     let read = app.token(json!({"repositories":["docs"]}));
     for (path, token, status) in [
         ("/repos/octo/docs", read.as_str(), 200),
-        ("/repos/octo/other", &read, 403),
+        ("/repos/octo/other", &read, 404),
         ("/repos/octo/docs/installation", "azforge-app", 401),
         (
             "/acme/_apis/projects?api-version=7.0",
@@ -27,6 +27,45 @@ fn token_scheme_only_authorizes_installation_grants() {
             .unwrap();
         assert_eq!(res.status(), status);
     }
+}
+
+#[test]
+fn more_than_1024_unexpired_grants_remain_usable() {
+    let mut cmd = Server::command();
+    cmd.args([
+        "--port",
+        "0",
+        "--admin-port",
+        "0",
+        "--shutdown-on-stdin-eof",
+        "--in-memory",
+    ]);
+    let app = Server::launch(cmd);
+    let first = app.token(json!({}));
+    for _ in 0..1023 {
+        app.token(json!({}));
+    }
+    let latest = app.token(json!({}));
+    for token in [&first, &latest] {
+        app.get("/repos/octo/docs", token, 200);
+    }
+}
+
+#[test]
+fn inactive_grants_expire_from_storage_without_another_mutation() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::with_args(dir.path(), None, None, &["--token-ttl-seconds", "1"]);
+    let token = app.token(json!({}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let store = dir.path().join(".azforge-grants");
+    while std::fs::read_to_string(&store).unwrap() != "{}" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expired grant still on disk"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    app.get("/repos/octo/docs", &token, 401);
 }
 
 #[test]
@@ -49,6 +88,16 @@ fn optional_grant_request_body_and_expiry() {
         assert!(timestamp.ends_with('Z') && !timestamp.contains('.'));
     }
     assert_eq!(app.issue(json!({"repositories":null})).status(), 422);
+    let name = "a".repeat(100);
+    assert_eq!(
+        app.issue(json!({"repositories":vec![&name;500]})).status(),
+        403
+    );
+    for count in [501, 800] {
+        let res = app.issue(json!({"repositories":vec![&name;count]}));
+        assert_eq!(res.status(), 422);
+        assert!(res.text().unwrap().contains("500"));
+    }
 }
 
 #[test]
@@ -566,6 +615,8 @@ fn restart_cleans_real_abandoned_receive_pack_quarantine() {
         .unwrap();
     let mut input = git.stdin.take().unwrap();
     write!(input, "{:04x}{line}0000", line.len() + 4).unwrap();
+    // Let receive-pack read the pack header, then stall on the first object.
+    input.write_all(b"PACK\0\0\0\x02\0\0\0\x01").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let abandoned = loop {
         if let Some(dir) = quarantine(&repo) {

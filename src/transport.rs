@@ -1,4 +1,4 @@
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use async_compression::tokio::bufread::GzipDecoder;
 use axum::{
@@ -7,7 +7,7 @@ use axum::{
     extract::Request,
     http::{HeaderMap, StatusCode as S},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use azuniverse_runtime::{Shutdown, exec};
 use futures_util::{StreamExt, TryStreamExt};
@@ -23,6 +23,56 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use tokio_util::io::StreamReader;
+
+// Hyper deliberately stops polling for EOF with half_close enabled. Keep
+// that behaviour for Git but let history reads observe a disconnected peer.
+#[derive(Clone)]
+struct Peer(Arc<tokio::net::tcp::OwnedReadHalf>);
+
+impl Peer {
+    async fn closed(&self) {
+        while let Ok(1) = self.0.as_ref().as_ref().peek(&mut [0]).await {
+            // Let Hyper drain the body of a commitsBatch request. A pipelined
+            // request belongs to Hyper as well, never consume its first byte.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+async fn history(req: Request, next: Next) -> Response {
+    let history = req
+        .uri()
+        .path()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|op| op == "commits" || op.eq_ignore_ascii_case("commitsBatch"));
+    if history && let Some(peer) = req.extensions().get::<Peer>().cloned() {
+        tokio::select! {
+            result=next.run(req)=>result,
+            ()=peer.closed()=>S::REQUEST_TIMEOUT.into_response(),
+        }
+    } else {
+        next.run(req).await
+    }
+}
+
+impl AsyncRead for Peer {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let stream = self.0.as_ref().as_ref();
+        loop {
+            std::task::ready!(stream.poll_read_ready(cx))?;
+            match stream.try_read_buf(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return std::task::Poll::Ready(result.map(|_| ())),
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -86,6 +136,7 @@ pub async fn serve(
     stop: Shutdown,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> std::io::Result<()> {
+    let router = router.layer(axum::middleware::from_fn(history));
     let (drain, open) = watch::channel(());
     loop {
         tokio::select! {
@@ -94,8 +145,11 @@ pub async fn serve(
                 if let Err(e) = stream.set_nodelay(true) {
                     eprintln!("TCP_NODELAY unavailable ({:?})", e.kind());
                 }
-                let router = router.clone();
                 let tls = tls.clone();
+                let (read,write)=stream.into_split();
+                let peer=Peer(Arc::new(read));
+                let stream=tokio::io::join(peer.clone(),write);
+                let router = router.clone().layer(axum::Extension(peer));
                 let stopping = stop.clone();
                 let guard = open.clone();
                 drop(exec::spawn_balanced(async move {
@@ -297,6 +351,47 @@ async fn forward_prefix(
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "Failed socket operations fail this regression"
+    )]
+    fn disconnect_drops_a_pending_history_request_before_any_output() {
+        use azuniverse_runtime::{BootOptions, boot};
+        boot::block_on_with(&BootOptions::new("history-test"), |_| async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Shutdown::new();
+            let (enter, mut entered) = tokio::sync::mpsc::channel(1);
+            let router = Router::new().route(
+                "/commits",
+                axum::routing::get(move || async move {
+                    let (held, closed) = tokio::sync::oneshot::channel::<()>();
+                    enter.send(closed).await.unwrap();
+                    std::future::pending::<()>().await;
+                    drop(held);
+                }),
+            );
+            let server = exec::spawn(serve(listener, router, stop.clone(), None));
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket
+                .write_all(b"GET /commits HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let dropped = entered.recv().await.unwrap();
+            drop(socket);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), dropped)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            stop.trigger();
+            server.await.unwrap().unwrap();
+        })
+        .unwrap();
+    }
 
     #[test]
     #[allow(

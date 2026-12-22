@@ -180,7 +180,7 @@ fn octokit_enterprise_prefix_preserves_repository_scope_and_page_links() {
             .contains("/api/v3/repos/octo/docs/commits?")
     );
     app.get("/api/v3/repos/octo/docs/commits/preview", "invalid", 401);
-    app.get("/api/v3/repos/octo/other/commits/preview", &token, 403);
+    app.get("/api/v3/repos/octo/other/commits/preview", &token, 404);
     app.get(
         "/api/v3/acme/_apis/projects?api-version=7.1",
         "azforge-reader",
@@ -418,7 +418,7 @@ fn github_account_lookup_limits_and_unknown_routes() {
     assert_eq!(rate["rate"], rate["resources"]["core"]);
     assert!(rate["resources"]["graphql"]["reset"].is_number());
     app.get("/rate_limit", "azforge-app", 401);
-    app.get("/repos/octo/docs/git/refs/heads", &grant, 403);
+    app.get("/repos/octo/docs/git/refs/heads", &grant, 404);
     for path in [
         "/unknown",
         "/repos/octo/other/issues",
@@ -564,6 +564,22 @@ fn azure_legacy_hosts_versions_and_errors() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
     let projects = "/defaultcollection/_apis//projects";
+    for (project, status) in [("site", 200), ("private", 403)] {
+        let response = app
+            .http
+            .get(format!(
+                "{}/{project}/_git/docs/info/refs?service=git-upload-pack",
+                app.git
+            ))
+            .header("host", "acme.visualstudio.com:443")
+            .bearer_auth("azforge-reader")
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == 200 {
+            assert!(response.text().unwrap().contains("refs/heads/main"));
+        }
+    }
     for version in [
         "1.0-preview.1",
         "2.0-preview",
