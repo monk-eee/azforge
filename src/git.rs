@@ -88,6 +88,13 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+// Share the cores between imports that run together. One thread each is as
+// fast as one per core each when every core has an import, and Git's memory
+// grows with its threads.
+fn import_threads(cores: usize, imports: usize) -> usize {
+    cores.div_ceil(imports.clamp(1, cores))
+}
+
 pub async fn seed(
     root: &Path,
     definitions: Vec<crate::catalog::Definition>,
@@ -100,13 +107,18 @@ pub async fn seed(
             .await
             .map_err(io::Error::other)??,
     );
+    let imports = definitions
+        .iter()
+        .filter(|d| matches!(d.source, Some(crate::import::Source::Bare(_))))
+        .count();
+    let threads = import_threads(*crate::CPUS, imports);
     // Finish independent imports even when another repository cannot publish.
     let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
         .map(|(index, definition)| {
             let lock = store_lock.clone();
             async move {
                 let route = definition.route.clone();
-                let result = open(root, definition, lock)
+                let result = open(root, definition, lock, threads)
                     .await
                     .map_err(|e| io::Error::other(format!("repository {route}: {e}")));
                 (index, result)
@@ -127,6 +139,7 @@ async fn open(
     root: &Path,
     mut definition: crate::catalog::Definition,
     store_lock: Arc<std::fs::File>,
+    threads: usize,
 ) -> io::Result<Repo> {
     let id = &definition.id;
     let dir = root.join(id);
@@ -179,7 +192,7 @@ async fn open(
             }
         }
         if let Some(crate::import::Source::Bare(path)) = &definition.source {
-            let branch = crate::bare::import(path, staging.path(), &store_lock)
+            let branch = crate::bare::import(path, staging.path(), &store_lock, threads)
                 .await
                 .map_err(crate::import::at(path))?;
             fs::write(
@@ -355,15 +368,16 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     Ok(())
 }
 
+// Read before the workers start, so it's what the whole process may use.
+#[cfg(target_os = "linux")]
+pub(crate) static CORES: std::sync::LazyLock<io::Result<rustix::thread::CpuSet>> =
+    std::sync::LazyLock::new(|| rustix::thread::sched_getaffinity(None).map_err(Into::into));
+
 pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    // Async workers are pinned to one core each, and on Linux a child keeps
-    // its parent's pin: Git started there would run all its threads on that
-    // core. The runtime unpins every blocking thread as it starts, even one
-    // created by a pinned worker, and starting a process blocks anyway.
     pub(crate) async fn spawn(cmd: Command) -> io::Result<Self> {
-        exec::spawn_blocking(move || {
+        let start = move || {
             let mut command = CommandWrap::from(cmd);
             command.wrap(KillOnDrop);
             #[cfg(windows)]
@@ -371,9 +385,30 @@ impl ProcessTree {
             #[cfg(unix)]
             command.wrap(process_wrap::tokio::ProcessGroup::leader());
             command.spawn().map(Self)
-        })
-        .await
-        .map_err(io::Error::other)?
+        };
+        // A start is quick on Linux, so don't make it wait behind slow
+        // repository reads on the blocking threads. But async workers are
+        // pinned to one core each and a child keeps its parent's pin, which
+        // would hold all of Git's threads to that core. Lift it meanwhile.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::thread::{sched_getaffinity, sched_setaffinity};
+            let (Ok(all), Ok(pin)) = (&*CORES, sched_getaffinity(None)) else {
+                return start();
+            };
+            let _ = sched_setaffinity(None, all);
+            let tree = start();
+            let _ = sched_setaffinity(None, &pin);
+            tree
+        }
+        // Elsewhere children don't inherit a pin, but starting one on Windows
+        // is slow enough to hold up every other request on the worker.
+        #[cfg(not(target_os = "linux"))]
+        {
+            exec::spawn_blocking(start)
+                .await
+                .map_err(io::Error::other)?
+        }
     }
 }
 
@@ -941,6 +976,13 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn imports_share_the_cores_between_them() {
+        let threads = [(16, 0), (16, 1), (16, 3), (16, 16), (16, 40), (1, 5)]
+            .map(|(cores, imports)| import_threads(cores, imports));
+        assert_eq!(threads, [16, 16, 6, 1, 1, 1]);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(
@@ -953,11 +995,15 @@ mod tests {
             let list = status.lines().find(|l| l.starts_with("Cpus_allowed_list:"));
             list.unwrap().to_owned()
         };
+        std::sync::LazyLock::force(&CORES);
         let before = cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
         let child = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
+            let own = || cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+            let pin = own();
             let mut cmd = Command::new("cat");
             cmd.arg("/proc/self/status").stdout(Stdio::piped());
             let mut tree = ProcessTree::spawn(cmd).await.unwrap();
+            assert_eq!(own(), pin);
             let mut status = String::new();
             let mut out = tree.0.stdout().take().unwrap();
             out.read_to_string(&mut status).await.unwrap();
