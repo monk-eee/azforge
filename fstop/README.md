@@ -4,6 +4,29 @@ If the built-in logins are enough, use [the pack](pack.yaml) as it is.
 To test Azure tokens from [Azguard](https://github.com/monk-eee/azguard),
 follow these steps in your own pack.
 
+## Bring your own repositories
+
+Put the TOML file and synthetic inputs in the image, not in `configEnv`
+or the exported pack. Set `AZFORGE_IMAGE` to the provider image pinned
+by digest. From the checkout:
+
+```sh
+docker build --build-arg AZFORGE_IMAGE="$AZFORGE_IMAGE" \
+  -t azforge:garden examples/garden
+python3 scripts/image-smoke.py azforge:garden --platform linux/amd64 --garden image
+```
+
+The [Dockerfile](../examples/garden/Dockerfile) sets `AZFORGE_CONFIG`.
+The check clones `garden/web/guide`, checks the imported README, pushes
+branches and clones again. It doesn't start FSTOP.
+
+Pin the **derived** digest as `azforge-image` when staging your pack.
+Change the [Smokey](../smokey/suite.yaml) request paths in your copy to
+`/repos/fern/guide/installation` and `/garden/_apis/projects?api-version=7.0`.
+Keep the `401` checks. If you also use the signed login example below,
+put the URLs in the same image and replace `site` with `garden/web`
+in both grants.
+
 ## 1. Build your own image
 
 Put the settings in a derived image because FSTOP's `configEnv` accepts

@@ -1,0 +1,9 @@
+[[github]]
+owner = "fern"
+installation = 17
+repositories = [{ name = "guide" }]
+
+[[azure]]
+organization = "garden"
+project = "web"
+repositories = [{ name = "guide", folder = "pages" }]

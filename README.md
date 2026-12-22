@@ -51,6 +51,15 @@ You now have two empty repositories: `/fern/guide.git` and
 history. A typo won't create a repository. Leave out `--config` to use
 the four samples. See [access and restarts](docs/clients.md#your-own-repositories).
 
+For a container, set `AZFORGE_IMAGE` to an image with this feature. Mount
+just the file, or [mount the folder with its inputs](docs/clients.md#run-the-container-example).
+
+```sh
+docker run --rm -p 127.0.0.1:10070:10070 \
+  -v "$PWD/azforge.toml:/seed/azforge.toml:ro" \
+  -e AZFORGE_CONFIG=/seed/azforge.toml "$AZFORGE_IMAGE"
+```
+
 Choose one of these to start with a folder or keep the history of a local bare repository:
 
 ```sh
