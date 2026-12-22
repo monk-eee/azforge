@@ -203,20 +203,41 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
     let path = req.uri().path();
     let Query(params) = Query::<Params>::try_from_uri(req.uri()).map_err(|_| S::BAD_REQUEST)?;
     if path == "/explorer/repos" {
-        let snapshot = &app.repos.snapshot;
-        let start = pages::cursor(&params, "cursor", snapshot)?;
+        let query = params
+            .get("q")
+            .map(|q| q.to_ascii_lowercase())
+            .unwrap_or_default();
+        let snapshot = pages::fingerprint(format!("{}:{query}", app.repos.snapshot).as_bytes());
+        let start = pages::cursor(&params, "cursor", &snapshot)?;
         let rows = app.repos.rows();
-        let end = start.saturating_add(100).min(rows.len());
-        let repos: Vec<_> = rows
-            .get(start..end)
+        let mut matches = rows
+            .get(start..)
             .ok_or(S::BAD_REQUEST)?
             .iter()
-            .map(|r| summary(r, &app))
+            .enumerate()
+            .filter(|(_, r)| {
+                query.is_empty()
+                    || format!(
+                        "{}/{}",
+                        if r.project.is_some() {
+                            &r.scope
+                        } else {
+                            &r.owner
+                        },
+                        r.name
+                    )
+                    .to_ascii_lowercase()
+                    .contains(&query)
+            });
+        let repos: Vec<_> = matches
+            .by_ref()
+            .take(100)
+            .map(|(_, r)| summary(r, &app))
             .collect();
         return pages::explorer(
             json!({"repos":repos}),
-            snapshot,
-            (end < rows.len()).then_some(end),
+            &snapshot,
+            matches.next().map(|(offset, _)| start + offset),
         );
     }
     let (id, op) = path
