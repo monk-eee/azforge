@@ -84,10 +84,10 @@ impl Directory {
                 }
                 directory
                     .projects
-                    .insert(row.scope.clone(), Some(row.scope.clone()));
+                    .insert(row.scope.to_ascii_lowercase(), Some(row.scope.clone()));
                 directory
                     .projects
-                    .entry(project.clone())
+                    .entry(project.to_ascii_lowercase())
                     .and_modify(|prev| {
                         if prev.as_ref() != Some(&row.scope) {
                             *prev = None;

@@ -283,6 +283,28 @@ pub async fn entry(repo: &Repo, sha: &str, path: &str) -> Result<(String, &'stat
     .await
 }
 
+// For a complete history, a file in the sole parent's tree must have
+// been introduced earlier. Missing paths can mean a re-add, and merges
+// need Git's history simplification; neither lets us infer a last page.
+pub async fn earlier_change(repo: &Repo, sha: &str, path: &str) -> Result<Option<bool>, S> {
+    let oid = id(sha)?;
+    let path = path.to_owned();
+    repo.read(move |db| {
+        let commit = db.find_object(oid)?.peel_to_commit()?;
+        let mut parents = commit.parent_ids();
+        let Some(parent) = parents.next() else {
+            return Ok(Some(false));
+        };
+        if parents.next().is_some() {
+            return Ok(None);
+        }
+        let tree = parent.object()?.peel_to_tree()?;
+        let entry = tree.lookup_entry_by_path(&path)?;
+        Ok(entry.filter(|e| !e.mode().is_tree()).map(|_| true))
+    })
+    .await
+}
+
 pub async fn tree(
     repo: &Repo,
     root: &str,
