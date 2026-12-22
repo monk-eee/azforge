@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-fn serve(root: &Path, kind: &str, source: &Path) -> Server {
+pub(super) fn serve(root: &Path, kind: &str, source: &Path) -> Server {
     Server::with_args(
         &root.join("data"),
         None,
@@ -15,7 +15,7 @@ fn serve(root: &Path, kind: &str, source: &Path) -> Server {
     )
 }
 
-fn clone_into(server: &Server, dir: &Path, name: &str) -> String {
+pub(super) fn clone_into(server: &Server, dir: &Path, name: &str) -> String {
     let url = format!("{}/garden/web/_git/guide", server.git);
     git(dir, "azforge-writer", &["clone", &url, name], true);
     git(&dir.join(name), "", &["rev-parse", "HEAD"], true)

@@ -46,16 +46,20 @@ struct Repository {
     name: String,
     default_branch: Option<String>,
     folder: Option<String>,
+    bare: Option<String>,
 }
 
 #[derive(clap::Args)]
 pub struct Import {
     /// One local repository: github:owner/repo or azure:org/project/repo
-    #[arg(long, requires = "folder", conflicts_with = "config")]
+    #[arg(long, requires = "source", conflicts_with = "config")]
     import: Option<String>,
     /// Snapshot regular files without importing .git
-    #[arg(long, requires = "import")]
+    #[arg(long, requires = "import", group = "source")]
     folder: Option<std::path::PathBuf>,
+    /// Import all refs and reachable history from a local bare repository
+    #[arg(long, requires = "import", group = "source")]
+    bare: Option<std::path::PathBuf>,
 }
 
 impl Import {
@@ -77,6 +81,7 @@ impl Import {
                 name: repo.into(),
                 default_branch: None,
                 folder: None,
+                bare: None,
             };
             let cfg = if let Some(project) = project {
                 Config {
@@ -99,7 +104,10 @@ impl Import {
                 }
             };
             let mut defs = definitions(cfg, Path::new("."))?;
-            defs[0].source = self.folder.map(Source::Folder);
+            defs[0].source = self
+                .folder
+                .map(Source::Folder)
+                .or_else(|| self.bare.map(Source::Bare));
             defs
         } else if let Some(path) = path {
             let cfg: Config =
@@ -152,7 +160,7 @@ fn account(v: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn branch(v: &str) -> io::Result<()> {
+pub(crate) fn branch(v: &str) -> io::Result<()> {
     if v.starts_with('-')
         || v.ends_with('.')
         || v.contains("..")
@@ -250,6 +258,11 @@ impl Repository {
         parent: &Path,
     ) -> io::Result<Definition> {
         name(&self.name)?;
+        if self.bare.is_some() && (self.folder.is_some() || self.default_branch.is_some()) {
+            return Err(io::Error::other(
+                "bare uses its own default branch; omit folder and default_branch",
+            ));
+        }
         let default_branch = self.default_branch.unwrap_or_else(|| "main".into());
         branch(&default_branch)?;
         let route = if let Some(p) = project {
@@ -265,11 +278,14 @@ impl Repository {
         };
         let (id, number) = key(&route);
         Ok(Definition {
-            source: self
-                .folder
-                .as_deref()
-                .map(|v| relative(parent, v).map(Source::Folder))
-                .transpose()?,
+            source: if let Some(path) = self.bare {
+                Some(Source::Bare(relative(parent, &path)?))
+            } else {
+                self.folder
+                    .as_deref()
+                    .map(|v| relative(parent, v).map(Source::Folder))
+                    .transpose()?
+            },
             id: format!("repo-{id}"),
             route,
             name: self.name,

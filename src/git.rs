@@ -108,7 +108,7 @@ pub async fn seed(
 
 async fn open(
     root: &Path,
-    definition: crate::catalog::Definition,
+    mut definition: crate::catalog::Definition,
     store_lock: Arc<std::fs::File>,
 ) -> io::Result<Repo> {
     let id = &definition.id;
@@ -155,6 +155,14 @@ async fn open(
                 return Err(io::Error::other("folder import failed"));
             }
         }
+        if let Some(crate::import::Source::Bare(path)) = &definition.source {
+            let branch = crate::bare::import(path, staging.path(), &store_lock).await?;
+            fs::write(
+                staging.path().join("HEAD"),
+                format!("ref: refs/heads/{branch}\n"),
+            )
+            .await?;
+        }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
         fs::rename(staging.path(), &dir).await?;
         let _ = staging.keep();
@@ -171,6 +179,9 @@ async fn open(
     recover(&dir, true).await?;
     if definition.sample {
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    } else if matches!(&definition.source, Some(crate::import::Source::Bare(_))) {
+        definition.default_branch =
+            crate::bare::branch(&fs::read_to_string(dir.join("HEAD")).await?)?.into();
     } else if fs::read_to_string(dir.join("HEAD")).await?.trim_end()
         != format!("ref: refs/heads/{}", definition.default_branch)
     {
@@ -252,10 +263,10 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     Ok(())
 }
 
-struct ProcessTree(Box<dyn ChildWrapper>);
+pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    fn spawn(cmd: Command) -> io::Result<Self> {
+    pub(crate) fn spawn(cmd: Command) -> io::Result<Self> {
         let mut command = CommandWrap::from(cmd);
         command.wrap(KillOnDrop);
         #[cfg(windows)]
@@ -276,12 +287,7 @@ impl Drop for ProcessTree {
     }
 }
 
-fn spawn(
-    dir: &Path,
-    args: &[&str],
-    store_lock: Option<&std::fs::File>,
-    v2: bool,
-) -> io::Result<(ProcessTree, ChildStdin, ChildStdout)> {
+pub(crate) fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).env_clear();
     for key in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
@@ -320,8 +326,18 @@ fn spawn(
             "receive.denyDeleteCurrent=true",
             "-c",
             "receive.fsckObjects=true",
-        ])
-        .args(args)
+        ]);
+    cmd
+}
+
+fn spawn(
+    dir: &Path,
+    args: &[&str],
+    store_lock: Option<&std::fs::File>,
+    v2: bool,
+) -> io::Result<(ProcessTree, ChildStdin, ChildStdout)> {
+    let mut cmd = git_command(dir);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

@@ -10,6 +10,7 @@ use tokio::{
 #[derive(Clone)]
 pub enum Source {
     Folder(PathBuf),
+    Bare(PathBuf),
 }
 
 pub fn relative(parent: &Path, value: &str) -> io::Result<PathBuf> {
@@ -29,7 +30,7 @@ pub fn relative(parent: &Path, value: &str) -> io::Result<PathBuf> {
     Ok(parent.join(value))
 }
 
-fn plain(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn plain(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -92,7 +93,7 @@ pub fn recover(root: &Path) -> io::Result<()> {
 
 impl Source {
     pub fn check(&self, root: &Path) -> io::Result<()> {
-        let Self::Folder(path) = self;
+        let (Self::Folder(path) | Self::Bare(path)) = self;
         let input = location(path)?;
         let store = location(root)?;
         if store.starts_with(&input) || input.starts_with(&store) {

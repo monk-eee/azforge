@@ -2,6 +2,7 @@ mod api;
 mod app_jwt;
 mod auth;
 mod azure;
+mod bare;
 mod blob;
 mod browse;
 mod catalog;
@@ -87,7 +88,7 @@ fn cli() -> Cli {
                 || key.starts_with("AZFORGE_GITHUB_APP_")
                 || matches!(
                     key.as_ref(),
-                    "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER"
+                    "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER" | "AZFORGE_BARE"
                 );
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
