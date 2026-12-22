@@ -114,7 +114,7 @@ def main():
             busy = server.read(10, info["oldest"], args.count)
             while len(graphs()) < args.count:
                 if monotonic() - begin > 1200:
-                    raise RuntimeError("the indexes were not finished in 20 minutes")
+                    raise RuntimeError(f"only {len(graphs())} of {args.count} indexes were finished in 20 minutes")
                 sleep(0.5)
             took = monotonic() - begin
             sleep(2)
