@@ -87,6 +87,13 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+// Share the cores between imports that run together. One thread each is as
+// fast as one per core each when every core has an import, and Git's memory
+// grows with its threads.
+fn import_threads(cores: usize, imports: usize) -> usize {
+    cores.div_ceil(imports.clamp(1, cores))
+}
+
 pub async fn seed(
     root: &Path,
     definitions: Vec<crate::catalog::Definition>,
@@ -99,13 +106,18 @@ pub async fn seed(
             .await
             .map_err(io::Error::other)??,
     );
+    let imports = definitions
+        .iter()
+        .filter(|d| matches!(d.source, Some(crate::import::Source::Bare(_))))
+        .count();
+    let threads = import_threads(*crate::CPUS, imports);
     // Finish independent imports even when another repository cannot publish.
     let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
         .map(|(index, definition)| {
             let lock = store_lock.clone();
             async move {
                 let route = definition.route.clone();
-                let result = open(root, definition, lock)
+                let result = open(root, definition, lock, threads)
                     .await
                     .map_err(|e| io::Error::other(format!("repository {route}: {e}")));
                 (index, result)
@@ -126,6 +138,7 @@ async fn open(
     root: &Path,
     mut definition: crate::catalog::Definition,
     store_lock: Arc<std::fs::File>,
+    threads: usize,
 ) -> io::Result<Repo> {
     let id = &definition.id;
     let dir = root.join(id);
@@ -178,7 +191,7 @@ async fn open(
             }
         }
         if let Some(crate::import::Source::Bare(path)) = &definition.source {
-            let branch = crate::bare::import(path, staging.path(), &store_lock)
+            let branch = crate::bare::import(path, staging.path(), &store_lock, threads)
                 .await
                 .map_err(crate::import::at(path))?;
             fs::write(
@@ -861,6 +874,13 @@ mod tests {
             matches!(pump(bytes.as_slice(),&tx,false).await,Err(e) if e.kind()==io::ErrorKind::TimedOut)
         );
         Ok(())
+    }
+
+    #[test]
+    fn imports_share_the_cores_between_them() {
+        let threads = [(16, 0), (16, 1), (16, 3), (16, 16), (16, 40), (1, 5)]
+            .map(|(cores, imports)| import_threads(cores, imports));
+        assert_eq!(threads, [16, 16, 6, 1, 1, 1]);
     }
 
     #[cfg(target_os = "linux")]
