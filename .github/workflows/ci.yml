@@ -38,10 +38,12 @@ jobs:
           git clone --bare --no-local target/fern target/guide.git
           mkdir target/input
           sudo chown -R root:root target/guide.git
+          test "$(stat -c %u target/guide.git)" != "$(id -u)"
+          if GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory= -C target/guide.git rev-parse HEAD; then exit 1; fi
           sudo mount --bind target/guide.git target/input
           trap 'sudo umount target/input; sudo chown -R "$(id -u):$(id -g)" target/guide.git' EXIT
           sudo mount -o remount,bind,ro target/input
-          if GIT_CONFIG_GLOBAL=/dev/null git -C target/input rev-parse HEAD; then exit 1; fi
+          findmnt --target target/input --options ro
           target/debug/azforge serve --port 0 --admin-port 0 --shutdown-on-stdin-eof \
             --import github:fern/guide --bare target/input --data-dir target/data </dev/null
           store=(target/data/repo-*)
