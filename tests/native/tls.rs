@@ -2,6 +2,52 @@ use super::*;
 use std::fs;
 
 #[test]
+fn half_closed_tls_git_request_still_receives_the_full_advertisement() {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    use std::io::{Read, Write};
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = Server::with_args(
+        root.path(),
+        None,
+        None,
+        &["--tls-generate", "--tls-self-signed"],
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(root.path().join("azforge-leaf.pem")).unwrap())
+        .unwrap();
+    #[allow(deprecated, reason = "Match the server's ring-only provider")]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = std::sync::Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let fetch = |half_close| {
+        let tcp = std::net::TcpStream::connect(app.git.strip_prefix("https://").unwrap()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let conn =
+            rustls::ClientConnection::new(config.clone(), "127.0.0.1".try_into().unwrap()).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        stream.write_all(b"GET /acme/site/_git/docs/info/refs?service=git-upload-pack HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer azforge-reader\r\n\r\n").unwrap();
+        if half_close {
+            stream.conn.send_close_notify();
+            stream.flush().unwrap();
+            stream.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.0 200"));
+        assert!(body.contains("refs/heads/main") && body.ends_with("0000"));
+        body.to_owned()
+    };
+    assert_eq!(fetch(true), fetch(false));
+}
+
+#[test]
 fn single_public_origin_keeps_both_explorer_clone_urls_local() {
     for flag in ["--github-public-url", "--azure-public-url"] {
         let root = tempfile::tempdir_in(".").unwrap();

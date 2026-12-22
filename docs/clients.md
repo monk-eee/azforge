@@ -149,9 +149,9 @@ exact `last` link. Other pages share that count for the same commit SHA,
 path and filters. Each repository retains up to 1,024 counts and small pages
 combined, enough for a 500-file build within a 2 MiB log-text budget.
 Larger pages aren't cached. Plain pages have separate workers from filtered
-walks. On commit lists a TCP close or reset cancels the request even before
-Git writes a row; another waiter can restart an unfinished walk. Keep the
-write side open until the response arrives. Git transfers still support
+walks. On commit lists a TLS `close_notify`, TCP close or reset cancels the
+request even before Git writes a row; another waiter can restart an unfinished
+walk. Keep the write side open until the response arrives. Git transfers still support
 half-close. Unread pipelined requests can delay detection of a disconnect.
 
 ## HTTPS
