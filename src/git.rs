@@ -526,7 +526,7 @@ pub async fn require_supported() -> io::Result<()> {
     }
     let place = run(here, &["--exec-path"], &[]).await.unwrap_or_default();
     Err(io::Error::other(format!(
-        "{needed}, but found {text} ({}). Older versions can't tidy up or delete branches while Azforge has the repository open",
+        "{needed}, but found {text} ({}). Older versions can't tidy up a repository while Azforge has it open",
         String::from_utf8_lossy(&place).trim()
     )))
 }

@@ -38,10 +38,10 @@ dot is a different name. If Git replaces refs during a read, Azforge tries
 up to four times, then returns `503` rather than an older value.
 
 On Windows, Azforge needs Git for Windows 2.48.1 or newer on its `PATH` and
-won't start with an older one. Older versions can't tidy up or delete
-branches while Azforge has the repository open. This applies only to the
-Git that Azforge runs, not to the Git that clones and pushes. We recommend a
-local NTFS drive for the data directory; other drive types aren't fully tested.
+won't start with an older one. Older versions can't tidy up a repository
+while Azforge has it open. This applies only to the Git that Azforge runs,
+not to the Git that clones and pushes. We recommend a local NTFS drive for
+the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
 
