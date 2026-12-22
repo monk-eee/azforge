@@ -1,11 +1,11 @@
 use crate::catalog::{Definition, samples};
-use crate::import::{Source, relative};
-use azuniverse_seed::load_seed_file;
+use crate::import::{Source, at, relative};
+use azuniverse_seed::{SeedError, load_seed_file};
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
-    io,
+    io::{self, Read},
     path::Path,
 };
 
@@ -67,7 +67,12 @@ pub struct Import {
 }
 
 impl Import {
-    pub fn load(self, path: Option<&Path>, root: &Path) -> io::Result<Vec<Definition>> {
+    pub fn load(
+        self,
+        path: Option<&Path>,
+        root: &Path,
+        tls: &crate::tls::Options,
+    ) -> io::Result<Vec<Definition>> {
         let rows = if let Some(target) = self.import {
             let parts = target.split('/').collect::<Vec<_>>();
             let (org, project, repo) = match parts.as_slice() {
@@ -120,24 +125,68 @@ impl Import {
                 .or_else(|| self.bare.map(Source::Bare));
             defs
         } else if let Some(path) = path {
-            let cfg: Config =
-                load_seed_file(path, std::fs::metadata(path)?.len()).map_err(io::Error::other)?;
-            definitions(cfg, path.parent().unwrap_or(Path::new(".")))?
+            let size = std::fs::metadata(path).map_err(at(path))?.len();
+            let cfg = load_seed_file(path, size).map_err(|e| config_error(path, e))?;
+            definitions(cfg, path.parent().unwrap_or(Path::new("."))).map_err(at(path))?
         } else {
             samples()
         };
         for def in &rows {
-            if let Some(input) = &def.source {
-                input.check(root)?;
+            if let Some(input) = &def.source
+                && !root.join(&def.id).try_exists()?
+            {
+                input
+                    .check(root)
+                    .and_then(|()| tls.check_source(input))
+                    .map_err(|e| io::Error::other(format!("{}: {e}", def.route)))?;
             }
         }
         Ok(rows)
     }
 }
 
-fn name(v: &str) -> io::Result<()> {
+fn config_error(path: &Path, error: SeedError) -> io::Error {
+    let SeedError::Toml { offset } = error else {
+        return at(path)(io::Error::other(error));
+    };
+    // The shared loader deliberately redacts the input. Recover the location
+    // and a bare key only, never the rejected value or full source line.
+    let mut bytes = Vec::new();
+    if let Err(e) = std::fs::File::open(path).and_then(|file| {
+        file.take(offset.saturating_add(128) as u64)
+            .read_to_end(&mut bytes)
+    }) {
+        return at(path)(e);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let (before, rest) = text.split_at(text.floor_char_boundary(offset.min(text.len())));
+    let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    let prefix = before.rsplit('\n').next().unwrap_or_default().trim_end();
+    let key = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        .next()
+        .unwrap_or_default();
+    let detail = if (prefix.is_empty() || prefix.ends_with(['{', ',']))
+        && !key.is_empty()
+        && rest[key.len()..].trim_start().starts_with('=')
+    {
+        format!("unknown or invalid setting `{key}`")
+    } else {
+        "invalid TOML setting or value".to_owned()
+    };
+    io::Error::other(format!("{}:{line}:{column}: {detail}", path.display()))
+}
+
+fn name(v: &str, github_repo: bool) -> io::Result<()> {
     if v.is_empty()
-        || v.starts_with('.')
+        || (!github_repo && v.starts_with('.'))
         || v.ends_with('.')
         || v.to_ascii_lowercase().ends_with(".git")
         || !v
@@ -153,7 +202,7 @@ fn name(v: &str) -> io::Result<()> {
 }
 
 fn account(v: &str) -> io::Result<()> {
-    name(v)?;
+    name(v, false)?;
     if matches!(
         v.to_ascii_lowercase().as_str(),
         "app"
@@ -244,7 +293,7 @@ fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
         let org = group.organization;
         let project = group.project;
         account(&org)?;
-        name(&project)?;
+        name(&project, false)?;
         if orgs
             .insert(org.to_ascii_lowercase(), org.clone())
             .is_some_and(|previous| previous != org)
@@ -286,7 +335,7 @@ impl Repository {
         sample_logins: bool,
         parent: &Path,
     ) -> io::Result<Definition> {
-        name(&self.name)?;
+        name(&self.name, project.is_none())?;
         if self.bare.is_some() && (self.folder.is_some() || self.default_branch.is_some()) {
             return Err(io::Error::other(
                 "bare uses its own default branch; omit folder and default_branch",

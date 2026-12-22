@@ -262,7 +262,17 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
         .await;
 }
 
-fn main() -> io::Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Azforge could not start: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
     let cli = cli();
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.
@@ -298,25 +308,37 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         ..
     } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
-        (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
+        (Some(path), Some(issuer)) => Some(
+            app_jwt::AppKey::load(&path, issuer)
+                .await
+                .map_err(|e| io::Error::other(format!("GitHub App public key: {e}")))?,
+        ),
         (None, None) => None,
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
     let store = root.clone();
     let (definitions, tls) = azuniverse_runtime::exec::spawn_blocking(move || {
-        let definitions = import.load(config.as_deref(), &store)?;
-        tls.check_sources(&definitions)?;
-        Ok::<_, io::Error>((definitions, tls))
+        import
+            .load(config.as_deref(), &store, &tls)
+            .map(|defs| (defs, tls))
     })
     .await
     .map_err(io::Error::other)??;
     let catalog = catalog::Catalog::index(&definitions)?;
     let app_keys = app_jwt::keys(&definitions, app_key).await?;
     azure.resolve(&catalog.directory)?;
-    let identity = azure.load(clock.clone()).await?;
-    tokio::fs::create_dir_all(&root).await?;
-    let repos = git::seed(&root, definitions, catalog).await?;
+    let identity = azure
+        .load(clock.clone())
+        .await
+        .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
+    let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(store_error)?;
+    let repos = git::seed(&root, definitions, catalog)
+        .await
+        .map_err(store_error)?;
     let tls = tls.prepare(root, clock.now()).await?;
     let token_file = data_dir.map(|dir| dir.join(".azforge-grants"));
     let tokens = auth::load(
@@ -326,8 +348,12 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         time::OffsetDateTime::from(clock.now()).unix_timestamp(),
     )
     .await?;
-    let listener = TcpListener::bind((bind, port)).await?;
-    let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
+    let listener = TcpListener::bind((bind, port))
+        .await
+        .map_err(|e| io::Error::other(format!("cannot listen on {bind}:{port}: {e}")))?;
+    let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port))
+        .await
+        .map_err(|e| io::Error::other(format!("cannot listen on admin port {admin_port}: {e}")))?;
     let port = listener.local_addr()?.port();
     let scheme = if tls.is_some() { "https" } else { "http" };
     let git = format!(

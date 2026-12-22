@@ -70,11 +70,9 @@ pub struct Listener {
 }
 
 impl Options {
-    pub fn check_sources(&self, definitions: &[crate::catalog::Definition]) -> io::Result<()> {
+    pub fn check_source(&self, input: &crate::import::Source) -> io::Result<()> {
         for path in self.tls_key.iter().chain(&self.tls_export) {
-            for input in definitions.iter().filter_map(|d| d.source.as_ref()) {
-                input.check(path)?;
-            }
+            input.check(path)?;
         }
         Ok(())
     }
