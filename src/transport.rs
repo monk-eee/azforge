@@ -192,23 +192,30 @@ async fn forward_prefix(
     // arrives. Withhold the final pipe buffer until HTTP framing and gzip
     // CRC are valid, so even a small receive-pack goes to Git in one write.
     const PIPE: usize = 32 * 1024;
-    let mut buf = vec![0; 2 * PIPE];
-    let mut held = 0usize;
+    let mut current = vec![0; PIPE];
+    let mut held = Vec::new();
+    let mut filled = 0;
     loop {
-        let n = read(&mut input, &mut buf[held..held + PIPE]).await?;
+        let n = read(&mut input, &mut current[filled..]).await?;
         if n == 0 {
-            buf.truncate(held);
-            return Ok(buf);
+            current.truncate(filled);
+            if held.is_empty() {
+                return Ok(current);
+            }
+            held.extend_from_slice(&current);
+            return Ok(held);
         }
-        held += n;
-        if held > PIPE {
-            let send = held - PIPE;
-            stdin
-                .write_all(&buf[..send])
-                .await
-                .map_err(|_| S::BAD_REQUEST)?;
-            buf.copy_within(send..held, 0);
-            held = PIPE;
+        filled += n;
+        if filled == PIPE {
+            if held.is_empty() {
+                held.resize(PIPE, 0);
+            } else {
+                stdin.write_all(&held).await.map_err(|_| S::BAD_REQUEST)?;
+            }
+            // Keep the checksum back without shifting 32 KiB for each
+            // fragmented HTTP read. Only full buffers cross the pipe.
+            std::mem::swap(&mut current, &mut held);
+            filled = 0;
         }
     }
 }

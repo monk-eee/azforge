@@ -31,6 +31,8 @@ pub struct Repo {
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
+    background_stop: azuniverse_runtime::Shutdown,
+    pub(crate) history: Arc<crate::browse::History>,
 }
 
 impl std::ops::Deref for Repo {
@@ -149,6 +151,8 @@ async fn open(
         store_lock,
         push: Arc::default(),
         transfers: Arc::default(),
+        background_stop: azuniverse_runtime::Shutdown::new(),
+        history: Arc::default(),
     })
 }
 
@@ -326,16 +330,16 @@ async fn pump(
     tx: &mpsc::Sender<Bytes>,
     writer: bool,
 ) -> io::Result<()> {
-    let mut chunk = vec![0u8; 32 * 1024];
     loop {
-        let n = stdout.read(&mut chunk).await?;
+        let mut chunk = Vec::with_capacity(64 * 1024);
+        let n = stdout.read_buf(&mut chunk).await?;
         if n == 0 {
             return Ok(());
         }
         if writer && tx.is_closed() {
             continue;
         }
-        let sent = tokio::time::timeout(IDLE, tx.send(Bytes::copy_from_slice(&chunk[..n]))).await?;
+        let sent = tokio::time::timeout(IDLE, tx.send(Bytes::from(chunk))).await?;
         if !writer && sent.is_err() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -382,8 +386,17 @@ impl Repo {
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
         let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
         drop(stdin);
-        tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
-        let status = child.0.wait().await?;
+        let status = tokio::select! {
+            () = self.background_stop.wait() => {
+                let _ = child.0.start_kill();
+                child.0.wait().await?;
+                return Ok(());
+            },
+            status = async {
+                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                child.0.wait().await
+            } => status?,
+        };
         if !status.success() {
             return Err(io::Error::other("Git maintenance failed"));
         }
@@ -391,6 +404,7 @@ impl Repo {
     }
 
     fn maintain_when_idle(&self) {
+        self.history.changed();
         let Ok(exclusive) = self.push.clone().try_write_owned() else {
             // The last concurrent writer will schedule maintenance.
             return;
@@ -418,6 +432,30 @@ impl Repo {
         }));
     }
 
+    pub(crate) async fn index_paths(&self) {
+        // Commit-graph writes never edit refs. They mustn't delay ref-lock
+        // recovery or queue later pushes behind a long history scan.
+        let guard = self.transfers.clone().read_owned().await;
+        let repo = self.clone();
+        drop(exec::spawn(async move {
+            let _guard = guard;
+            if repo
+                .maintenance(&[
+                    "commit-graph",
+                    "write",
+                    "--reachable",
+                    "--split",
+                    "--changed-paths",
+                ])
+                .await
+                .is_err()
+            {
+                repo.history.changed();
+                eprintln!("Git path indexing failed for {}", repo.id);
+            }
+        }));
+    }
+
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
         let (mut child, stdin, stdout) =
             spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
@@ -440,6 +478,7 @@ impl Repo {
         response_body(rx, task, Vec::new()).await
     }
     pub async fn drain_push(&self) {
+        self.background_stop.trigger();
         drop(self.transfers.write().await);
         drop(self.push.write().await);
     }
@@ -488,8 +527,8 @@ impl Repo {
             v2,
         )
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-        // One in-flight buffer plus one queued buffer overlaps socket and pipe I/O.
-        let (tx, rx) = mpsc::channel(1);
+        // Allow the pipe to run ahead while Hyper flushes a socket write.
+        let (tx, rx) = mpsc::channel(4);
         let task = exec::spawn(async move {
             let _transfer = transfer;
             let mut guard = None;
