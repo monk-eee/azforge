@@ -14,6 +14,7 @@ azuniverse-runtime = { version = "=0.3.0", default-features = false }
 azuniverse-discovery = "=0.3.0"
 azuniverse-clock = "=0.3.0"
 azuniverse-identity = "=0.3.0"
+azuniverse-tls = "=0.3.0"
 base64 = "0.22"
 futures-util = "0.3"
 gix = { version = "0.91", default-features = false, features = ["sha1", "parallel"] }
@@ -29,6 +30,7 @@ serde_json = "1"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["io"] }
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"

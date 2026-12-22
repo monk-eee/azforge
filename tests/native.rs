@@ -25,6 +25,8 @@ mod import;
 mod providers;
 #[path = "native/regressions.rs"]
 mod regressions;
+#[path = "native/tls.rs"]
+mod tls;
 
 struct Server {
     child: Child,

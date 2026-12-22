@@ -79,9 +79,8 @@ credentials, public endpoints or an exposed admin listener. Configure
 the fixture App label with a synthetic issuer and local RSA public key.
 Optionally [validate synthetic Azure tokens](docs/clients.md#signed-azure-requests)
 against a local key endpoint and explicit project memberships.
-There is no upstream Git service, Azure token exchange, SSH, LFS or native
-TLS termination. For HTTPS use a private TLS proxy with a trusted test
-certificate, not disabled certificate verification.
+Use `azforge serve --tls-generate` for [HTTPS](docs/clients.md#https).
+There is no upstream Git service, Azure token exchange, SSH or LFS.
 
 Git transfers stream in both directions. There's no repository size or
 transfer time limit. A client that stops sending or receiving data for

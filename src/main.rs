@@ -13,6 +13,7 @@ mod identity;
 mod import;
 mod objects;
 mod pages;
+mod tls;
 mod transport;
 
 use axum::{
@@ -21,6 +22,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use azuniverse_clock::Clock;
 use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
@@ -37,6 +39,8 @@ enum Cli {
         config: Option<PathBuf>,
         #[command(flatten)]
         import: config::Import,
+        #[command(flatten)]
+        tls: tls::Options,
         #[arg(long, default_value_t = 10070)]
         port: u16,
         #[arg(long, default_value_t = 10071)]
@@ -86,6 +90,7 @@ fn cli() -> Cli {
             }
             let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
                 || key.starts_with("AZFORGE_GITHUB_APP_")
+                || key.starts_with("AZFORGE_TLS_")
                 || matches!(
                     key.as_ref(),
                     "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER" | "AZFORGE_BARE"
@@ -263,6 +268,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         mut azure,
         config,
         import,
+        tls,
         ..
     } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
@@ -272,20 +278,25 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
     let store = root.clone();
-    let definitions =
-        azuniverse_runtime::exec::spawn_blocking(move || import.load(config.as_deref(), &store))
-            .await
-            .map_err(io::Error::other)??;
+    let (definitions, tls) = azuniverse_runtime::exec::spawn_blocking(move || {
+        let definitions = import.load(config.as_deref(), &store)?;
+        tls.check_sources(&definitions)?;
+        Ok::<_, io::Error>((definitions, tls))
+    })
+    .await
+    .map_err(io::Error::other)??;
     let catalog = catalog::Catalog::index(&definitions)?;
     azure.resolve(&catalog.directory)?;
     let identity = azure.load(clock.clone()).await?;
     tokio::fs::create_dir_all(&root).await?;
     let repos = git::seed(&root, definitions, catalog).await?;
+    let tls = tls.prepare(root, clock.now()).await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
     let port = listener.local_addr()?.port();
+    let scheme = if tls.is_some() { "https" } else { "http" };
     let git = format!(
-        "http://{}:{port}",
+        "{scheme}://{}:{port}",
         if bind.is_unspecified() {
             Ipv4Addr::LOCALHOST
         } else {
@@ -322,15 +333,19 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         .layer(axum::middleware::from_fn(transport::local_admin))
         .with_state(app.clone());
     let service = Router::new().fallback(data).with_state(app.clone());
-    println!("{}", json!({"admin":admin,"git":git}));
+    let mut addresses = json!({"admin":admin,"git":git});
+    if let Some(path) = tls.as_ref().and_then(|t| t.public.as_ref()) {
+        addresses["trust"] = json!(path);
+    }
+    println!("{addresses}");
     tokio::try_join!(
         shutdown_on_signal(stop.clone(), shutdown_on_stdin_eof),
         async {
             announce(stop.clone(), admin, git, port).await;
             Ok(())
         },
-        transport::serve(listener, service, stop.clone()),
-        transport::serve(admin_listener, admin_router, stop.clone())
+        transport::serve(listener, service, stop.clone(), tls.map(|t| t.acceptor)),
+        transport::serve(admin_listener, admin_router, stop.clone(), None)
     )?;
     for repo in app.repos.rows() {
         repo.drain_push().await;

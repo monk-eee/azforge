@@ -88,8 +88,7 @@ Admin `GET /health` returns 200 when ready. A container startup probe may
 use data `GET /readyz` without credentials (200, empty body); this does
 not expose admin health details or grant repository access. For isolated containers only,
 `--bind 0.0.0.0` exposes the data listener; admin stays loopback.
-Terminate TLS at an isolated trusted proxy; retain client certificate checks.
-Set `--public-url https://git.example.invalid:8443` to advertise its HTTP(S)
+Set `--public-url https://git.example.invalid:8443` to advertise a different HTTP(S)
 origin in GitHub `clone_url` and Azure `remoteUrl` (no credentials, path,
 query or fragment). Override just one provider or both with
 `--github-public-url` and `--azure-public-url`. Each falls back to
@@ -110,6 +109,33 @@ to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
 `continuationToken` with the same filter. `$top` accepts up to 1,000 refs.
 For Azure commits, use `$skip` and `$top`.
 
+## HTTPS
+
+HTTP is the default. To serve Git and REST together over HTTPS:
+
+```sh
+azforge serve --data-dir data --tls-generate --tls-export trust.pem \
+  --tls-host github.com --tls-host api.github.com \
+  --tls-host dev.azure.com --tls-host acme.visualstudio.com
+```
+
+Use private DNS on an isolated network only. `localhost`, `127.0.0.1`
+and `::1` are included. Keep admin on plain HTTP loopback. The advertised
+addresses use HTTPS unless you override them. To supply a PEM chain and
+key instead, replace the TLS flags with `--tls-cert chain.pem --tls-key key.pem`
+(private key mode `0600` on Unix). Keep keys outside all import sources.
+
+Mount **only** `trust.pem` read-only in clients, e.g. set `GIT_SSL_CAINFO`
+to its mounted path. The export parent must exist; a different file is
+never overwritten. Without `--tls-export`, startup JSON reports `trust`
+inside the data directory (`azforge-ca.pem` or `azforge-leaf.pem`).
+Keep `--data-dir` to reuse trust across restarts.
+
+If revocation checks require a reachable CRL or OCSP service for a local CA,
+add `--tls-self-signed` and trust the server certificate directly instead.
+Keep verification enabled; changing this certificate's names needs a new
+data directory and fresh export.
+
 ## Environment-only containers
 
 Every `serve` option accepts `AZFORGE_` followed by the canonical long
@@ -117,7 +143,7 @@ flag in uppercase with hyphens changed to underscores. For example,
 `--admin-port` uses `AZFORGE_ADMIN_PORT` and `--data-dir` (also spelled
 `--location`) uses `AZFORGE_DATA_DIR` with `AZFORGE_LOCATION` as a
 fallback. `azforge serve --help` lists the
-names. Blank identity settings and unknown or incorrectly capitalized
+names. Blank identity or TLS settings and unknown or incorrectly capitalized
 `AZFORGE_` names stop startup. Other blank settings are ignored.
 A command-line flag overrides the
 corresponding environment setting, including the entire list for a

@@ -1,0 +1,182 @@
+use super::*;
+use std::fs;
+
+#[test]
+fn https_for_multiple_hosts_and_git_with_plain_loopback_admin() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let cert = root.join("trust.pem");
+    let mut server = Server::with_args(
+        &root.join("store"),
+        None,
+        None,
+        &[
+            "--tls-generate",
+            "--tls-host",
+            "git.example.invalid",
+            "--tls-host",
+            "api.example.invalid",
+            "--tls-export",
+            cert.to_str().unwrap(),
+        ],
+    );
+    assert!(server.git.starts_with("https://127.0.0.1:"));
+    assert!(server.admin.starts_with("http://127.0.0.1:"));
+    let pem = fs::read_to_string(&cert).unwrap();
+    assert!(!pem.contains("PRIVATE KEY"));
+    let addr = server
+        .git
+        .strip_prefix("https://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    server.http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+        .resolve("git.example.invalid", addr)
+        .resolve("api.example.invalid", addr)
+        .resolve("absent.example.invalid", addr)
+        .build()
+        .unwrap();
+    for host in [
+        "git.example.invalid",
+        "api.example.invalid",
+        "absent.example.invalid",
+    ] {
+        let url = server.git.replace("127.0.0.1", host);
+        let response = server.http.get(format!("{url}/readyz")).send();
+        if host == "absent.example.invalid" {
+            assert!(response.is_err());
+        } else {
+            assert_eq!(response.unwrap().status(), 200);
+        }
+    }
+    let token = server.token(json!({}));
+    let url = format!("{}/octo/docs.git", server.git);
+    assert_eq!(
+        server.get("/repos/octo/docs", &token, 200)["clone_url"],
+        url
+    );
+    assert_eq!(
+        server.get(
+            "/acme/site/_apis/git/repositories/docs?api-version=7.0",
+            "azforge-reader",
+            200
+        )["remoteUrl"],
+        format!("{}/acme/site/_git/docs", server.git)
+    );
+    let ca = format!("http.sslCAInfo={}", cert.display());
+    git(root, &token, &["-c", &ca, "clone", &url, "copy"], true);
+    assert!(root.join("copy/.git/HEAD").is_file());
+}
+
+#[test]
+fn https_direct_trust_survives_restart_and_refuses_different_names() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let flags = [
+        "--tls-generate",
+        "--tls-self-signed",
+        "--tls-host",
+        "git.example.invalid",
+    ];
+    let cert = root.join("azforge-leaf.pem");
+    let first = Server::with_args(root, None, None, &flags);
+    let trust = fs::read(&cert).unwrap();
+    drop(first);
+    let second = Server::with_args(root, None, None, &flags);
+    assert_eq!(fs::read(&cert).unwrap(), trust);
+    let url = format!("{}/readyz", second.git);
+    #[cfg(windows)]
+    {
+        // Schannel checks revocation by default. Avoid PATH's Git-for-Windows curl.
+        let curl = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/curl.exe");
+        assert!(
+            String::from_utf8_lossy(&Command::new(&curl).arg("-V").output().unwrap().stdout)
+                .contains("Schannel")
+        );
+        assert!(
+            Command::new(curl)
+                .args([
+                    "-q",
+                    "--noproxy",
+                    "*",
+                    "--max-time",
+                    "10",
+                    "-fsS",
+                    "--cacert"
+                ])
+                .arg(&cert)
+                .arg(&url)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let client = Client::builder()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_pem(&trust).unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(client.get(url).send().unwrap().status(), 200);
+    }
+    drop(second);
+    let result = Server::command()
+        .args(flags)
+        .args([
+            "--tls-host",
+            "extra.example.invalid",
+            "--shutdown-on-stdin-eof",
+            "--data-dir",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn https_accepts_a_pem_pair_and_keeps_override() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert = root.join("server.pem");
+    fs::write(&cert, identity.cert.pem()).unwrap();
+    let key = root.join("server.key");
+    let mut opts = fs::File::options();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(&key)
+        .unwrap()
+        .write_all(identity.signing_key.serialize_pem().as_bytes())
+        .unwrap();
+    let mut app = Server::with_args(
+        &root.join("store"),
+        None,
+        None,
+        &[
+            "--tls-cert",
+            cert.to_str().unwrap(),
+            "--tls-key",
+            key.to_str().unwrap(),
+            "--public-url",
+            "https://git.example.invalid",
+        ],
+    );
+    app.http = Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_der(identity.cert.der()).unwrap())
+        .build()
+        .unwrap();
+    let token = app.token(json!({}));
+    assert_eq!(
+        app.get("/repos/octo/docs", &token, 200)["clone_url"],
+        "https://git.example.invalid/octo/docs.git"
+    );
+}
