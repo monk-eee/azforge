@@ -61,6 +61,9 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
         tokio::select! {
             () = stop.wait() => break,
             (stream, _) = accept(|| listener.accept()) => {
+                if let Err(e) = stream.set_nodelay(true) {
+                    eprintln!("TCP_NODELAY unavailable ({:?})", e.kind());
+                }
                 let service = TowerToHyperService::new(router.clone());
                 let stopping = stop.clone();
                 let guard = open.clone();
@@ -75,10 +78,8 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => {},
-                        () = stopping.wait() => {
-                            connection.as_mut().graceful_shutdown();
-                            let _ = connection.await;
-                        }
+                        // Writers already publishing refs drain independently of HTTP.
+                        () = stopping.wait() => {}
                     }
                 }));
             }
@@ -160,25 +161,19 @@ pub fn git_body(headers: &HeaderMap, body: Body) -> Result<Input, S> {
 pub const IDLE: Duration = Duration::from_secs(300);
 
 impl Input {
-    pub async fn forward(
-        self,
-        mut stdin: tokio::process::ChildStdin,
-        authorize: impl Future<Output = Result<(), S>>,
-    ) -> Result<(), S> {
+    pub async fn prefix(self, stdin: &mut tokio::process::ChildStdin) -> Result<Vec<u8>, S> {
         let reader = StreamReader::new(self.body.into_data_stream().map_err(io::Error::other));
         let tail = if self.gzip {
             let mut decoded = GzipDecoder::new(reader);
-            let tail = forward_prefix(&mut decoded, &mut stdin).await?;
+            let tail = forward_prefix(&mut decoded, stdin).await?;
             if read(&mut decoded.into_inner(), &mut [0]).await? != 0 {
                 return Err(S::BAD_REQUEST);
             }
             tail
         } else {
-            forward_prefix(reader, &mut stdin).await?
+            forward_prefix(reader, stdin).await?
         };
-        authorize.await?;
-        stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)?;
-        Ok(())
+        Ok(tail)
     }
 }
 

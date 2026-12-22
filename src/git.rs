@@ -34,6 +34,7 @@ pub struct Repo {
     pub(crate) ref_files: Arc<RwLock<()>>,
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
+    transfers: Arc<RwLock<()>>,
 }
 
 const IMPORT: &[u8] = b"commit refs/heads/main
@@ -125,7 +126,7 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
         {
             return Err(io::Error::other("not an Azforge fixture"));
         }
-        recover(&dir).await?;
+        recover(&dir, true).await?;
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
         let path = dir.clone();
         let objects = exec::spawn_blocking(move || {
@@ -145,19 +146,20 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
             ref_files: Arc::default(),
             store_lock: store_lock.clone(),
             push: Arc::default(),
+            transfers: Arc::default(),
         });
     }
     Ok(repos)
 }
 
-async fn recover(dir: &Path) -> io::Result<()> {
+async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
     let dir = dir.to_owned();
-    exec::spawn_blocking(move || inspect_files(&dir))
+    exec::spawn_blocking(move || inspect_files(&dir, startup))
         .await
         .map_err(io::Error::other)?
 }
 
-fn inspect_files(dir: &Path) -> io::Result<()> {
+fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     use std::fs;
     let mut pending = vec![dir.to_owned()];
     let mut locks = Vec::new();
@@ -168,6 +170,14 @@ fn inspect_files(dir: &Path) -> io::Result<()> {
         }
         for entry in fs::read_dir(path)? {
             let entry = entry?;
+            // Other clients can still be uploading into their quarantines.
+            if !startup
+                && entry.path().parent() == Some(dir)
+                && entry.file_name() != "refs"
+                && entry.file_name() != "packed-refs.lock"
+            {
+                continue;
+            }
             let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
                 if entry.path().parent() == Some(dir.join("objects").as_path())
@@ -185,7 +195,7 @@ fn inspect_files(dir: &Path) -> io::Result<()> {
             }
         }
     }
-    // Only after validating the whole tree, with the data lock and no live writer.
+    // Ref updates are excluded. Only startup owns the entire object store.
     for path in locks {
         fs::remove_file(path)?;
     }
@@ -430,6 +440,7 @@ impl Repo {
         response_body(rx, task, Vec::new()).await
     }
     pub async fn drain_push(&self) {
+        drop(self.transfers.write().await);
         drop(self.push.write().await);
     }
 
@@ -467,13 +478,8 @@ impl Repo {
             ("cache-control", "no-store".into()),
         ];
         let writer = write && !advertise;
-        // Pushes share the guard. Only recovery needs exclusive access; Git
-        // itself owns branch conflict detection.
-        let guard = if writer {
-            Some(self.push.clone().read_owned().await)
-        } else {
-            None
-        };
+        // This guard tracks detached tasks only for shutdown, never recovery.
+        let transfer = self.transfers.clone().read_owned().await;
         let repo = self.clone();
         let (mut child, stdin, stdout) = spawn(
             &self.dir,
@@ -485,9 +491,27 @@ impl Repo {
         // One in-flight buffer plus one queued buffer overlaps socket and pipe I/O.
         let (tx, rx) = mpsc::channel(1);
         let task = exec::spawn(async move {
+            let _transfer = transfer;
+            let mut guard = None;
             let io = async {
                 tokio::try_join!(
-                    input.forward(stdin, crate::auth::authorize(&app, &repo, &token, write)),
+                    async {
+                        let mut stdin = stdin;
+                        let prepare = async {
+                            let tail = input.prefix(&mut stdin).await?;
+                            crate::auth::authorize(&app, &repo, &token, write).await?;
+                            if writer {
+                                guard = Some(repo.push.read().await);
+                            }
+                            Ok::<_, S>(tail)
+                        };
+                        let tail = tokio::select! {
+                            biased;
+                            () = app.stop.wait() => return Err(S::SERVICE_UNAVAILABLE),
+                            tail = prepare => tail?,
+                        };
+                        stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)
+                    },
                     async { pump(stdout, &tx, writer).await.map_err(|_| S::BAD_REQUEST) }
                 )?;
                 Ok(())
@@ -500,13 +524,14 @@ impl Repo {
                 let _ = child.0.start_kill();
             }
             let status = child.0.wait().await.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            let publishing = guard.is_some();
             drop(guard);
-            if writer && !status.success() {
+            if publishing && !status.success() {
                 let _exclusive = repo.push.write().await;
-                recover(&repo.dir)
+                recover(&repo.dir, false)
                     .await
                     .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-            } else if writer {
+            } else if publishing {
                 repo.maintain_when_idle();
             }
             result?;

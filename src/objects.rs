@@ -140,7 +140,13 @@ pub async fn resolve(
         let header = db.try_find_header(oid)?.ok_or(S::NOT_FOUND)?;
         match header.kind() {
             Kind::Commit => Ok(oid.to_string()),
-            Kind::Tag => Ok(db.find_object(oid)?.peel_to_commit()?.id.to_string()),
+            Kind::Tag => {
+                let target = db.find_object(oid)?.peel_tags_to_end()?;
+                if target.kind != Kind::Commit {
+                    return Err(S::NOT_FOUND.into());
+                }
+                Ok(target.id.to_string())
+            }
             _ => Err(S::NOT_FOUND.into()),
         }
     })

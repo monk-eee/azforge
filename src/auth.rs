@@ -190,6 +190,7 @@ mod tests {
         let root = tempfile::tempdir_in(".").unwrap();
         let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
         let app = Arc::new(Forge {
+            stop: azuniverse_runtime::Shutdown::new(),
             identity: None,
             app_key: None,
             clock: clock.clone(),

@@ -132,6 +132,7 @@ fn env_name(long: &str) -> String {
 }
 
 struct Forge {
+    stop: Shutdown,
     identity: Option<identity::Identity>,
     app_key: Option<app_jwt::AppKey>,
     clock: Arc<dyn azuniverse_clock::Clock>,
@@ -270,7 +271,9 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     );
     let admin = format!("http://{}", admin_listener.local_addr()?);
     let fallback = public_url.unwrap_or_else(|| git.clone());
+    let stop = Shutdown::new();
     let app = Arc::new(Forge {
+        stop: stop.clone(),
         app_key,
         clock,
         identity,
@@ -281,7 +284,6 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         repos,
         tokens: Mutex::default(),
     });
-    let stop = Shutdown::new();
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
     let admin_router = Router::new()
         .route("/health", health.clone())

@@ -313,7 +313,8 @@ async fn compare(repo: &Repo, range: &str, q: &Params, url: &str) -> Reply {
         (_, 0) => "behind",
         _ => "diverged",
     };
-    let page = crate::pages::Github::new(q, if q.contains_key("page") { 30 } else { 250 })?;
+    // Following the default Link must skip all 250 commits on the first page.
+    let page = crate::pages::Github::new(q, 250)?;
     let remaining = ahead.saturating_sub(page.skip as usize);
     let count = remaining.min(page.size as usize);
     let mut commits = github_commits(
