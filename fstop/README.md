@@ -18,7 +18,10 @@ preview. The consumer owns those. No host, cloud account or upstream is needed.
    the target pack schema. The runner must share service loopback or have a
    private loopback mapping. Separate containers do **not** share `127.0.0.1`
    by default. For a private bridge, explicitly opt into `serve --bind 0.0.0.0`
-   **only** inside that network and arrange loopback mapping for consumers.
+   **only** inside that network. This changes only the data listener:
+   advertised clone URLs still use `127.0.0.1` and the service's data port,
+   and admin stays on loopback. Map that same data port on consumer loopback;
+   a different published port will not match the advertised clone URLs.
    Never expose the listener on host wildcard interfaces. If mapping or
    outbound isolation is unavailable, stop rather than weakening isolation.
 2. Stage reviewed Azforge and runner image digests for the chosen Linux

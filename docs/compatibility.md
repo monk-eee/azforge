@@ -15,9 +15,11 @@ uv run --offline --no-project python scripts/proof.py verify --binary target/deb
 ```
 
 Use `target\debug\azforge.exe` on Windows or pass the actual build path.
-The [proof](../scripts/proof.py) runs the binary with disposable storage,
-OS-assigned loopback ports and no host registration. It checks private
-`/health`, discovers both repositories, and refuses unexpected clone URLs.
+The [proof](../scripts/proof.py) starts the binary twice with the same
+run-specific `--data-dir`, OS-assigned loopback ports and no host registration.
+On each start it checks private `/health` and sends anonymous requests to
+`/repos/octo/docs/installation` and `/acme/_apis/projects?api-version=7.0`.
+It then discovers both repositories and refuses unexpected clone URLs.
 Each run uses a new directory under `target`, an isolated home, no system
 or user Git configuration, no interactive prompts, no proxy and no HTTP
 redirects. Synthetic authentication travels via curl stdin and Git's process
@@ -28,9 +30,16 @@ unique Markdown heading and pushes. The provider REST API must report that
 commit and those exact bytes. The second reader fetches and a **fresh** clone
 must select that commit. Pandoc renders the fresh checkout; curl retrieves
 `/<commit>/index.html` from a short-lived loopback preview. The proof checks
-the rendered heading and identical HTML bytes. Success prints an
-`azforge.proof.v1` JSON receipt; failures exit nonzero. Commit IDs, markers
-and HTML hashes intentionally change between runs.
+the rendered heading and identical HTML bytes.
+
+The proof closes the service's stdin and requires a clean exit before
+reopening the same data directory. It requests a new GitHub installation
+token and repeats authenticated Azure project and repository discovery using
+the synthetic writer. Each provider must return the **original pushed**
+commit and exact `README.md` bytes via REST and a new Git clone. After
+discarding the fixture, success prints an `azforge.proof.v2` JSON receipt
+with `initial` and `restart` observations. Failures exit nonzero.
+Commit IDs, markers and hashes intentionally change between runs.
 
 ### Reusable browser update
 
@@ -65,7 +74,8 @@ docker stop azforge-check
 Wait for `healthy` before accepting startup. The image runs non-root,
 includes native Git and probes admin on container loopback. No host port,
 volume or external dependency is needed at runtime. Each instance gets a new
-seed. The default listener is private; port publishing alone won't reach it.
+seed. `serve --bind 127.0.0.1` is the default; port publishing alone won't
+reach it. The bind option affects only Git and REST, never admin.
 See the [provider handoff](../fstop/README.md) for managed networking and
 staging gates.
 
@@ -74,20 +84,22 @@ staging gates.
 Windows, unreleased Azforge `0.1.0` debug executable, Git
 `2.56.1.windows.2`, curl `8.21.0`, Pandoc `3.15`, Python `3.14.11`.
 Binary SHA-256:
-`3827bf3cceeb6483294ea5caf8f61247827cda97702a969f89977a108372519b`.
-The successful `azforge.proof.v1` run recorded:
+`99e3a9abf1a20755029027013a8ddf93dd99126a0db1d3b29d28f142c56c2cc3`.
+The `azforge.proof.v2` run passed. REST and fresh clones agreed on both
+commits and exact README bytes before and after a clean service restart.
 
-| Provider | Selected commit | Rendered and retrieved HTML SHA-256 |
+| Observation | GitHub | Azure Repos |
 | --- | --- | --- |
-| GitHub | `aeba9bd9310af488e88918995bbb36cd42c00a35` | `dd7691ea3ebabc0397e543298f1e860b196bb1222fea0011336215c40ec22ea0` |
-| Azure Repos | `cf6eccd820f43fd131bc7b096dd5569c02d68f38` | `e186f3d16d221565a0924119c780336a3c5f59c9992bde8128ad64b777418cdb` |
+| Pushed and recovered commit | `9e5e3f9b0828ebfebe8229851c611029a3733eef` | `996366533a4578d2fc9d82301d273c27575977a8` |
+| README SHA-256, both starts | `62a0debe0a267c5acc477dba0bc994833f5956c2447b0e647af2dac6bda2b963` | `6d1d9bbb8cd4b270ad2fd4c608a8acb93722f304a3564e29b125a6ec0f31ac23` |
+| Initial preview HTML SHA-256 | `08374cb22a8cd81ca240d8ea3a0d0fb0ace117b604dcdafb2f54a9da336267c8` | `741143244c26582887dadb74a120042652aa8e90690244f30741fa7439d7f9fd` |
 
 | Check | Evidence and limit |
 | --- | --- |
 | GitHub | Installation lookup, scoped `contents:write` issuance, discovered clone URL, commit and contents reads, Git and local preview passed. This uses the built-in synthetic App fixture, not upstream App authentication. |
 | Azure Repos | Both project-list forms, repository discovery, writer Git, commits and items reads, and local preview passed. No Entra sign-in. |
 | Browser handoff | Both `push` commands passed. The admin explorer file API returned the exact heading at the reported commit. This is not a browser test. |
-| Startup | Private health returned `status: ok`. Direct anonymous curl requests for both Smokey paths returned `401` and `message: Unauthorized`. This is not a Smokey receipt. |
+| Startup | On both starts, private health returned `status: ok`. Anonymous curl requests for both Smokey paths returned `401`, `application/json` and `message: Unauthorized`. This tests wire behavior, not Smokey execution or schema validation. |
 | Linux and provider pack | Not run: no container engine, trusted FSTOP or Smokey CLI, staged image digests or approved network mapping. Component schema and runner topology still need operator validation. |
 | Downstream | No private worker, application configuration or build service used. No approved loopback binding for GitHub CLI or Azure CLI provider commands was established; no provider login attempted. Private DNS, trusted TLS, independently blocked egress and actual downstream rendering remain unverified. |
 

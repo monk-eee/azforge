@@ -146,8 +146,7 @@ def preview(env, commit, marker, content):
     return sha256(page).hexdigest()
 
 
-def exercise(root, env, base, provider, *, verify=False):
-    remote, token = credentials(env, base, provider)
+def git_client(env, token, checkout):
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     git_env = dict(
         env, GIT_CONFIG_COUNT="3",
@@ -155,11 +154,35 @@ def exercise(root, env, base, provider, *, verify=False):
         GIT_CONFIG_KEY_1="http.followRedirects", GIT_CONFIG_VALUE_1="false",
         GIT_CONFIG_KEY_2="core.autocrlf", GIT_CONFIG_VALUE_2="false",
     )
-    checkout = root / provider
-
     def git(*args, cwd=checkout):
         return run(["git", *args], git_env, cwd=cwd)
 
+    return git
+
+
+def read_back(root, env, base, receipt, phase):
+    provider, commit, marker = receipt["provider"], receipt["commit"], receipt["marker"]
+    remote, token = credentials(env, base, provider)
+    content = f"# {marker}\n".encode()
+    verify_api(env, base, provider, token, commit, content)
+    fresh = root / f"{provider}-{phase}"
+    git = git_client(env, token, fresh)
+    git("clone", "--branch", "main", remote, str(fresh), cwd=root)
+    selected = git("rev-parse", "HEAD").decode().strip()
+    if selected != commit:
+        raise RuntimeError(f"{provider} {phase} clone selected a different commit")
+    checked_out = (fresh / "README.md").read_bytes()
+    if checked_out != content:
+        raise RuntimeError(f"{provider} {phase} clone has different bytes")
+    if phase == "initial":
+        receipt["preview_sha256"] = preview(env, commit, marker, checked_out)
+    receipt[phase] = {"commit": selected, "readme_sha256": sha256(checked_out).hexdigest()}
+
+
+def exercise(root, env, base, provider, *, verify=False):
+    remote, token = credentials(env, base, provider)
+    checkout = root / provider
+    git = git_client(env, token, checkout)
     git("clone", "--branch", "main", remote, str(checkout), cwd=root)
     marker = f"Azforge {provider} {uuid.uuid4().hex}"
     content = f"# {marker}\n".encode()
@@ -177,24 +200,38 @@ def exercise(root, env, base, provider, *, verify=False):
     git("push", "origin", "HEAD:refs/heads/main")
     receipt = {"provider": provider, "commit": commit, "marker": marker}
     if verify:
-        verify_api(env, base, provider, token, commit, content)
         git("fetch", "origin", "main", cwd=observer)
         if git("rev-parse", "FETCH_HEAD", cwd=observer).decode().strip() != commit:
             raise RuntimeError("observer did not fetch the pushed commit")
-        fresh = root / f"{provider}-reader"
-        git("clone", "--branch", "main", remote, str(fresh), cwd=root)
-        if git("rev-parse", "HEAD", cwd=fresh).decode().strip() != commit:
-            raise RuntimeError("fresh clone selected a different commit")
-        checked_out = (fresh / "README.md").read_bytes()
-        if checked_out != content:
-            raise RuntimeError("fresh clone has different bytes")
-        receipt["preview_sha256"] = preview(env, commit, marker, checked_out)
+        read_back(root, env, base, receipt, "initial")
     return receipt
+
+
+def challenges(env, base):
+    observed = {}
+    for path in ("/repos/octo/docs/installation", "/acme/_apis/projects?api-version=7.0"):
+        raw = run([
+            "curl", "-q", "--noproxy", "*", "--silent", "--max-time", "3",
+            "--max-filesize", "16384", "--write-out", "\n%{http_code}\n%{content_type}",
+            base + path,
+        ], env)
+        body, status, mime = raw.decode().rsplit("\n", 2)
+        media_type = mime.split(";", 1)[0].lower()
+        if status != "401" or media_type != "application/json":
+            raise RuntimeError(f"unexpected challenge status or media type at {path}")
+        message = json.loads(body)["message"]
+        if message != "Unauthorized":
+            raise RuntimeError(f"unexpected challenge message at {path}")
+        observed[path] = {"status": int(status), "content_type": media_type, "message": message}
+    return observed
 
 
 @contextmanager
 def serve(root, env, binary):
-    args = [binary, "serve", "--port", "0", "--admin-port", "0", "--shutdown-on-stdin-eof"]
+    args = [
+        binary, "serve", "--port", "0", "--admin-port", "0",
+        "--data-dir", root / "data", "--shutdown-on-stdin-eof",
+    ]
     log = root / "startup"
     with log.open("wb") as output, subprocess.Popen(
         args, env=env, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL
@@ -243,11 +280,17 @@ def verify(root, env, binary):
         )
     }
     with serve(root, env, binary) as base:
+        probes = {"initial": challenges(env, base)}
         results = [exercise(root, env, base, p, verify=True) for p in ("github", "azure")]
+    with serve(root, env, binary) as base:
+        probes["restart"] = challenges(env, base)
+        for receipt in results:
+            read_back(root, env, base, receipt, "restart")
     return {
-        "schema": "azforge.proof.v1",
+        "schema": "azforge.proof.v2",
         "binary_sha256": digest,
         "versions": versions,
+        "anonymous_challenges": probes,
         "results": results,
     }
 
