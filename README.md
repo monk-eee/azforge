@@ -12,7 +12,7 @@ and made-up identities, never private code or real credentials.
 With Docker:
 
 ```sh
-docker run --rm --name azforge-proof-demo -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.0
+docker run --rm --name azforge-demo -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.0
 ```
 
 Or unpack a [native download](https://github.com/monk-eee/azforge/releases/tag/v0.1.0)
