@@ -1,5 +1,9 @@
 **
 !Cargo.toml
 !Cargo.lock
+!LICENSE-APACHE
+!LICENSE-MIT
 !src/
 !src/**/*.rs
+!dist/linux/amd64/azforge
+!dist/linux/arm64/azforge
