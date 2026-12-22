@@ -1,0 +1,168 @@
+name: Benchmark
+
+# Manual only. It takes hours of runner time, so it must not run on pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      new:
+        description: Azforge branch, tag or commit to measure (blank for the selected branch)
+        required: false
+        type: string
+      old:
+        description: Earlier version to compare with (blank for the one before streaming)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  NEW: ${{ inputs.new || github.sha }}
+  OLD: ${{ inputs.old || 'd9321f6214fbbe1804df37c13798c504e65fa469' }}
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: small and many refs
+            key: small
+            args: --datasets small many-refs
+          - name: medium
+            key: medium
+            args: --datasets medium
+          - name: large
+            key: large
+            args: --datasets large
+          - name: medium, in the container image
+            key: container
+            args: --datasets medium
+          - name: system calls
+            key: trace
+            args: --datasets medium --trace
+          - name: 5,000 repositories
+            key: many
+            args: --count 5000
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      KEY: ${{ matrix.key }}
+      ARGS: ${{ matrix.args }}
+      PLACE: ${{ matrix.key == 'container' && 'container image' || 'Ubuntu runner' }}
+      WORK: ${{ github.workspace }}/target/bench
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.NEW }}
+          path: target/new
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.OLD }}
+          path: target/old
+      - name: Build
+        run: |
+          mkdir -p "$WORK"
+          if [ "$KEY" = container ]; then
+            docker build --quiet --target source --tag azforge-proof-perf-new target/new
+            docker build --quiet --target source --tag azforge-proof-perf-old target/old
+            # Run the whole benchmark inside, so every server and client uses the image's own Git.
+            printf '%s\n' \
+              'FROM azforge-proof-perf-old AS old' \
+              'FROM azforge-proof-perf-new' \
+              'USER root' \
+              'RUN apt-get update && apt-get install -y --no-install-recommends python3' \
+              'COPY --from=old /usr/local/bin/azforge /usr/local/bin/azforge-old' \
+              'ENTRYPOINT []' | docker build --quiet --tag azforge-proof-perf-bench -
+            exit
+          fi
+          if [ "$KEY" = trace ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq strace
+          fi
+          for side in new old; do
+            (cd "target/$side" && rustup show active-toolchain && cargo build --release --locked)
+          done
+      - name: Check the measurements
+        run: python3 -m unittest discover -s scripts/bench -p 'test_*.py'
+      - name: Measure
+        run: |
+          set -o pipefail
+          {
+            echo "### ${{ matrix.name }}"
+            echo
+            echo "New is \`$(git -C target/new rev-parse --short HEAD)\`, old is \`$(git -C target/old rev-parse --short HEAD)\`."
+            echo "$(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')), $(free -g | awk '/^Mem/ {print $2}') GiB memory."
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h .
+          run=()
+          new=target/new/target/release/azforge
+          old=target/old/target/release/azforge
+          if [ "$KEY" = container ]; then
+            run=(docker run --rm --init --no-healthcheck --network none --name azforge-proof-perf-bench
+              --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" azforge-proof-perf-bench)
+            new=/usr/local/bin/azforge
+            old=/usr/local/bin/azforge-old
+          fi
+          if [ "$KEY" = many ]; then
+            # shellcheck disable=SC2086
+            python3 -u scripts/bench/many.py --server "$new" --work "$WORK" $ARGS | tee "$WORK/output.txt"
+            exit
+          fi
+          # shellcheck disable=SC2086
+          "${run[@]}" python3 -u scripts/bench/bench.py run --server "$new" --old "$old" \
+            --work "$WORK" --place "$PLACE" $ARGS | tee "$WORK/output.txt"
+      - name: Summarise
+        if: always()
+        run: |
+          if [ "$KEY" = trace ] || [ "$KEY" = many ]; then
+            sed -n '/^####/,$p' "$WORK/output.txt" >> "$GITHUB_STEP_SUMMARY"
+          else
+            python3 scripts/bench/bench.py report --work "$WORK" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          df -h .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: benchmark-${{ matrix.key }}
+          path: |
+            target/bench/results.jsonl
+            target/bench/output.txt
+            target/bench/new.log
+            target/bench/data/*/meta.json
+
+  compare:
+    name: Compare
+    needs: measure
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: target/results
+      - name: Write the comparison
+        run: |
+          set -o pipefail
+          rm -rf target/results/benchmark-trace
+          {
+            echo "### Azforge compared with plain Git"
+            echo
+            echo "New is \`${NEW:0:7}\`, old is \`${OLD:0:7}\`."
+            echo
+            python3 scripts/bench/bench.py report --work target/results
+            sed -n '/^####/,$p' target/results/benchmark-many/output.txt || true
+          } | tee comparison.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: benchmark-comparison
+          path: comparison.md
