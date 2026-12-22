@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use azuniverse_runtime::{Shutdown, shutdown_on_signal};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -36,6 +36,12 @@ enum Cli {
         /// Origin advertised by provider APIs (does not change local discovery)
         #[arg(long,value_parser=transport::public_origin)]
         public_url: Option<String>,
+        /// GitHub clone origin, overriding --public-url
+        #[arg(long,value_parser=transport::public_origin)]
+        github_public_url: Option<String>,
+        /// Azure Repos clone origin, overriding --public-url
+        #[arg(long,value_parser=transport::public_origin)]
+        azure_public_url: Option<String>,
         #[arg(long, alias = "location")]
         data_dir: Option<PathBuf>,
         #[arg(long, conflicts_with = "data_dir")]
@@ -55,13 +61,54 @@ enum Cli {
     },
 }
 
+fn cli() -> Cli {
+    let command = Cli::command().mut_subcommand("serve", |serve| {
+        serve.mut_args(|arg| {
+            let Some(long) = arg.get_long() else {
+                return arg;
+            };
+            let mut env = format!("AZFORGE_{}", long.replace('-', "_").to_ascii_uppercase());
+            if long == "data-dir"
+                && std::env::var_os(&env).is_none_or(|v| v.is_empty())
+                && std::env::var_os("AZFORGE_LOCATION").is_some()
+            {
+                env = "AZFORGE_LOCATION".into();
+            }
+            // Clap would count an explicit false switch as present when
+            // checking conflicts. Leave a disabled switch at its default.
+            if std::env::var_os(&env).is_some_and(|v| {
+                v.is_empty()
+                    || (matches!(arg.get_action(), clap::ArgAction::SetTrue) && v == "false")
+            }) {
+                return arg;
+            }
+            arg.env(env).hide_env_values(true)
+        })
+    });
+    let result = command
+        .try_get_matches()
+        .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
+    match result {
+        Ok(cli) => cli,
+        Err(error) if !error.use_stderr() => error.exit(),
+        // hide_env_values only affects help. Clap's normal diagnostics can
+        // also quote rejected values or reprint them in generated usage.
+        Err(error) => clap::Error::raw(
+            error.kind(),
+            "invalid or incomplete configuration; see azforge serve --help\n",
+        )
+        .exit(),
+    }
+}
+
 struct Forge {
     identity: Option<identity::Identity>,
     app_key: Option<app_jwt::AppKey>,
     clock: Arc<dyn azuniverse_clock::Clock>,
     ttl: u32,
     git: String,
-    public_url: String,
+    github_public_url: String,
+    azure_public_url: String,
     repos: Vec<git::Repo>,
     tokens: Mutex<auth::Tokens>,
     slots: Arc<Semaphore>,
@@ -150,6 +197,8 @@ async fn main() -> io::Result<()> {
         admin_port,
         bind,
         public_url,
+        github_public_url,
+        azure_public_url,
         data_dir,
         shutdown_on_stdin_eof,
         token_ttl_seconds,
@@ -157,7 +206,7 @@ async fn main() -> io::Result<()> {
         github_app_issuer,
         azure,
         ..
-    } = Cli::parse();
+    } = cli();
     let app_key = match (github_app_public_key, github_app_issuer) {
         (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
         (None, None) => None,
@@ -195,13 +244,15 @@ async fn main() -> io::Result<()> {
         }
     );
     let admin = format!("http://{}", admin_listener.local_addr()?);
+    let fallback = public_url.unwrap_or_else(|| git.clone());
     let app = Arc::new(Forge {
         app_key,
         clock,
         identity,
         ttl: token_ttl_seconds,
         git: git.clone(),
-        public_url: public_url.unwrap_or_else(|| git.clone()),
+        github_public_url: github_public_url.unwrap_or_else(|| fallback.clone()),
+        azure_public_url: azure_public_url.unwrap_or(fallback),
         repos,
         tokens: Mutex::default(),
         slots: Arc::new(Semaphore::new(4)),

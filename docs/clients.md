@@ -10,9 +10,51 @@ not expose admin health details or grant repository access. For isolated contain
 Terminate TLS at an isolated trusted proxy; retain client certificate checks.
 Set `--public-url https://git.example.invalid:8443` to advertise its HTTP(S)
 origin in GitHub `clone_url` and Azure `remoteUrl` (no credentials, path,
-query or fragment). Startup, discovery and explorer URLs remain loopback.
+query or fragment). Override just one provider or both with
+`--github-public-url` and `--azure-public-url`. Each falls back to
+`--public-url`, then the local Git endpoint. Startup, discovery and
+explorer URLs remain local.
 Publish container ports only on loopback (`-p 127.0.0.1:10070:10070`):
 the synthetic credentials are public. Never expose the port.
+
+## Environment-only containers
+
+Every `serve` option accepts `AZFORGE_` followed by the canonical long
+flag in uppercase with hyphens changed to underscores. For example,
+`--admin-port` uses `AZFORGE_ADMIN_PORT` and `--data-dir` (also spelled
+`--location`) uses `AZFORGE_DATA_DIR` with `AZFORGE_LOCATION` as a
+fallback. `azforge serve --help` lists the
+names. Empty variables are unset. A command-line flag overrides the
+corresponding environment setting, including the entire list for a
+repeatable flag. Separate `AZFORGE_AZURE_AUDIENCE` and `AZFORGE_AZURE_MEMBER`
+entries with commas, without spaces. Use `true` or `false` for switches.
+The same validation, conflicts and required groups apply to both sources.
+The server does not pass `AZFORGE_*` settings to Git subprocesses.
+
+Example for a locally built image with a `serve` start command. The
+synthetic issuer and two TLS proxies must already be reachable on the
+isolated network, with the test CA mounted read-only. The two advertised
+names must route to this same instance, not to external hosts:
+
+```sh
+docker run --rm --network isolated-fixtures -p 127.0.0.1:10070:10070 \
+  -v "$PWD/test-ca.pem:/certs/test-ca.pem:ro" \
+  -e AZFORGE_BIND=0.0.0.0 -e AZFORGE_PORT=10070 \
+  -e AZFORGE_GITHUB_PUBLIC_URL=https://github.example.invalid \
+  -e AZFORGE_AZURE_PUBLIC_URL=https://azure.example.invalid \
+  -e AZFORGE_AZURE_ISSUER=https://issuer.example.invalid \
+  -e AZFORGE_AZURE_JWKS=https://issuer.example.invalid/keys \
+  -e AZFORGE_AZURE_CA_FILE=/certs/test-ca.pem \
+  -e AZFORGE_AZURE_MEMBER=appid:publisher:site:contribute,oid:viewer:site:read \
+  azforge:local
+```
+
+An image that explicitly starts `serve --bind 0.0.0.0` overrides
+`AZFORGE_BIND`. Keep admin on its private listener. To require signed
+GitHub App requests, mount only the synthetic public key and set both
+`AZFORGE_GITHUB_APP_PUBLIC_KEY` and `AZFORGE_GITHUB_APP_ISSUER`.
+
+## GitHub reads
 
 All credentials below are synthetic fixture labels, not upstream tokens.
 Use `Authorization: Bearer azforge-app` for `GET /repos/octo/docs/installation`

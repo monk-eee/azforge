@@ -20,6 +20,8 @@ fixtures over Git Smart HTTP. Use it with synthetic data only.
   and shutdown, and accept only loopback Host names on the admin listener.
 - Validate synthetic Azure access tokens against an opt-in local JWKS
   with private CA support, rotation and explicit project grants.
+- Configure every `serve` option through `AZFORGE_*` variables. Advertise
+  distinct GitHub and Azure clone origins without changing local discovery.
 - Read legacy Azure collections, refs, items, trees and blobs. GitHub
   supports account installation lookup, rate-limit metadata, refs,
   directories, blobs, commit lists and comparisons. Errors use provider

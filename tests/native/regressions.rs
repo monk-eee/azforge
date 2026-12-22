@@ -310,6 +310,83 @@ fn rejected_compression_is_bounded() {
 }
 
 #[test]
+fn environment_precedence_and_blank_settings() {
+    let mut cmd = Server::command();
+    cmd.envs([
+        ("AZFORGE_PORT", "invalid"),
+        ("AZFORGE_ADMIN_PORT", "0"),
+        (
+            "AZFORGE_GITHUB_PUBLIC_URL",
+            "https://unused.example.invalid",
+        ),
+        ("AZFORGE_PUBLIC_URL", "https://shared.example.invalid"),
+        ("AZFORGE_AZURE_PUBLIC_URL", ""),
+        ("AZFORGE_AZURE_ISSUER", ""),
+        ("AZFORGE_GITHUB_APP_ISSUER", ""),
+        ("AZFORGE_SHUTDOWN_ON_STDIN_EOF", "true"),
+        ("AZFORGE_IN_MEMORY", "true"),
+        ("AZFORGE_DATA_DIR", ""),
+    ])
+    .args([
+        "--port",
+        "0",
+        "--github-public-url",
+        "https://override.example.invalid",
+    ]);
+    let app = Server::launch(cmd);
+    let token = app.token(json!({}));
+    assert_eq!(
+        app.get("/repos/octo/docs", &token, 200)["clone_url"],
+        "https://override.example.invalid/octo/docs.git"
+    );
+    assert_eq!(
+        app.get(
+            "/acme/site/_apis/git/repositories/docs?api-version=7.0",
+            "azforge-reader",
+            200
+        )["remoteUrl"],
+        "https://shared.example.invalid/acme/site/_git/docs"
+    );
+}
+
+#[test]
+fn environment_fails_closed_and_never_echoes_values() {
+    for name in [
+        "AZFORGE_AZURE_ISSUER",
+        "AZFORGE_AZURE_MEMBER",
+        "AZFORGE_AZURE_CA_FILE",
+        "AZFORGE_AZURE_JWKS",
+        "AZFORGE_GITHUB_APP_ISSUER",
+        "AZFORGE_GITHUB_APP_PUBLIC_KEY",
+        "AZFORGE_PORT",
+        "AZFORGE_AZURE_PUBLIC_URL",
+        "AZFORGE_TOKEN_TTL_SECONDS",
+    ] {
+        let result = Server::command()
+            .env(name, "private-marker")
+            .env("AZFORGE_SHUTDOWN_ON_STDIN_EOF", "true")
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{name}"
+        );
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-marker"));
+    }
+    let output = Server::command()
+        .env("AZFORGE_AZURE_MEMBER", "appid:private-marker:site:read")
+        .arg("--help")
+        .output()
+        .unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success()
+            && help.contains("AZFORGE_AZURE_MEMBER")
+            && !help.contains("private-marker")
+    );
+}
+
+#[test]
 fn public_origin_only_changes_provider_urls() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::with_args(

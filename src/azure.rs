@@ -43,7 +43,7 @@ fn id(repo: &Repo) -> String {
     format!("00000000-0000-4000-8000-{:012}", repo.number)
 }
 fn metadata(app: &Forge, repo: &Repo) -> Value {
-    json!({"id":id(repo),"name":repo.name,"project":project(repo),"defaultBranch":"refs/heads/main","remoteUrl":format!("{}{}",app.public_url,repo.route)})
+    json!({"id":id(repo),"name":repo.name,"project":project(repo),"defaultBranch":"refs/heads/main","remoteUrl":format!("{}{}",app.azure_public_url,repo.route)})
 }
 fn list(values: Vec<Value>) -> Reply {
     json_response(json!({"count":values.len(),"value":values}))

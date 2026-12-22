@@ -23,10 +23,10 @@ pub struct Options {
     #[arg(long, requires = "azure_issuer")]
     azure_ca_file: Option<PathBuf>,
     /// Additional accepted resource audience.
-    #[arg(long, requires = "azure_issuer")]
+    #[arg(long, requires = "azure_issuer", value_delimiter = ',')]
     azure_audience: Vec<String>,
     /// Claim, ID, project and permission, e.g. appid:example:site:read (repeatable).
-    #[arg(long,requires="azure_issuer",value_parser=member)]
+    #[arg(long,requires="azure_issuer",value_parser=member,value_delimiter=',')]
     azure_member: Vec<Member>,
 }
 

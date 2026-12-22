@@ -124,7 +124,7 @@ fn installation() -> Reply {
 async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
     if op.is_empty() {
         return json_response(
-            json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.public_url,repo.route)}),
+            json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.github_public_url,repo.route)}),
         );
     }
     if op == "commits" {

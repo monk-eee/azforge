@@ -38,6 +38,20 @@ impl Drop for Server {
 }
 
 impl Server {
+    fn command() -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_azforge"));
+        cmd.arg("serve").env_remove("AZUNIVERSE_ADMIN_URL");
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("AZFORGE_")
+            {
+                cmd.env_remove(name);
+            }
+        }
+        cmd
+    }
     fn start(dir: &Path, host: Option<&str>) -> Self {
         Self::configured(dir, host, None)
     }
@@ -45,28 +59,29 @@ impl Server {
         Self::with_args(dir, host, app_key, &[])
     }
     fn with_args(dir: &Path, host: Option<&str>, app_key: Option<&Path>, extra: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_azforge"));
+        let mut cmd = Self::command();
         if let Some(path) = app_key {
-            cmd.args(["serve", "--github-app-public-key"])
+            cmd.arg("--github-app-public-key")
                 .arg(path)
                 .args(["--github-app-issuer", "12345"]);
-        } else {
-            cmd.arg("serve");
         }
-        cmd.args(extra).env_remove("AZUNIVERSE_ADMIN_URL");
+        cmd.args(extra);
         if let Some(host) = host {
             cmd.env("AZUNIVERSE_ADMIN_URL", host);
         }
+        cmd.args([
+            "--port",
+            "0",
+            "--admin-port",
+            "0",
+            "--shutdown-on-stdin-eof",
+            "--data-dir",
+        ])
+        .arg(dir);
+        Self::launch(cmd)
+    }
+    fn launch(mut cmd: Command) -> Self {
         let mut child = cmd
-            .args([
-                "--port",
-                "0",
-                "--admin-port",
-                "0",
-                "--shutdown-on-stdin-eof",
-                "--data-dir",
-            ])
-            .arg(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

@@ -16,7 +16,9 @@ The first output line reports `git` and `admin` URLs. Both bind to loopback
 by default. Probe `/health` on the admin listener, or use the empty
 unauthenticated `GET /readyz` on the data port for container startup. See
 [synthetic clients and endpoints](docs/clients.md) for credentials, scopes
-and clone paths. Stop with Ctrl+C, SIGTERM or, with `--shutdown-on-stdin-eof`,
+and clone paths. For fixed container commands, [configure `serve` via
+environment variables](docs/clients.md#environment-only-containers),
+including separate provider clone origins. Stop with Ctrl+C, SIGTERM or, with `--shutdown-on-stdin-eof`,
 by closing stdin. Without `--data-dir` (alias `--location`), including with
 `--in-memory`, Git uses a disposable directory removed on clean exit.
 For restart tests supply an empty dedicated directory and reuse it. Never

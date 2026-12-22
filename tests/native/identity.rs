@@ -96,6 +96,78 @@ impl Drop for Issuer {
 }
 
 #[test]
+fn env_only_signed_providers_and_local_explorer() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let ca = dir.path().join("ca.pem");
+    let issuer = Issuer::start(&ca);
+    let (_, key) = key_pair();
+    issuer.publish("a", &key);
+    let (public, app_key) = key_pair();
+    let path = dir.path().join("public.pem");
+    std::fs::write(&path, public).unwrap();
+    let store = dir.path().join("store");
+    let mut cmd = Server::command();
+    cmd.envs([
+        ("AZFORGE_BIND", "127.0.0.1"),
+        ("AZFORGE_PORT", "0"),
+        ("AZFORGE_ADMIN_PORT", "0"),
+        ("AZFORGE_IN_MEMORY", "false"),
+        ("AZFORGE_SHUTDOWN_ON_STDIN_EOF", "true"),
+        ("AZFORGE_TOKEN_TTL_SECONDS", "120"),
+        ("AZFORGE_PUBLIC_URL", "https://fallback.example.invalid"),
+        (
+            "AZFORGE_GITHUB_PUBLIC_URL",
+            "https://github.example.invalid",
+        ),
+        ("AZFORGE_AZURE_PUBLIC_URL", "https://azure.example.invalid"),
+        ("AZFORGE_GITHUB_APP_ISSUER", "12345"),
+        ("AZFORGE_AZURE_ISSUER", "synthetic"),
+        ("AZFORGE_AZURE_JWKS", issuer.url.as_str()),
+        (
+            "AZFORGE_AZURE_MEMBER",
+            "appid:writer:site:contribute,sub:reader:site:read",
+        ),
+        ("AZFORGE_AZURE_AUDIENCE", "one,two"),
+        ("GIT_CONFIG_COUNT", "invalid"),
+    ])
+    .env("AZFORGE_DATA_DIR", &store)
+    .env("AZFORGE_GITHUB_APP_PUBLIC_KEY", path)
+    .env("AZFORGE_AZURE_CA_FILE", ca);
+    let app = Server::launch(cmd);
+    assert!(store.join(".azforge-lock").is_file());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = signed_app(
+        &app_key,
+        "RS256",
+        &json!({"iss":"12345","iat":now,"exp":now+300}),
+    );
+    assert_eq!(app.issue(json!({})).status(), 401);
+    let grant: Value = app.issue_as(&jwt, json!({})).json().unwrap();
+    assert_eq!(
+        app.get("/repos/octo/docs", grant["token"].as_str().unwrap(), 200)["clone_url"],
+        "https://github.example.invalid/octo/docs.git"
+    );
+    let azure = signed(
+        &key,
+        json!({"alg":"RS256","kid":"a"}),
+        &json!({"iss":"synthetic","exp":now+300,"sub":"reader","aud":"two"}),
+    );
+    let repo = "/acme/site/_apis/git/repositories/docs?api-version=7.0";
+    app.get(repo, "azforge-reader", 401);
+    assert_eq!(
+        app.get(repo, &azure, 200)["remoteUrl"],
+        "https://azure.example.invalid/acme/site/_git/docs"
+    );
+    let repos = app.admin("/explorer/repos");
+    for entry in repos["repos"].as_array().unwrap() {
+        assert!(entry["cloneUrl"].as_str().unwrap().starts_with(&app.git));
+    }
+}
+
+#[test]
 fn azure_signed_grants_private_ca_and_rotation() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let ca = dir.path().join("root.pem");
