@@ -39,7 +39,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   archives:
-    needs: [metadata, checks]
+    needs: metadata
     strategy:
       fail-fast: false
       matrix:
@@ -48,20 +48,16 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
           - runner: windows-2025
             target: x86_64-pc-windows-msvc
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
-    env:
+    env: &archive-env
       VERSION: ${{ needs.metadata.outputs.version }}
       TARGET: ${{ matrix.target }}
-    steps:
+    steps: &archive-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -89,6 +85,9 @@ jobs:
           set -euo pipefail
           rustup target add "$TARGET"
           cargo build --release --locked --target "$TARGET"
+      - name: Test on Apple silicon before packaging
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --locked --all-features
       - name: Package and check native archive
         shell: bash
         run: |
@@ -105,6 +104,9 @@ jobs:
             bsdtar="$(cygpath -S)/tar.exe"
             "$bsdtar" -a -cf "dist/$name.zip" "${files[@]}"
             "$bsdtar" -tf "dist/$name.zip" | tr -d '\r' | grep -Fx "$binary"
+            mkdir extracted
+            "$bsdtar" -xf "dist/$name.zip" -C extracted
+            [[ "$(extracted/"$binary" --version)" == "azforge $VERSION" ]]
           else
             tar -czf "dist/$name.tar.gz" "${files[@]}"
             tar -tzf "dist/$name.tar.gz" | grep -Fx "$binary"
@@ -119,22 +121,53 @@ jobs:
             docker run --rm -v "$PWD/dist/azforge-$VERSION-$TARGET.tar.gz:/archive.tar.gz:ro" \
               -e VERSION "$base" sh -euc '
                 apt-get update -qq
-                apt-get install -y --no-install-recommends git
+                apt-get install -y --no-install-recommends git curl jq
                 mkdir /smoke && cd /smoke
                 tar -xzf /archive.tar.gz
                 test "$(./azforge --version)" = "azforge $VERSION"
-                ./azforge serve --port 0 --admin-port 0 --shutdown-on-stdin-eof </dev/null > ready.json
-                grep -q "\"git\":\"http://127.0.0.1:" ready.json
+                ./azforge serve --port 0 --admin-port 0 > ready.json &
+                server=$!
+                for i in $(seq 1 60); do
+                  grep -q "\"git\":\"http://127.0.0.1:" ready.json && break
+                  kill -0 "$server"
+                  sleep 1
+                done
+                base=$(jq -er .git ready.json)
+                token=$(curl -fsS -H "Authorization: Bearer azforge-app" -d "{}" \
+                  "$base/app/installations/42/access_tokens" | jq -er .token)
+                printf "Authorization: Bearer %s\n" "$token" | curl -fsS -H @- \
+                  "$base/repos/octo/docs/commits?sha=preview&since=2023-11-14T22:13:21Z" \
+                  | jq -e "length == 1 and .[0].commit.message == \"Preview\""
+                kill -TERM "$server"
+                wait "$server"
               '
           done
+          cd dist
+          sha256sum "azforge-$VERSION-$TARGET.tar.gz" > "$TARGET.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: native-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
+  # A queued Mac must not delay the Linux image or the Windows archive checks.
+  macos:
+    needs: metadata
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env: *archive-env
+    steps: *archive-steps
+
   bundle:
-    needs: [metadata, archives]
+    needs: [metadata, checks, archives, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -168,6 +201,8 @@ jobs:
           cp LICENSE-APACHE LICENSE-MIT dist/
           git archive --format=tar.gz --prefix="azforge-$VERSION/" -o "dist/azforge-$VERSION-src.tar.gz" HEAD
           cd dist
+          sha256sum --check *-unknown-linux-gnu.sha256
+          rm -- *-unknown-linux-gnu.sha256
           sha256sum * > SHA256SUMS
           sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -177,7 +212,7 @@ jobs:
           if-no-files-found: error
 
   image:
-    needs: [metadata, bundle]
+    needs: [metadata, archives]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -188,14 +223,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && 'release-preview' || 'release-bundle' }}
+          pattern: native-*-unknown-linux-gnu
+          merge-multiple: true
           path: dist
       - name: Stage verified native Linux binaries
         run: |
           set -euo pipefail
           cd dist
-          sha256sum --check SHA256SUMS
           for pair in amd64:x86_64 arm64:aarch64; do
+            sha256sum --check "${pair#*:}-unknown-linux-gnu.sha256"
             mkdir -p "linux/${pair%:*}"
             tar -xzf "azforge-$VERSION-${pair#*:}-unknown-linux-gnu.tar.gz" -C "linux/${pair%:*}" azforge
           done
@@ -255,7 +291,7 @@ jobs:
           python3 scripts/image-smoke.py azforge:smoke --engine docker --platform "linux/$ARCH" --version "$VERSION"
 
   publish:
-    needs: [metadata, smoke]
+    needs: [metadata, bundle, smoke]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:

@@ -2,11 +2,16 @@ mod api;
 mod app_jwt;
 mod auth;
 mod azure;
+mod bare;
 mod blob;
 mod browse;
 mod catalog;
+mod changes;
+mod config;
+mod directory;
 mod git;
 mod identity;
+mod import;
 mod objects;
 mod pages;
 mod transport;
@@ -21,13 +26,21 @@ use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, RwLock},
+};
 
 #[derive(Parser)]
 #[command(version)]
 enum Cli {
     /// Serve synthetic GitHub and Azure Repos fixtures
     Serve {
+        /// TOML repository list; replaces the four samples
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[command(flatten)]
+        import: config::Import,
         #[arg(long, default_value_t = 10070)]
         port: u16,
         #[arg(long, default_value_t = 10071)]
@@ -40,6 +53,9 @@ enum Cli {
         /// GitHub clone origin, overriding --public-url
         #[arg(long,value_parser=transport::public_origin)]
         github_public_url: Option<String>,
+        /// GitHub REST origin for pagination links, defaulting to the GitHub clone origin
+        #[arg(long,value_parser=transport::public_origin)]
+        github_api_public_url: Option<String>,
         /// Azure Repos clone origin, overriding --public-url
         #[arg(long,value_parser=transport::public_origin)]
         azure_public_url: Option<String>,
@@ -76,7 +92,11 @@ fn cli() -> Cli {
                 continue;
             }
             let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
-                || key.starts_with("AZFORGE_GITHUB_APP_");
+                || key.starts_with("AZFORGE_GITHUB_APP_")
+                || matches!(
+                    key.as_ref(),
+                    "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER" | "AZFORGE_BARE"
+                );
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
             {
@@ -135,20 +155,28 @@ fn env_name(long: &str) -> String {
 struct Forge {
     stop: Shutdown,
     identity: Option<identity::Identity>,
-    app_key: Option<app_jwt::AppKey>,
+    app_keys: app_jwt::Keys,
     clock: Arc<dyn azuniverse_clock::Clock>,
     ttl: u32,
     git: String,
     github_public_url: String,
+    github_api_public_url: String,
     azure_public_url: String,
     repos: catalog::Catalog,
-    tokens: Mutex<auth::Tokens>,
+    tokens: Arc<RwLock<auth::Tokens>>,
+    token_writer: Arc<Mutex<()>>,
+    token_file: Option<PathBuf>,
 }
 type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
     let azure = azure::route(req.uri().path());
+    let git = ["/info/refs", "/git-upload-pack", "/git-receive-pack"]
+        .iter()
+        .any(|s| req.uri().path().ends_with(s))
+        && !req.uri().path().starts_with("/repos/")
+        && !req.uri().path().contains("/_apis/");
     let status = match api::handle(&app, req).await {
         Ok(r) => return r,
         Err(s) => s,
@@ -159,7 +187,20 @@ async fn data(State(app): State<Shared>, req: Request) -> Response {
     } else {
         json!({"message":message,"status":status.as_str()})
     };
-    let mut response = (status, Json(body)).into_response();
+    let mut response = if git {
+        let reason = match (azure, status) {
+            (true, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+                "TF401019: The Git repository does not exist or you do not have permissions for the operation you are attempting."
+            }
+            (false, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => "Repository not found.",
+            (true, StatusCode::UNAUTHORIZED) => "Azure Repos: Authentication failed.",
+            (false, StatusCode::UNAUTHORIZED) => "GitHub: Invalid username or token.",
+            _ => message,
+        };
+        (status, format!("{reason}\n")).into_response()
+    } else {
+        (status, Json(body)).into_response()
+    };
     if status == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
             "www-authenticate",
@@ -220,7 +261,24 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
         .await;
 }
 
-fn main() -> io::Result<()> {
+// Read before the workers start: from a worker pinned to one core this is 1.
+static CPUS: std::sync::LazyLock<usize> =
+    std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Azforge could not start: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
+    std::sync::LazyLock::force(&CPUS);
+    #[cfg(target_os = "linux")]
+    std::sync::LazyLock::force(&git::CORES);
     let cli = cli();
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.
@@ -242,25 +300,63 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         bind,
         public_url,
         github_public_url,
+        github_api_public_url,
         azure_public_url,
         shutdown_on_stdin_eof,
         token_ttl_seconds,
         github_app_public_key,
         github_app_issuer,
-        azure,
+        mut azure,
+        config,
+        import,
+        data_dir,
         ..
     } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
-        (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
+        (Some(path), Some(issuer)) => Some(
+            app_jwt::AppKey::load(&path, issuer)
+                .await
+                .map_err(|e| io::Error::other(format!("GitHub App public key: {e}")))?,
+        ),
         (None, None) => None,
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
-    let identity = azure.load(clock.clone()).await?;
-    tokio::fs::create_dir_all(&root).await?;
-    let repos = git::seed(&root).await?;
-    let listener = TcpListener::bind((bind, port)).await?;
-    let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
+    let store = root.clone();
+    let definitions =
+        azuniverse_runtime::exec::spawn_blocking(move || import.load(config.as_deref(), &store))
+            .await
+            .map_err(io::Error::other)??;
+    let catalog = catalog::Catalog::index(&definitions)?;
+    let app_keys = app_jwt::keys(&definitions, app_key).await?;
+    azure.resolve(&catalog.directory)?;
+    let identity = azure
+        .load(clock.clone())
+        .await
+        .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
+    #[cfg(windows)]
+    git::require_supported().await?;
+    let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(store_error)?;
+    let repos = git::seed(&root, definitions, catalog)
+        .await
+        .map_err(store_error)?;
+    let token_file = data_dir.map(|dir| dir.join(".azforge-grants"));
+    let tokens = auth::load(
+        token_file.as_deref(),
+        &repos.directory,
+        &app_keys,
+        time::OffsetDateTime::from(azuniverse_clock::Clock::now(clock.as_ref())).unix_timestamp(),
+    )
+    .await?;
+    let listener = TcpListener::bind((bind, port))
+        .await
+        .map_err(|e| io::Error::other(format!("cannot listen on {bind}:{port}: {e}")))?;
+    let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port))
+        .await
+        .map_err(|e| io::Error::other(format!("cannot listen on admin port {admin_port}: {e}")))?;
     let port = listener.local_addr()?.port();
     let git = format!(
         "http://{}:{port}",
@@ -275,15 +371,19 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     let stop = Shutdown::new();
     let app = Arc::new(Forge {
         stop: stop.clone(),
-        app_key,
+        app_keys,
         clock,
         identity,
         ttl: token_ttl_seconds,
         git: git.clone(),
+        github_api_public_url: github_api_public_url
+            .unwrap_or_else(|| github_public_url.as_ref().unwrap_or(&fallback).clone()),
         github_public_url: github_public_url.unwrap_or_else(|| fallback.clone()),
         azure_public_url: azure_public_url.unwrap_or(fallback),
         repos,
-        tokens: Mutex::default(),
+        tokens: Arc::new(RwLock::new(tokens)),
+        token_writer: Default::default(),
+        token_file,
     });
     let health = axum::routing::get(|| async { Json(json!({"status":"ok"})) });
     let admin_router = Router::new()
@@ -301,8 +401,12 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         .with_state(app.clone());
     let service = Router::new().fallback(data).with_state(app.clone());
     println!("{}", json!({"admin":admin,"git":git}));
+    for repo in app.repos.rows() {
+        repo.index_paths();
+    }
     tokio::try_join!(
         shutdown_on_signal(stop.clone(), shutdown_on_stdin_eof),
+        auth::reap(&app, stop.clone()),
         async {
             announce(stop.clone(), admin, git, port).await;
             Ok(())
@@ -310,6 +414,9 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         transport::serve(listener, service, stop.clone()),
         transport::serve(admin_listener, admin_router, stop.clone())
     )?;
+    for repo in app.repos.rows() {
+        repo.stop_background();
+    }
     for repo in app.repos.rows() {
         repo.drain_push().await;
     }

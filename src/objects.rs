@@ -1,8 +1,15 @@
 use crate::git::Repo;
 use axum::http::StatusCode as S;
 use azuniverse_runtime::exec;
+use gix::refs::{file::loose::Reference, packed::Buffer};
 use gix::{ObjectId, Repository, object::Kind};
 use serde_json::{Value, json};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 fn missing<T>(_: T) -> S {
     S::NOT_FOUND
@@ -85,35 +92,267 @@ fn id(hex: &str) -> Result<ObjectId, S> {
     ObjectId::from_hex(hex.as_bytes()).map_err(missing)
 }
 
-// Git publishes packed-refs before pruning loose files. A removed directory
-// entry can disappear silently, or the walk can hit ENOENT after listing it.
-// Discard the whole result on either transition, including any cursor hash.
-fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
-    let packed = || db.refs.cached_packed_buffer();
-    let mut before = packed()?;
-    for _ in 0..4 {
-        let page = scan();
-        let after = packed()?;
-        let changed = match (&before, &after) {
-            (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
-            (None, None) => false,
-            _ => true,
+// What we remember about packed-refs instead of holding it open. On network
+// drives Git can't replace a file that anyone has open.
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp([u64; 5]);
+
+impl Stamp {
+    #[cfg(windows)]
+    fn of(path: &Path) -> io::Result<Self> {
+        let file = winapi_util::file::information(winapi_util::Handle::from_path(path)?)?;
+        Ok(Self([
+            file.volume_serial_number(),
+            file.file_index(),
+            file.file_size(),
+            file.last_write_time().unwrap_or_default(),
+            0,
+        ]))
+    }
+
+    #[cfg(unix)]
+    fn of(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = path.metadata()?;
+        let nanos = |secs: i64, part: i64| {
+            secs.wrapping_mul(1_000_000_000)
+                .wrapping_add(part)
+                .cast_unsigned()
         };
-        match page {
-            Err(e)
-                if after.is_some()
-                    && e.downcast_any_ref::<std::io::Error>()
-                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                db.refs.force_refresh_packed_buffer()?;
-                before = packed()?;
+        Ok(Self([
+            file.dev(),
+            file.ino(),
+            file.size(),
+            nanos(file.mtime(), file.mtime_nsec()),
+            nanos(file.ctime(), file.ctime_nsec()),
+        ]))
+    }
+}
+
+struct Packed {
+    stamp: Stamp,
+    seen: Instant,
+    settled: bool,
+    buffer: Arc<Buffer>,
+}
+
+#[derive(Default)]
+pub(crate) struct PackedRefs(Mutex<Option<Packed>>);
+
+// FAT keeps modification times to two seconds, the coarsest we expect.
+const TICK: Duration = Duration::from_secs(2);
+
+fn changed() -> gix::Error {
+    gix::Error::from_error(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "reference changed during lookup",
+    ))
+}
+
+impl PackedRefs {
+    // File IDs can be reused, and some drives don't have stable ones, so two
+    // files written within one timestamp tick can share a stamp. Read the file
+    // each time until its stamp has outlived a tick; any later file then differs.
+    fn current(&self, db: &Repository) -> gix::Result<Option<Arc<Buffer>>> {
+        let stamp = match Stamp::of(&db.refs.packed_refs_path()) {
+            Ok(stamp) => stamp,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(gix::Error::from_error(e)),
+        };
+        let seen = match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(p) if p.stamp == stamp && p.settled => return Ok(Some(p.buffer.clone())),
+            Some(p) if p.stamp == stamp => p.seen,
+            _ => Instant::now(),
+        };
+        let settled = seen.elapsed() > TICK;
+        // gix copies the file on Windows and maps larger ones elsewhere.
+        let buffer = Arc::new(db.refs.open_packed_buffer()?.ok_or_else(changed)?);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Packed {
+            stamp,
+            seen,
+            settled,
+            buffer: buffer.clone(),
+        });
+        Ok(Some(buffer))
+    }
+}
+
+fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
+    for pause in [1, 10, 50, 0] {
+        let error = match read() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match error.downcast_any_ref::<io::Error>().map(io::Error::kind) {
+            Some(io::ErrorKind::NotFound | io::ErrorKind::Interrupted) => {}
+            // Windows won't open a deleted file until its last reader is done.
+            // Without a pause every attempt can land in that same moment.
+            Some(io::ErrorKind::PermissionDenied) if cfg!(windows) => {
+                std::thread::sleep(Duration::from_millis(pause));
             }
-            Ok(_) if changed => before = after,
-            result => return result.map_err(ReadError::Git),
+            _ => return Err(error.into()),
         }
     }
-    eprintln!("Git reference snapshot unstable during maintenance");
+    eprintln!("Git references kept changing during a read");
     Err(S::SERVICE_UNAVAILABLE.into())
+}
+
+// Git publishes packed-refs before pruning loose files, so a loose value is
+// current and packed-refs opened after a loose miss is at least as new.
+fn exact_ref(
+    db: &Repository,
+    exact: &str,
+    packed: &PackedRefs,
+    canonicalize: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> gix::Result<Option<ObjectId>> {
+    #[cfg(windows)]
+    if exact.contains(['<', '>', '|', '"'])
+        || exact.split('/').any(|part| {
+            gix::validate::path::component_is_windows_device(part.into())
+                || part.encode_utf16().count() > 255
+        })
+    {
+        return packed_ref(db, packed, exact);
+    }
+    let path = db.git_dir().join(exact);
+    match std::fs::read(&path) {
+        Ok(content) => {
+            let stored = canonicalize(&path).map_err(gix::Error::from_error)?;
+            if stored.ends_with(exact) {
+                let name = exact.try_into().map_err(gix::Error::from_error)?;
+                let found = Reference::try_from_path(name, &content, db.object_hash())?;
+                return Ok(found.target.try_id().map(ToOwned::to_owned));
+            }
+            // Filesystems can open a ref under another spelling (case, Unicode
+            // form, a trailing dot). That ref isn't ours, but any other path is
+            // a file Git replaced: Windows moves those under $Extend\$Deleted.
+            let root = db
+                .git_dir()
+                .canonicalize()
+                .map_err(gix::Error::from_error)?;
+            let other = stored.strip_prefix(root).map_err(|_| changed())?;
+            let other = other.to_string_lossy().replace('\\', "/");
+            if !other.starts_with("refs/")
+                || <&gix::refs::FullNameRef>::try_from(other.as_str()).is_err()
+            {
+                return Err(changed());
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::IsADirectory
+                    | io::ErrorKind::InvalidFilename
+            ) || cfg!(windows)
+                && (matches!(e.raw_os_error(), Some(87 | 123 | 206)) || path.is_dir()) => {}
+        Err(e) => return Err(gix::Error::from_error(e)),
+    }
+    packed_ref(db, packed, exact)
+}
+
+// Packed names need not be representable as files on this machine.
+fn packed_ref(db: &Repository, packed: &PackedRefs, exact: &str) -> gix::Result<Option<ObjectId>> {
+    let Some(packed) = packed.current(db)? else {
+        return Ok(None);
+    };
+    Ok(packed
+        .try_find(exact)?
+        .filter(|r| r.name.as_bstr() == exact)
+        .map(|r| r.target()))
+}
+
+#[cfg(windows)]
+#[test]
+fn a_ref_awaiting_deletion_is_not_reported_as_unstable() {
+    let start = Instant::now();
+    let result = retry(|| {
+        if start.elapsed() < Duration::from_millis(5) {
+            return Err(gix::Error::from_error(io::Error::from_raw_os_error(5)));
+        }
+        Ok(())
+    });
+    assert!(result.is_ok());
+}
+
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn superseded_loose_path_retries_instead_of_returning_an_older_pack() {
+    use std::{cell::Cell, fs};
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let root = temp.path();
+    let db = gix::init_bare(root).unwrap();
+    let name = "refs/heads/main";
+    let old = "1".repeat(40);
+    let current = "2".repeat(40);
+    let next = "3".repeat(40);
+    fs::write(root.join("packed-refs"), format!("{old} {name}\n")).unwrap();
+    fs::write(root.join(name), format!("{current}\n")).unwrap();
+    let cache = PackedRefs::default();
+    let first = Cell::new(true);
+    let result = retry(|| {
+        exact_ref(&db, name, &cache, |path| {
+            if first.replace(false) {
+                let removed = root.join("$Deleted");
+                fs::rename(path, &removed)?;
+                fs::write(path, format!("{next}\n"))?;
+                removed.canonicalize()
+            } else {
+                path.canonicalize()
+            }
+        })
+    });
+    assert_eq!(result.ok().flatten().unwrap().to_string(), next);
+    let unstable = retry(|| exact_ref(&db, name, &cache, |_| root.join("$Deleted").canonicalize()));
+    assert!(matches!(
+        unstable,
+        Err(ReadError::Request(S::SERVICE_UNAVAILABLE))
+    ));
+}
+
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn packed_refs_are_reread_until_their_stamp_can_be_trusted() {
+    use std::fs;
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let db = gix::init_bare(temp.path()).unwrap();
+    let name = "refs/heads/main";
+    let path = temp.path().join("packed-refs");
+    let write = |path: &Path, digit: &str, time: Option<std::time::SystemTime>| {
+        fs::write(path, format!("{} {name}\n", digit.repeat(40))).unwrap();
+        if let Some(time) = time {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+    };
+    let cache = PackedRefs::default();
+    let read = || {
+        let id = packed_ref(&db, &cache, name).unwrap().unwrap();
+        id.to_string()[..1].to_owned()
+    };
+    write(&path, "1", None);
+    let time = path.metadata().unwrap().modified().ok();
+    assert_eq!(read(), "1");
+    // The same file ID, size and time: how two different files look on a drive
+    // that reuses IDs and has coarse timestamps.
+    write(&path, "2", time);
+    assert_eq!(read(), "2");
+    // An unchanged file ends up cached.
+    let start = Instant::now();
+    loop {
+        let first = cache.current(&db).unwrap().unwrap();
+        if Arc::ptr_eq(&first, &cache.current(&db).unwrap().unwrap()) {
+            break;
+        }
+        assert!(start.elapsed() < TICK * 10);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A replacement is noticed even with the same size and time.
+    let next = temp.path().join("packed-refs.new");
+    write(&next, "3", time);
+    fs::rename(&next, &path).unwrap();
+    assert_eq!(read(), "3");
 }
 
 pub async fn resolve(
@@ -122,6 +361,7 @@ pub async fn resolve(
     namespace: Option<&'static str>,
 ) -> Result<String, S> {
     let name = name.to_owned();
+    let cache = repo.packed_refs.clone();
     repo.read(move |db| {
         let oid = if namespace.is_none() && crate::browse::is_sha(&name) {
             id(&name)?
@@ -129,7 +369,7 @@ pub async fn resolve(
             if name.contains(['\\', '\0']) {
                 return Err(S::NOT_FOUND.into());
             }
-            ref_snapshot(db, || {
+            retry(|| {
                 for k in ["heads", "tags"]
                     .into_iter()
                     .filter(|k| namespace.is_none_or(|ns| ns == *k))
@@ -138,11 +378,8 @@ pub async fn resolve(
                     if <&gix::refs::FullNameRef>::try_from(exact.as_str()).is_err() {
                         continue;
                     }
-                    if let Some(r) = db.try_find_reference(exact.as_str())?
-                        && r.name().as_bstr() == exact.as_str()
-                        && let Some(id) = r.try_id()
-                    {
-                        return Ok(Some(id.detach()));
+                    if let Some(id) = exact_ref(db, &exact, &cache, Path::canonicalize)? {
+                        return Ok(Some(id));
                     }
                 }
                 Ok(None)
@@ -169,6 +406,7 @@ pub struct RefPage {
     pub rows: Vec<(String, String)>,
     pub snapshot: String,
     pub more: bool,
+    pub total: usize,
 }
 
 pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Result<RefPage, S> {
@@ -176,18 +414,25 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     use ring::digest::{Context, SHA256};
     let prefix = format!("refs/{prefix}");
     let id = repo.id.clone();
+    let cache = repo.packed_refs.clone();
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
         let _guard = &guard;
-        ref_snapshot(db, || {
+        retry(|| {
+            use gix::prelude::ReferenceExt;
+            let before = cache.current(db)?;
+            let packed = before.as_deref();
             let mut rows = Vec::new();
             let mut index = 0;
             let mut hash = Context::new(&SHA256);
             hash.update(id.as_bytes());
             hash.update(prefix.as_bytes());
-            let platform = db.references()?;
-            for row in platform.all()? {
-                let mut row = row?;
+            for row in db
+                .refs
+                .iter_packed(packed)
+                .map_err(gix::Error::from_error)?
+            {
+                let mut row = row?.attach(db);
                 let name = row.name().as_bstr().to_string();
                 let tag = name.starts_with("refs/tags/");
                 if !name.starts_with(&prefix) || !(tag || name.starts_with("refs/heads/")) {
@@ -195,49 +440,58 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
                 }
                 let oid = match row.try_id() {
                     Some(id) => id.detach(),
-                    None => row.peel_to_id()?.detach(),
+                    None => row.peel_to_id_packed(packed)?.detach(),
                 };
                 hash.update(name.as_bytes());
                 hash.update(oid.as_slice());
                 if index >= start && rows.len() < take {
-                    let sha = if tag { row.peel_to_id()?.detach() } else { oid };
+                    let sha = if tag {
+                        row.peel_to_id_packed(packed)?.detach()
+                    } else {
+                        oid
+                    };
                     rows.push((name, sha.to_string()));
                 }
                 index += 1;
+            }
+            // Loose files may have been packed and pruned during the walk.
+            // Discard the page, including its cursor hash.
+            let after = cache.current(db)?;
+            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+            {
+                return Err(changed());
             }
             Ok(RefPage {
                 rows,
                 snapshot: URL_SAFE_NO_PAD.encode(hash.finish().as_ref()),
                 more: index > start.saturating_add(take),
+                total: index,
             })
         })
     })
     .await
 }
 
-pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> Result<String, S> {
+pub async fn entry(repo: &Repo, sha: &str, path: &str) -> Result<(String, &'static str), S> {
     let oid = id(sha)?;
     let path = path.to_owned();
     repo.read(move |db| {
         let tree = db.find_object(oid)?.peel_to_tree()?;
         let entry = tree.lookup_entry_by_path(&path)?.ok_or(S::NOT_FOUND)?;
         let mode = entry.mode();
-        if mode.is_commit() || (kind == "tree") != mode.is_tree() {
-            return Err(S::UNSUPPORTED_MEDIA_TYPE.into());
-        }
-        Ok(entry.id().to_string())
+        Ok((
+            entry.id().to_string(),
+            if mode.is_commit() {
+                "commit"
+            } else if mode.is_tree() {
+                "tree"
+            } else {
+                "blob"
+            },
+        ))
     })
     .await
-}
-
-pub async fn commit(repo: &Repo, sha: &str) -> Result<Value, S> {
-    let oid = id(sha)?;
-    repo.read(move |db|{
-        let commit=db.find_object(oid)?.peel_to_commit()?;
-        let message=commit.message_raw()?;
-        let tree=commit.tree_id()?;
-        Ok(json!({"sha":oid.to_string(),"commit":{"message":message.to_string().trim_end(),"tree":{"sha":tree.to_string()}}}))
-    }).await
 }
 
 pub async fn tree(
@@ -247,31 +501,36 @@ pub async fn tree(
     recursive: bool,
     skip: usize,
     take: usize,
-) -> Result<(Vec<Value>, bool), S> {
+) -> Result<(Vec<Value>, usize), S> {
     let oid = id(root)?;
     let path = path.to_owned();
     repo.read(move |db|{
-        let mut skip=skip;
+        let mut total=0;
         let mut items=Vec::new();
-        let mut pending=vec![(String::new(),oid)];
-        while let Some((prefix,oid))=pending.pop() {
+        let mut pending=vec![(String::new(),oid,false)];
+        while let Some((prefix,oid,parent_lossy))=pending.pop() {
             let tree=db.try_find_object(oid)?.ok_or(ReadError::ObjectMissing)?.peel_to_tree()?;
             let mut children=Vec::new();
             for entry in tree.iter(){
-                if items.len()==take{return Ok((items,true));}
                 let entry=entry?;
+                total+=1;
+                if !recursive && (total<=skip || items.len()==take){continue;}
                 let mode=entry.mode();
-                if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE.into())}
-                let name=format!("{prefix}{}",entry.filename());
+                let filename=String::from_utf8_lossy(entry.filename());
+                let lossy=parent_lossy || matches!(filename,std::borrow::Cow::Owned(_));
+                let name=format!("{prefix}{filename}");
                 let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
                 let dir=mode.is_tree();
-                if recursive && dir {children.push((format!("{name}/"),entry.object_id()));}
-                if skip>0{skip-=1;continue;}
+                if recursive && dir {children.push((format!("{name}/"),entry.object_id(),lossy));}
+                if total<=skip || items.len()==take{continue;}
+                let (kind,object)=if dir {("dir","tree")}else if mode.is_commit(){("submodule","commit")}else{("file","blob")};
                 let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
-                items.push(json!({"path":full,"name":name,"kind":if dir{"dir"}else{"file"},"type":if dir{"tree"}else{"blob"},"mode":mode,"sha":entry.id().to_string()}));
+                let mut item=json!({"path":full,"name":name,"kind":kind,"type":object,"mode":mode,"sha":entry.id().to_string()});
+                if lossy{item["lossy"]=true.into();}
+                items.push(item);
             }
             pending.extend(children.into_iter().rev());
         }
-        Ok((items,false))
+        Ok((items,total))
     }).await
 }

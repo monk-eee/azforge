@@ -11,7 +11,7 @@ fn token_scheme_only_authorizes_installation_grants() {
     let read = app.token(json!({"repositories":["docs"]}));
     for (path, token, status) in [
         ("/repos/octo/docs", read.as_str(), 200),
-        ("/repos/octo/other", &read, 403),
+        ("/repos/octo/other", &read, 404),
         ("/repos/octo/docs/installation", "azforge-app", 401),
         (
             "/acme/_apis/projects?api-version=7.0",
@@ -30,6 +30,45 @@ fn token_scheme_only_authorizes_installation_grants() {
 }
 
 #[test]
+fn more_than_1024_unexpired_grants_remain_usable() {
+    let mut cmd = Server::command();
+    cmd.args([
+        "--port",
+        "0",
+        "--admin-port",
+        "0",
+        "--shutdown-on-stdin-eof",
+        "--in-memory",
+    ]);
+    let app = Server::launch(cmd);
+    let first = app.token(json!({}));
+    for _ in 0..1023 {
+        app.token(json!({}));
+    }
+    let latest = app.token(json!({}));
+    for token in [&first, &latest] {
+        app.get("/repos/octo/docs", token, 200);
+    }
+}
+
+#[test]
+fn inactive_grants_expire_from_storage_without_another_mutation() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::with_args(dir.path(), None, None, &["--token-ttl-seconds", "1"]);
+    let token = app.token(json!({}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let store = dir.path().join(".azforge-grants");
+    while std::fs::read_to_string(&store).unwrap() != "{}" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expired grant still on disk"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    app.get("/repos/octo/docs", &token, 401);
+}
+
+#[test]
 fn optional_grant_request_body_and_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);
@@ -43,11 +82,22 @@ fn optional_grant_request_body_and_expiry() {
             .unwrap();
         assert_eq!(res.status(), 201);
         let grant: Value = res.json().unwrap();
-        assert_eq!(grant["permissions"]["contents"], "read");
+        assert_eq!(grant["permissions"]["contents"], "write");
+        assert_eq!(grant["permissions"]["metadata"], "read");
         let timestamp = grant["expires_at"].as_str().unwrap();
         assert!(timestamp.ends_with('Z') && !timestamp.contains('.'));
     }
     assert_eq!(app.issue(json!({"repositories":null})).status(), 422);
+    let name = "a".repeat(100);
+    assert_eq!(
+        app.issue(json!({"repositories":vec![&name;500]})).status(),
+        403
+    );
+    for count in [501, 800] {
+        let res = app.issue(json!({"repositories":vec![&name;count]}));
+        assert_eq!(res.status(), 422);
+        assert!(res.text().unwrap().contains("500"));
+    }
 }
 
 #[test]
@@ -311,7 +361,7 @@ fn interrupted_packs_release_disk_without_restart() {
             .sum()
     }
     let before = disk(&repo.join("objects"));
-    for _ in 0..100 {
+    for attempt in 1..=100 {
         let mut peer = stalled(
             &app.git,
             &format!(
@@ -326,10 +376,14 @@ fn interrupted_packs_release_disk_without_restart() {
             std::thread::sleep(Duration::from_millis(5));
         }
         peer.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = Vec::new();
-        peer.read_to_end(&mut response).unwrap();
+        // A disconnected writer need not read an HTTP error. Wait for the
+        // actual disk cleanup before starting another interrupted upload.
+        drop(peer);
         while quarantine(&repo).is_some() {
-            assert!(std::time::Instant::now() < deadline);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "upload {attempt} left a quarantine"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -565,6 +619,8 @@ fn restart_cleans_real_abandoned_receive_pack_quarantine() {
         .unwrap();
     let mut input = git.stdin.take().unwrap();
     write!(input, "{:04x}{line}0000", line.len() + 4).unwrap();
+    // Let receive-pack read the pack header, then stall on the first object.
+    input.write_all(b"PACK\0\0\0\x02\0\0\0\x01").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let abandoned = loop {
         if let Some(dir) = quarantine(&repo) {
@@ -776,6 +832,75 @@ fn import(dir: &Path, branches: bool, count: usize, base: &str) {
 }
 
 #[test]
+fn pruning_loose_ref_after_same_timestamp_pack_never_rewinds_a_read() {
+    use std::fs;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let packed = bare.join("packed-refs");
+    let loose = bare.join("refs/heads/main");
+    let get = |path: &str| app.get(&format!("/repos/octo/docs/{path}"), &token, 200);
+    git(&bare, "", &["pack-refs", "--all"], true);
+    let old_time = packed.metadata().unwrap().modified().unwrap();
+    let old = get("commits/main")["sha"].as_str().unwrap().to_owned();
+    let new = get("commits/preview")["sha"].as_str().unwrap().to_owned();
+    assert_ne!(old, new);
+    fs::write(&loose, format!("{new}\n")).unwrap();
+    assert_eq!(get("branches")[0]["commit"]["sha"], new);
+    assert_eq!(get("commits/main")["sha"], new);
+    // Pack the newer value while keeping the directory entry. Simulate a
+    // filesystem on which both publications have the same timestamp.
+    git(&bare, "", &["pack-refs", "--all", "--no-prune"], true);
+    fs::File::options()
+        .write(true)
+        .open(&packed)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::remove_file(&loose).unwrap();
+    let exact = get("commits/main");
+    let listed = get("branches");
+    assert_eq!(
+        (&exact["sha"], &listed[0]["commit"]["sha"]),
+        (&json!(new), &json!(new))
+    );
+}
+
+// Some drives can't replace a file that anyone has open. std::fs::rename can
+// fall back to a POSIX rename that hides this on NTFS. On Windows, tempfile's
+// persist is a plain MoveFileExW, so it can't.
+#[test]
+fn packed_refs_can_be_replaced_after_a_read() {
+    use std::fs;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let packed = bare.join("packed-refs");
+    let main = git(&bare, "", &["rev-parse", "main"], true);
+    // Large enough that gix maps the file on some platforms.
+    let mut refs = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+    for i in 0..1000 {
+        refs.push_str(&format!("{main} refs/heads/packed-{i:04}\n"));
+    }
+    fs::write(&packed, &refs).unwrap();
+    for path in ["git/ref/heads/packed-0007", "branches"] {
+        app.get(&format!("/repos/octo/docs/{path}"), &token, 200);
+        let mut next = tempfile::NamedTempFile::new_in(&bare).unwrap();
+        std::io::Write::write_all(&mut next, refs.as_bytes()).unwrap();
+        let mut next = next.into_temp_path();
+        // A virus scanner may hold the file briefly; the server must not.
+        let start = std::time::Instant::now();
+        while let Err(e) = next.persist(&packed) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{path}: {e}");
+            next = e.path;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
 fn reads_during_external_maintenance() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir_in(".").unwrap();
@@ -889,6 +1014,16 @@ fn clone_large_negotiation_with_small_post_buffer() {
     drop(Server::start(&store, None));
     // Seed many distinct tips offline rather than timing a 1,500-ref push.
     import(&store.join("az-site"), true, 1500, "refs/heads/main");
+    let bare = store.join("az-site");
+    git(
+        &bare,
+        "",
+        &["--git-dir=.", "tag", "-a", "preview", "main", "-m", "fern"],
+        true,
+    );
+    let tip = |name: &str| git(&bare, "", &["--git-dir=.", "rev-parse", name], true);
+    let main_sha = tip("refs/heads/main");
+    let preview_sha = tip("refs/heads/preview");
     git(
         &store.join("az-site"),
         "",
@@ -920,6 +1055,33 @@ fn clone_large_negotiation_with_small_post_buffer() {
     let cursor = refs["nextCursor"].as_str().unwrap();
     let more = app.admin(&format!("/explorer/repos/az-site/refs?cursor={cursor}"));
     assert_ne!(refs["branches"][0], more["branches"][0]);
+    assert!(
+        refs["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["name"] != "preview")
+    );
+    assert_eq!(
+        app.admin("/explorer/repos/az-site/refs?branch=preview"),
+        json!({"branches":[{"name":"preview","sha":preview_sha}],"tags":[]})
+    );
+    assert_eq!(
+        app.admin("/explorer/repos/az-site/refs?tag=preview"),
+        json!({"branches":[],"tags":[{"name":"preview","sha":main_sha}]})
+    );
+    assert_eq!(
+        app.admin("/explorer/repos/az-site/refs?tag=main"),
+        json!({"branches":[],"tags":[]})
+    );
+    for query in ["branch=main&tag=preview", "branch=main&cursor=stale"] {
+        let response = app
+            .http
+            .get(format!("{}/explorer/repos/az-site/refs?{query}", app.admin))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
     let main = app.get(
         "/acme/site/_apis/git/repositories/docs/items?api-version=7.1&path=README.md&$format=json",
         "azforge-reader",
@@ -979,7 +1141,11 @@ fn follows_links_and_reassembles_utf8_pages_from_one_commit() {
         .send()
         .unwrap();
     let link = first.headers()["link"].to_str().unwrap();
+    assert!(link.contains("rel=\"last\""));
     let url = link
+        .split(", ")
+        .next()
+        .unwrap()
         .strip_prefix('<')
         .unwrap()
         .strip_suffix(">; rel=\"next\"")

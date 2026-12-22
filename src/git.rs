@@ -28,11 +28,13 @@ pub struct Repo {
     dir: PathBuf,
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     pub(crate) ref_files: Arc<RwLock<()>>,
+    pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
     uploads: Arc<RwLock<()>>,
     abandoned: Arc<std::sync::atomic::AtomicBool>,
+    indexing: Arc<tokio::sync::Mutex<()>>,
     background_stop: azuniverse_runtime::Shutdown,
     pub(crate) history: Arc<crate::browse::History>,
 }
@@ -83,32 +85,62 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     }
     let file = fs::File::open(path)?;
     file.try_lock()?;
+    crate::import::recover(root)?;
     Ok(file)
 }
 
-pub async fn seed(root: &Path) -> io::Result<crate::catalog::Catalog> {
-    use futures_util::{StreamExt, TryStreamExt};
-    let definitions = crate::catalog::samples();
-    let catalog = crate::catalog::Catalog::index(&definitions)?;
+// Share the cores between imports that run together. One thread each is as
+// fast as one per core each when every core has an import, and Git's memory
+// grows with its threads.
+fn import_threads(cores: usize, imports: usize) -> usize {
+    cores.div_ceil(imports.clamp(1, cores))
+}
+
+pub async fn seed(
+    root: &Path,
+    definitions: Vec<crate::catalog::Definition>,
+    catalog: crate::catalog::Catalog,
+) -> io::Result<crate::catalog::Catalog> {
+    use futures_util::StreamExt;
     let path = root.to_owned();
     let store_lock = Arc::new(
         exec::spawn_blocking(move || lock_store(&path))
             .await
             .map_err(io::Error::other)??,
     );
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let rows = futures_util::stream::iter(definitions)
-        .map(|definition| open(root, definition, store_lock.clone()))
-        .buffered(workers)
-        .try_collect()
-        .await?;
-    Ok(catalog.attach(rows))
+    let imports = definitions
+        .iter()
+        .filter(|d| matches!(d.source, Some(crate::import::Source::Bare(_))))
+        .count();
+    let threads = import_threads(*crate::CPUS, imports);
+    // Finish independent imports even when another repository cannot publish.
+    let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
+        .map(|(index, definition)| {
+            let lock = store_lock.clone();
+            async move {
+                let route = definition.route.clone();
+                let result = open(root, definition, lock, threads)
+                    .await
+                    .map_err(|e| io::Error::other(format!("repository {route}: {e}")));
+                (index, result)
+            }
+        })
+        .buffer_unordered((*crate::CPUS).max(2))
+        .collect::<Vec<_>>()
+        .await;
+    rows.sort_unstable_by_key(|(index, _)| *index);
+    Ok(catalog.attach(
+        rows.into_iter()
+            .map(|(_, row)| row)
+            .collect::<io::Result<_>>()?,
+    ))
 }
 
 async fn open(
     root: &Path,
-    definition: crate::catalog::Definition,
+    mut definition: crate::catalog::Definition,
     store_lock: Arc<std::fs::File>,
+    threads: usize,
 ) -> io::Result<Repo> {
     let id = &definition.id;
     let dir = root.join(id);
@@ -119,16 +151,61 @@ async fn open(
         })
         .await
         .map_err(io::Error::other)??;
+        fs::write(staging.path().join("azforge-pending"), b"import-1").await?;
         run(
             staging.path(),
-            &["init", "--bare", "--initial-branch=main", "--template="],
+            &[
+                "init",
+                "--bare",
+                &format!("--initial-branch={}", definition.default_branch),
+                "--template=",
+            ],
             &[],
         )
         .await?;
-        run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
+        if definition.sample {
+            run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
+        }
+        if let Some(crate::import::Source::Folder(path)) = &definition.source {
+            let (mut git, mut input, output) = spawn(
+                staging.path(),
+                &[
+                    "-c",
+                    "core.bigFileThreshold=1m",
+                    "fast-import",
+                    "--quiet",
+                    "--done",
+                ],
+                Some(&store_lock),
+                false,
+            )
+            .await?;
+            drop(output);
+            crate::import::folder(path, &definition.default_branch, &mut input)
+                .await
+                .map_err(crate::import::at(path))?;
+            drop(input);
+            if !git.0.wait().await?.success() {
+                return Err(io::Error::other(format!(
+                    "could not import folder {}",
+                    path.display()
+                )));
+            }
+        }
+        if let Some(crate::import::Source::Bare(path)) = &definition.source {
+            let branch = crate::bare::import(path, staging.path(), &store_lock, threads)
+                .await
+                .map_err(crate::import::at(path))?;
+            fs::write(
+                staging.path().join("HEAD"),
+                format!("ref: refs/heads/{branch}\n"),
+            )
+            .await?;
+        }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
-        fs::rename(staging.path(), &dir).await?;
+        publish(staging.path(), &dir).await?;
         let _ = staging.keep();
+        fs::remove_file(dir.join("azforge-pending")).await?;
     }
     let marker = dir.join("azforge-fixture");
     if !fs::symlink_metadata(&dir).await?.is_dir()
@@ -139,10 +216,24 @@ async fn open(
         return Err(io::Error::other("not an Azforge fixture"));
     }
     recover(&dir, true).await?;
-    run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    if definition.sample {
+        run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    } else if matches!(&definition.source, Some(crate::import::Source::Bare(_))) {
+        definition.default_branch =
+            crate::bare::branch(&fs::read_to_string(dir.join("HEAD")).await?)?.into();
+    } else if fs::read_to_string(dir.join("HEAD")).await?.trim_end()
+        != format!("ref: refs/heads/{}", definition.default_branch)
+    {
+        return Err(io::Error::other(format!(
+            "default branch changed for {}",
+            definition.route
+        )));
+    }
     let path = dir.clone();
-    let objects = exec::spawn_blocking(move || {
+    let (objects, indexed) = exec::spawn_blocking(move || {
+        let indexed = has_path_index(&path);
         gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+            .map(|objects| (objects, indexed))
     })
     .await
     .map_err(io::Error::other)?
@@ -152,14 +243,97 @@ async fn open(
         dir,
         objects: Arc::new(objects),
         ref_files: Arc::default(),
+        packed_refs: Arc::default(),
         store_lock,
         push: Arc::default(),
         transfers: Arc::default(),
         uploads: Arc::default(),
         abandoned: Arc::default(),
+        indexing: Arc::default(),
         background_stop: azuniverse_runtime::Shutdown::new(),
-        history: Arc::default(),
+        history: Arc::new(crate::browse::History::new(indexed)),
     })
+}
+
+async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
+    let (staged, dir) = (staged.to_owned(), dir.to_owned());
+    exec::spawn_blocking(move || publish_blocking(&staged, &dir))
+        .await
+        .map_err(io::Error::other)?
+}
+
+pub(crate) fn publish_blocking(staged: &Path, dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for millis in [20, 40, 80, 160, 320, 400] {
+        match std::fs::rename(staged, dir) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+            }
+            result => return result,
+        }
+    }
+    std::fs::rename(staged, dir)
+}
+
+#[cfg(all(windows, test))]
+#[tokio::test]
+#[allow(clippy::unwrap_used, reason = "test fixture")]
+async fn publish_waits_for_a_brief_handle_but_not_a_permanent_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    let root = tempfile::tempdir_in(".").unwrap();
+    let staged = root.path().join("staging");
+    let path = staged.join("HEAD");
+    let target = root.path().join("published");
+    fs::create_dir(&staged).await.unwrap();
+    fs::write(&path, b"fixture").await.unwrap();
+    let handle = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let (result, ()) = tokio::join!(publish(&staged, &target), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(handle);
+    });
+    result.unwrap();
+    let _held = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(target.join("HEAD"))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), publish(&target, &staged))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+}
+
+// Git writes one index with one thread, so each takes about one core.
+// Leave the rest to requests when many repositories need an index.
+static INDEX_CORES: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new((*crate::CPUS / 2).max(1)));
+
+// Git's own maintenance can write a commit graph without paths, and later
+// split writes never add them, so finding a graph isn't enough.
+fn has_path_index(dir: &Path) -> bool {
+    use std::io::Read;
+    let info = dir.join("objects/info");
+    let has_paths = |graph: &Path| {
+        // The file starts with a short table naming its sections.
+        let mut head = Vec::new();
+        std::fs::File::open(graph)
+            .and_then(|file| file.take(256).read_to_end(&mut head))
+            .is_ok()
+            && head.windows(4).any(|name| name == b"BIDX")
+    };
+    let layers = info.join("commit-graphs");
+    has_paths(&info.join("commit-graph"))
+        || std::fs::read_to_string(layers.join("commit-graph-chain")).is_ok_and(|chain| {
+            chain
+                .lines()
+                .all(|id| has_paths(&layers.join(format!("graph-{id}.graph"))))
+        })
 }
 
 async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
@@ -225,17 +399,47 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     Ok(())
 }
 
-struct ProcessTree(Box<dyn ChildWrapper>);
+// Read before the workers start, so it's what the whole process may use.
+#[cfg(target_os = "linux")]
+pub(crate) static CORES: std::sync::LazyLock<io::Result<rustix::thread::CpuSet>> =
+    std::sync::LazyLock::new(|| rustix::thread::sched_getaffinity(None).map_err(Into::into));
+
+pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    fn spawn(cmd: Command) -> io::Result<Self> {
-        let mut command = CommandWrap::from(cmd);
-        command.wrap(KillOnDrop);
-        #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
-        #[cfg(unix)]
-        command.wrap(process_wrap::tokio::ProcessGroup::leader());
-        command.spawn().map(Self)
+    pub(crate) async fn spawn(cmd: Command) -> io::Result<Self> {
+        let start = move || {
+            let mut command = CommandWrap::from(cmd);
+            command.wrap(KillOnDrop);
+            #[cfg(windows)]
+            command.wrap(process_wrap::tokio::JobObject);
+            #[cfg(unix)]
+            command.wrap(process_wrap::tokio::ProcessGroup::leader());
+            command.spawn().map(Self)
+        };
+        // A start is quick on Linux, so don't make it wait behind slow
+        // repository reads on the blocking threads. But async workers are
+        // pinned to one core each and a child keeps its parent's pin, which
+        // would hold all of Git's threads to that core. Lift it meanwhile.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::thread::{sched_getaffinity, sched_setaffinity};
+            let (Ok(all), Ok(pin)) = (&*CORES, sched_getaffinity(None)) else {
+                return start();
+            };
+            let _ = sched_setaffinity(None, all);
+            let tree = start();
+            let _ = sched_setaffinity(None, &pin);
+            tree
+        }
+        // Elsewhere children don't inherit a pin, but starting one on Windows
+        // is slow enough to hold up every other request on the worker.
+        #[cfg(not(target_os = "linux"))]
+        {
+            exec::spawn_blocking(start)
+                .await
+                .map_err(io::Error::other)?
+        }
     }
 }
 
@@ -249,12 +453,7 @@ impl Drop for ProcessTree {
     }
 }
 
-fn spawn(
-    dir: &Path,
-    args: &[&str],
-    store_lock: Option<&std::fs::File>,
-    v2: bool,
-) -> io::Result<(ProcessTree, ChildStdin, ChildStdout)> {
+pub(crate) fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).env_clear();
     for key in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
@@ -293,8 +492,18 @@ fn spawn(
             "receive.denyDeleteCurrent=true",
             "-c",
             "receive.fsckObjects=true",
-        ])
-        .args(args)
+        ]);
+    cmd
+}
+
+async fn spawn(
+    dir: &Path,
+    args: &[&str],
+    store_lock: Option<&std::fs::File>,
+    v2: bool,
+) -> io::Result<(ProcessTree, ChildStdin, ChildStdout)> {
+    let mut cmd = git_command(dir);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -309,7 +518,7 @@ fn spawn(
     {
         cmd.stderr(Stdio::from(lock.try_clone()?));
     }
-    let mut child = ProcessTree::spawn(cmd)?;
+    let mut child = ProcessTree::spawn(cmd).await?;
     let stdin = child
         .0
         .stdin()
@@ -324,7 +533,7 @@ fn spawn(
 }
 
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false)?;
+    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false).await?;
     let mut result = Vec::new();
     tokio::try_join!(
         async {
@@ -339,6 +548,82 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
         return Err(io::Error::other(format!("git {} failed", args[0])));
     }
     Ok(result)
+}
+
+// Older versions replace and delete files in a way Windows refuses while
+// gix has a pack mapped, so they can't repack.
+#[cfg(windows)]
+const OLDEST: [u32; 3] = [2, 48, 1];
+
+#[cfg(windows)]
+fn version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.strip_prefix("git version ")?.split('.').map(|part| {
+        let end = part.find(|c: char| !c.is_ascii_digit());
+        part[..end.unwrap_or(part.len())].parse().ok()
+    });
+    Some([
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ])
+}
+
+#[cfg(windows)]
+pub async fn require_supported() -> io::Result<()> {
+    let [major, minor, patch] = OLDEST;
+    let needed = format!("Azforge needs Git for Windows {major}.{minor}.{patch} or newer");
+    let here = Path::new(".");
+    let output = run(here, &["version"], &[]).await.map_err(|e| {
+        io::Error::other(if e.kind() == io::ErrorKind::NotFound {
+            format!("{needed}, but there is no git.exe on PATH")
+        } else {
+            format!("{needed}, but asking Git for its version failed: {e}")
+        })
+    })?;
+    let text = String::from_utf8_lossy(&output);
+    let text = text.trim();
+    let Some(found) = version(text) else {
+        return Err(io::Error::other(format!(
+            "{needed}, but the version it reported can't be read: {text:?}"
+        )));
+    };
+    if found >= OLDEST {
+        return Ok(());
+    }
+    let place = run(here, &["--exec-path"], &[]).await.unwrap_or_default();
+    Err(io::Error::other(format!(
+        "{needed}, but found {text} ({}). Older versions can't tidy up a repository while Azforge has it open",
+        String::from_utf8_lossy(&place).trim()
+    )))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn git_versions_compare_as_numbers() {
+    let supported = |text: &str| version(&format!("git version {text}")).map(|v| v >= OLDEST);
+    for text in [
+        "2.48.1",
+        "2.48.1.windows.1",
+        "2.48.1.vfs.0.0",
+        "2.49.0-rc1",
+        "2.100.0",
+        "3.0",
+    ] {
+        assert_eq!(supported(text), Some(true), "{text}");
+    }
+    for text in [
+        "2.5.0",
+        "2.47.1.windows.1",
+        "2.48.0",
+        "2.48.0.windows.1",
+        "1.99.9",
+    ] {
+        assert_eq!(supported(text), Some(false), "{text}");
+    }
+    for text in ["", "two", "2", "2.", "99999999999.1"] {
+        assert_eq!(supported(text), None, "{text}");
+    }
+    assert_eq!(version("2.48.1"), None);
 }
 
 async fn pump(
@@ -427,7 +712,8 @@ impl Repo {
     }
 
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
-        let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
+        let (mut child, stdin, mut stdout) =
+            spawn(&self.dir, args, Some(&self.store_lock), false).await?;
         drop(stdin);
         let status = tokio::select! {
             () = self.background_stop.wait() => {
@@ -457,7 +743,6 @@ impl Repo {
         let guard = tokio::sync::OwnedRwLockWriteGuard::downgrade(exclusive);
         let repo = self.clone();
         drop(exec::spawn(async move {
-            let _guard = guard;
             let result = async {
                 // A ref walk opens packed-refs before the loose files. Don't
                 // let pack-refs remove a loose file halfway through that walk.
@@ -466,42 +751,67 @@ impl Repo {
                     repo.maintenance(&["maintenance", "run", "--auto", "--task=pack-refs"])
                         .await?;
                 }
+                // This can write a commit graph too. Two writers at once make
+                // one of them fail.
+                let _turn = repo.indexing.lock().await;
                 repo.maintenance(&["maintenance", "run", "--auto"]).await
             }
             .await;
             if result.is_err() {
                 eprintln!("Git maintenance failed for {}", repo.id);
             }
+            // A push that couldn't schedule its own index did so because of
+            // this guard. Release it first, so that push is seen here.
+            drop(guard);
+            repo.index_paths();
         }));
     }
 
-    pub(crate) async fn index_paths(&self) {
-        // Commit-graph writes never edit refs. They mustn't delay ref-lock
-        // recovery or queue later pushes behind a long history scan.
-        let guard = self.transfers.clone().read_owned().await;
+    // Index which files each commit changed, so path searches skip the rest.
+    // Commit-graph writes never edit refs. They mustn't delay ref-lock
+    // recovery or queue later pushes behind a long history scan.
+    pub(crate) fn index_paths(&self) {
         let repo = self.clone();
         drop(exec::spawn(async move {
-            let _guard = guard;
-            if repo
-                .maintenance(&[
-                    "commit-graph",
-                    "write",
-                    "--reachable",
-                    "--split",
-                    "--changed-paths",
-                ])
-                .await
-                .is_err()
-            {
-                repo.history.changed();
-                eprintln!("Git path indexing failed for {}", repo.id);
+            let _guard = repo.transfers.clone().read_owned().await;
+            while repo.history.needs_graph() {
+                let _core = tokio::select! {
+                    biased;
+                    () = repo.background_stop.wait() => return,
+                    core = INDEX_CORES.acquire() => core,
+                };
+                // Whoever holds the turn looks again after releasing it, so a
+                // push that arrives meanwhile isn't missed.
+                let Ok(_turn) = repo.indexing.try_lock() else {
+                    return;
+                };
+                if repo.history.take_needs_graph() && repo.write_index().await.is_err() {
+                    repo.history.changed();
+                    eprintln!("Git path indexing failed for {}", repo.id);
+                    return;
+                }
             }
         }));
     }
 
+    async fn write_index(&self) -> io::Result<()> {
+        let dir = self.dir.clone();
+        let indexed = exec::spawn_blocking(move || has_path_index(&dir))
+            .await
+            .map_err(io::Error::other)?;
+        let mut args = vec!["commit-graph", "write", "--reachable", "--changed-paths"];
+        // A split write only adds new commits. A whole one also repairs a
+        // graph that has no paths.
+        if indexed {
+            args.push("--split");
+        }
+        self.maintenance(&args).await
+    }
+
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
-        let (mut child, stdin, stdout) =
-            spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        let (mut child, stdin, stdout) = spawn(&self.dir, args, None, false)
+            .await
+            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         drop(stdin);
         let (tx, rx) = mpsc::channel(1);
         let task = exec::spawn(async move {
@@ -520,8 +830,12 @@ impl Repo {
         });
         response_body(rx, task, Vec::new()).await
     }
-    pub async fn drain_push(&self) {
+    pub fn stop_background(&self) {
         self.background_stop.trigger();
+    }
+
+    pub async fn drain_push(&self) {
+        self.stop_background();
         drop(self.transfers.write().await);
         drop(self.push.write().await);
     }
@@ -531,6 +845,22 @@ impl Repo {
     }
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
+    }
+    pub async fn log_ids(&self, ids: &[String], format: &str) -> Result<String, S> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        if ids.iter().any(|s| !crate::browse::is_sha(s)) {
+            return Err(S::BAD_REQUEST);
+        }
+        let bytes = run(
+            &self.dir,
+            &["log", "--no-walk=unsorted", "--stdin", "-z", format],
+            ids.join("\n").as_bytes(),
+        )
+        .await
+        .map_err(|_| S::NOT_FOUND)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     pub async fn rpc(
         &self,
@@ -568,17 +898,20 @@ impl Repo {
             None
         };
         let repo = self.clone();
-        let (mut child, stdin, stdout) = spawn(
-            &self.dir,
-            &args,
-            writer.then_some(self.store_lock.as_ref()),
-            v2,
-        )
-        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         // Allow the pipe to run ahead while Hyper flushes a socket write.
         let (tx, rx) = mpsc::channel(4);
         let task = exec::spawn(async move {
             let _transfer = transfer;
+            // Start Git here so the guards above outlive it even if the
+            // request goes away first.
+            let (mut child, stdin, stdout) = spawn(
+                &repo.dir,
+                &args,
+                writer.then_some(repo.store_lock.as_ref()),
+                v2,
+            )
+            .await
+            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
             let mut guard = None;
             let mut stdout = stdout;
             let input_publish = input.publication.clone();
@@ -701,6 +1034,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn imports_share_the_cores_between_them() {
+        let threads = [(16, 0), (16, 1), (16, 3), (16, 16), (16, 40), (1, 5)]
+            .map(|(cores, imports)| import_threads(cores, imports));
+        assert_eq!(threads, [16, 16, 6, 1, 1, 1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "A failed worker or child must fail this test"
+    )]
+    fn git_can_use_every_core_when_started_from_a_pinned_worker() {
+        use azuniverse_runtime::{BootOptions, boot};
+        let cores = |status: &str| {
+            let list = status.lines().find(|l| l.starts_with("Cpus_allowed_list:"));
+            list.unwrap().to_owned()
+        };
+        std::sync::LazyLock::force(&CORES);
+        let before = cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+        let child = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
+            let own = || cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+            let pin = own();
+            let mut cmd = Command::new("cat");
+            cmd.arg("/proc/self/status").stdout(Stdio::piped());
+            let mut tree = ProcessTree::spawn(cmd).await.unwrap();
+            assert_eq!(own(), pin);
+            let mut status = String::new();
+            let mut out = tree.0.stdout().take().unwrap();
+            out.read_to_string(&mut status).await.unwrap();
+            tree.0.wait().await.unwrap();
+            status
+        })
+        .unwrap();
+        assert_eq!(cores(&child), before);
+    }
+
     #[tokio::test]
     async fn cancellation_closes_grandchild_socket() -> io::Result<()> {
         use tokio::net::{TcpListener, TcpStream};
@@ -725,7 +1096,7 @@ mod tests {
             "AZFORGE_TEST_CHILD_PORT",
             listener.local_addr()?.port().to_string(),
         );
-        let tree = ProcessTree::spawn(cmd)?;
+        let tree = ProcessTree::spawn(cmd).await?;
         let (mut socket, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
         drop(tree);
         let result = timeout(Duration::from_secs(5), socket.read(&mut [0])).await?;

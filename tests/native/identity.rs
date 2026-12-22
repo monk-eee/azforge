@@ -17,7 +17,7 @@ struct Issuer {
 
 impl Issuer {
     fn start(ca: &Path) -> Self {
-        let fixture = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let fixture = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         std::fs::write(ca, fixture.cert.pem()).unwrap();
         #[allow(
             deprecated,
@@ -72,7 +72,7 @@ impl Issuer {
             }
         });
         Self {
-            url: format!("https://{address}/keys"),
+            url: format!("https://localhost:{}/keys", address.port()),
             address,
             body,
             requests,
@@ -310,6 +310,116 @@ fn azure_signed_grants_private_ca_and_rotation() {
         assert_eq!(response.unwrap().status(), 200);
     });
     app.get(projects, &reader, 401);
+}
+
+#[test]
+fn signed_project_membership_never_crosses_organization_or_project() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let ca = dir.path().join("root.pem");
+    let issuer = Issuer::start(&ca);
+    let (_, key) = key_pair();
+    issuer.publish("a", &key);
+    let cfg = dir.path().join("azforge.toml");
+    std::fs::write(&cfg, catalog::CONFIG).unwrap();
+    let app = Server::with_args(
+        &dir.path().join("store"),
+        None,
+        None,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--azure-issuer",
+            "https://issuer.example.invalid",
+            "--azure-jwks",
+            &issuer.url,
+            "--azure-ca-file",
+            ca.to_str().unwrap(),
+            "--azure-member",
+            "appid:fern:fern/web:contribute",
+            "--azure-member",
+            "appid:garden:garden/web:contribute",
+            "--azure-member",
+            "appid:other:other:read",
+        ],
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = |id: &str| {
+        signed(
+            &key,
+            json!({"alg":"RS256","kid":"a"}),
+            &json!({"iss":"https://issuer.example.invalid","exp":now+900,"aud":"499b84ac-1321-427f-aa17-267ca6975798","appid":id}),
+        )
+    };
+    let writer = token("garden");
+    let path = "/garden/web/_apis/git/repositories/guide";
+    let meta = app.get(&format!("{path}?api-version=7.0"), &writer, 200);
+    let sha = catalog::publish(
+        dir.path(),
+        meta["remoteUrl"].as_str().unwrap(),
+        "main",
+        &writer,
+    );
+    let tree =
+        app.get(&format!("{path}/commits?api-version=7.0"), &writer, 200)["value"][0]["treeId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let blob = app.get(
+        &format!("{path}/trees/{tree}?api-version=7.0"),
+        &writer,
+        200,
+    )["treeEntries"][0]["objectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for denied in [token("fern"), token("other")] {
+        catalog::deny_git(&app, "/garden/web/_git/guide", &denied);
+        for repo in ["guide", meta["id"].as_str().unwrap()] {
+            for op in [
+                "",
+                "/refs",
+                "/commits",
+                "/items",
+                &format!("/trees/{tree}"),
+                &format!("/blobs/{blob}"),
+            ] {
+                app.get(
+                    &format!("/garden/web/_apis/git/repositories/{repo}{op}?api-version=7.0"),
+                    &denied,
+                    403,
+                );
+            }
+        }
+        for op in [
+            "_git/guide/info/refs?service=git-upload-pack",
+            "_apis/git/repositories/guide?api-version=7.0",
+        ] {
+            assert_eq!(
+                app.http
+                    .get(format!("{}/DefaultCollection/web/{op}", app.git))
+                    .header("host", "garden.visualstudio.com")
+                    .bearer_auth(&denied)
+                    .send()
+                    .unwrap()
+                    .status(),
+                403
+            );
+        }
+    }
+    for op in [
+        format!("commits?version={sha}&"),
+        format!("blobs/{blob}?"),
+        format!("trees/{tree}?"),
+    ] {
+        app.get(
+            &format!("/fern/web/_apis/git/repositories/guide/{op}api-version=7.0"),
+            &token("fern"),
+            404,
+        );
+    }
 }
 
 #[test]

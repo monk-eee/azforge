@@ -9,8 +9,13 @@ than the Azure CLI.
 | Git 2.39.5 and 2.47.3 on Linux, 2.56.1 on Windows | Clone, fetch and push over HTTP or HTTPS, including repositories with many branches. | No SSH or Git LFS. |
 | curl 7.88.1, 8.14.1 and 8.21.0 | Find repositories and read commits and files. The Azure Repos API also accepts the older `acme.visualstudio.com` address. | You can't edit files through the API. Push with Git instead. |
 | GitHub CLI 2.23.0 and 2.46.0 | `gh api` reads repository details with an installation token. | No pull requests or issues. |
-| Azure CLI 2.74.0 with `azure-devops` 1.0.11 | Use the Azure Repos API directly instead. | `az devops` and `az repos` stop at API discovery. Azforge returns HTTP 405 to `OPTIONS`. |
+| Azure CLI 2.74.0 with `azure-devops` 1.0.11 | Use the Azure Repos API directly instead. | General CLI discovery isn't supported. Git discovery only covers five read operations. |
 | Azguard 0.2.0 | Azforge accepts tokens from the local issuer. A writer can push; a reader can clone but can't push. | Azforge won't start if it can't read the certificate or fetch the signing keys. |
+
+On Windows, Azforge itself needs Git for Windows 2.48.1 or newer. We recommend
+a local NTFS drive for its data; other drive types aren't fully tested. Git
+2.56.1 refuses to open repositories on a network drive, so Azforge doesn't
+start there with it. On Linux, 2.34.1 is the oldest Git we've tested.
 
 ## Run the checks yourself
 
@@ -26,6 +31,33 @@ uv run --offline --no-project scripts/proof.py transport --binary "$AZFORGE"
 `verify` pushes to both sample repositories, renders the README with Pandoc
 and checks the files again after a restart. `transport` tests larger transfers
 and long branch lists. Both use disposable repositories.
+
+### Optional SDK checks
+
+With Node 22 or later, restore the pinned packages once. No network other
+than loopback is needed after restore. These checks aren't part of `cargo test`.
+
+```sh
+npm ci --prefix scripts --ignore-scripts --no-audit --no-fund
+uv run --offline --no-project scripts/proof.py sdk --binary "$AZFORGE"
+```
+
+The check keeps one Octokit REST 22.0.1 client with App auth 8.3.1 alive
+across the restart. It checks mixed-case repository reads, file content,
+commit details, comparisons, filtered history, `last` links, automatic
+pagination and cached installation access before and after revocation.
+The App signing key stays in memory. The `azure-devops-node-api` 17.0.2
+`GitApi` client negotiates its routes directly against the local organization
+and reads commit changes, batches, diffs and items at the root and by version.
+
+To include Octokit.NET 12.0.0, build the optional console client with the
+.NET 8 SDK or later and install the .NET 8 runtime. The build restores NuGet
+packages. The proof supplies a synthetic installation token through stdin.
+
+```sh
+dotnet build scripts/octokit-net --artifacts-path target/dotnet
+uv run --offline --no-project scripts/proof.py sdk --binary "$AZFORGE" --octokit-net target/dotnet/bin/Reads/debug/Reads.dll
+```
 
 For signed Azure tokens and HTTPS, see the [issuer check](../scripts/issuer-proof.py)
 and [how to connect Azguard](../fstop/README.md).

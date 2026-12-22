@@ -39,13 +39,13 @@ struct Member {
 }
 
 fn member(value: &str) -> Result<Member, &'static str> {
-    let invalid = "expected appid|oid|sub:ID:site|private:read|contribute";
+    let invalid = "expected appid|oid|sub:ID:org/project:read|contribute";
     let (claim, rest) = value.split_once(':').ok_or(invalid)?;
     let (rest, role) = rest.rsplit_once(':').ok_or(invalid)?;
     let (id, project) = rest.rsplit_once(':').ok_or(invalid)?;
     if !matches!(claim, "appid" | "oid" | "sub")
         || id.trim().is_empty()
-        || !matches!(project, "site" | "private")
+        || project.trim().is_empty()
         || !matches!(role, "read" | "contribute")
     {
         return Err(invalid);
@@ -70,6 +70,21 @@ pub struct Identity {
 }
 
 impl Options {
+    pub fn resolve(&mut self, dir: &crate::directory::Directory) -> io::Result<()> {
+        for grant in &mut self.azure_member {
+            grant.project = dir
+                .projects
+                .get(&grant.project.to_ascii_lowercase())
+                .and_then(Clone::clone)
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "unknown or ambiguous Azure project: {}",
+                        grant.project.escape_default()
+                    ))
+                })?;
+        }
+        Ok(())
+    }
     pub async fn load(
         self,
         clock: Arc<dyn azuniverse_clock::Clock>,
@@ -104,9 +119,9 @@ impl Options {
             tokio::net::lookup_host((host.trim_matches(['[', ']']), port)),
         )
         .await??;
-        let addr = addrs
+        let allowed = addrs
             .into_iter()
-            .find(|a| {
+            .filter(|a| {
                 let ip = a.ip().to_canonical();
                 ip.is_loopback()
                     || (url.scheme() == "https"
@@ -115,12 +130,15 @@ impl Options {
                             IpAddr::V6(ip) => ip.is_unique_local(),
                         })
             })
-            .ok_or_else(invalid)?;
+            .collect::<Vec<_>>();
+        if allowed.is_empty() {
+            return Err(invalid());
+        }
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
-            .resolve(host, addr);
+            .resolve_to_addrs(host, &allowed);
         if let Some(path) = self.azure_ca_file {
             let file = tokio::fs::File::open(path).await?;
             let mut pem = Vec::new();
@@ -244,8 +262,14 @@ impl Identity {
 
 pub struct Access<'a>(Vec<(&'a str, bool)>);
 impl Access<'_> {
-    pub fn allows(&self, project: &str, write: bool) -> bool {
-        self.0.iter().any(|(p, w)| *p == project && (!write || *w))
+    pub fn allows(&self, repo: &crate::git::Repo, write: bool) -> bool {
+        self.0.iter().any(|(p, w)| {
+            (if p.is_empty() {
+                repo.sample_logins
+            } else {
+                *p == repo.scope
+            }) && (!write || *w)
+        })
     }
 }
 
@@ -253,8 +277,8 @@ pub async fn access<'a>(app: &'a crate::Forge, token: &str) -> Result<Access<'a>
     let grants = match &app.identity {
         Some(identity) => identity.permissions(token).await?,
         None => match token {
-            "azforge-reader" => vec![("site", false)],
-            "azforge-writer" => vec![("site", true)],
+            "azforge-reader" => vec![("", false)],
+            "azforge-writer" => vec![("", true)],
             _ => return Err(S::UNAUTHORIZED),
         },
     };

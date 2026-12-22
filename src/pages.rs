@@ -34,7 +34,11 @@ impl Github {
         Ok(Self { size, number, skip })
     }
 
-    pub fn reply(&self, base: &str, q: &Params, value: Value, more: bool) -> Reply {
+    pub fn more(&self, total: usize) -> bool {
+        total > self.skip as usize + self.size as usize
+    }
+
+    pub fn reply(&self, base: &str, q: &Params, value: Value, total: usize) -> Reply {
         let mut response = json_response(value)?;
         let mut links = Vec::new();
         let mut add = |page: u32, relation: &str| -> Result<(), S> {
@@ -49,8 +53,15 @@ impl Github {
             add(1, "first")?;
             add(self.number - 1, "prev")?;
         }
-        if more {
+        if self.more(total) {
             add(self.number.checked_add(1).ok_or(S::BAD_REQUEST)?, "next")?;
+            add(
+                total
+                    .div_ceil(self.size as usize)
+                    .try_into()
+                    .map_err(|_| S::BAD_REQUEST)?,
+                "last",
+            )?;
         }
         if !links.is_empty() {
             response.headers_mut().insert(
@@ -128,6 +139,14 @@ pub async fn text(body: axum::body::Body, snapshot: &str, start: usize, key: &st
         Ok(text) => text,
         Err(e) if more && e.error_len().is_none() => {
             std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)?
+        }
+        Err(_) if key == "diff" => {
+            let text = String::from_utf8_lossy(&bytes);
+            return explorer(
+                serde_json::json!({(key):text}),
+                snapshot,
+                more.then_some(start + bytes.len()),
+            );
         }
         Err(_) => return Err(S::UNSUPPORTED_MEDIA_TYPE),
     };

@@ -30,6 +30,46 @@ point it at existing Git data or let other users modify the directory.
 every three seconds, including after host restart. Discovery contains no
 credentials. Graceful shutdown requests deregistration.
 
+## Use your own repository names
+
+Save this as `azforge.toml`, then run `azforge serve --config azforge.toml --data-dir ./demo`.
+
+```toml
+[[github]]
+owner = "fern"
+installation = 17
+repositories = [{ name = "guide" }]
+
+[[azure]]
+organization = "garden"
+project = "web"
+repositories = [{ name = "guide" }]
+```
+
+You now have two empty repositories: `/fern/guide.git` and
+`/garden/web/_git/guide`. Push `main` to either one. They don't share
+history. A typo won't create a repository. Leave out `--config` to use
+the four samples. See [access and restarts](docs/clients.md#your-own-repositories).
+
+For a container, set `AZFORGE_IMAGE` to an image with this feature. Mount
+just the file, or [mount the folder with its inputs](docs/clients.md#run-the-container-example).
+
+```sh
+docker run --rm -p 127.0.0.1:10070:10070 \
+  -v "$PWD/azforge.toml:/seed/azforge.toml:ro" \
+  -e AZFORGE_CONFIG=/seed/azforge.toml "$AZFORGE_IMAGE"
+```
+
+Choose one of these to start with a folder or keep the history of a local bare repository:
+
+```sh
+azforge serve --import azure:garden/web/guide --folder ./pages --data-dir ./demo
+azforge serve --import github:fern/guide --bare ./guide.git --data-dir ./history
+```
+
+Use a fresh data directory the first time. On restart your pushes take
+precedence. The original [folder or repository](docs/clients.md#start-with-history) can be mounted read-only.
+
 ## Boundaries
 
 Only use synthetic data on an isolated machine or network. The fixtures

@@ -8,6 +8,26 @@ pub struct Definition {
     pub name: String,
     pub number: u64,
     pub project: Option<String>,
+    pub owner: String,
+    pub project_id: String,
+    pub scope: String,
+    pub installation: Option<u64>,
+    pub permissions: crate::auth::Permissions,
+    pub app: Option<(String, std::path::PathBuf)>,
+    pub sample_logins: bool,
+    pub sample: bool,
+    pub default_branch: String,
+    pub source: Option<crate::import::Source>,
+}
+
+impl Definition {
+    pub fn azure_id(&self) -> String {
+        if self.sample {
+            format!("00000000-0000-4000-8000-{:012}", self.number)
+        } else {
+            uuid::Uuid::from_u128(self.number.into()).to_string()
+        }
+    }
 }
 
 pub fn samples() -> Vec<Definition> {
@@ -30,6 +50,20 @@ pub fn samples() -> Vec<Definition> {
         name: name.into(),
         number,
         project: project.map(String::from),
+        owner: if project.is_some() { "acme" } else { "octo" }.into(),
+        project_id: if project.is_some() {
+            format!("00000000-0000-4000-8000-{:012}", number - 200)
+        } else {
+            String::new()
+        },
+        scope: project.map(|p| format!("acme/{p}")).unwrap_or_default(),
+        installation: project.is_none().then_some(42),
+        permissions: crate::auth::defaults(),
+        app: None,
+        sample_logins: project != Some("private"),
+        sample: true,
+        default_branch: "main".into(),
+        source: None,
     })
     .collect()
 }
@@ -40,6 +74,7 @@ pub struct Catalog {
     ids: HashMap<String, usize>,
     routes: HashMap<String, usize>,
     pub snapshot: String,
+    pub directory: crate::directory::Directory,
 }
 
 impl Catalog {
@@ -53,9 +88,11 @@ impl Catalog {
                 return Err(io::Error::other("invalid managed repository ID"));
             }
             if ids.insert(row.id.clone(), index).is_some()
-                || routes.insert(row.route.clone(), index).is_some()
+                || routes
+                    .insert(row.route.to_ascii_lowercase(), index)
+                    .is_some()
                 || row.route.strip_suffix(".git").is_some_and(|s| {
-                    row.project.is_none() && routes.insert(s.to_owned(), index).is_some()
+                    row.project.is_none() && routes.insert(s.to_ascii_lowercase(), index).is_some()
                 })
             {
                 return Err(io::Error::other(format!(
@@ -67,6 +104,7 @@ impl Catalog {
             snapshot.push(0);
         }
         Ok(Self {
+            directory: crate::directory::Directory::index(rows)?,
             rows: Vec::new(),
             ids,
             routes,
@@ -84,7 +122,9 @@ impl Catalog {
         self.ids.get(id).map(|i| &self.rows[*i])
     }
     pub fn route(&self, path: &str) -> Option<&Repo> {
-        self.routes.get(path).map(|i| &self.rows[*i])
+        self.routes
+            .get(&path.to_ascii_lowercase())
+            .map(|i| &self.rows[*i])
     }
 }
 
