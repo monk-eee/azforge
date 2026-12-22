@@ -44,9 +44,15 @@ Azforge indexes changed paths in the background after imports and pushes.
 The first request for a file in a large repository can take longer while
 the index is being built.
 
-**RELEASE BLOCKER: Run Benchmark on merged main, update docs/performance.md
-with that run and the comparison with plain Git, then replace this paragraph
-with a link to the guide before tagging v0.1.0.**
+For everyday Git work, Azforge takes about as long as plain Git served over
+HTTP. Cloning a 172 MiB repository took 2.2 seconds with either server.
+With 32 clones at once, Azforge took 32 seconds and plain Git took 33.
+The first push of a large repository took 6% to 12% longer because Azforge
+checks every object. The first request for a file's history can also be
+slower than plain Git because it includes an exact commit count.
+[What to expect](https://github.com/monk-eee/azforge/blob/v0.1.0/docs/performance.md)
+covers repositories up to 1 GiB, 10,000 branches and 5,000 repositories,
+says where Azforge is slower, and shows how to run the comparison yourself.
 
 ### Before you start
 
