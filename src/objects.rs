@@ -7,8 +7,16 @@ use serde_json::{Value, json};
 fn missing<T>(_: T) -> S {
     S::NOT_FOUND
 }
-fn invalid<T>(_: T) -> S {
-    S::UNPROCESSABLE_ENTITY
+pub(crate) fn failure(error: gix::Error) -> S {
+    // Error messages can contain repository paths or object data.
+    eprintln!(
+        "Git repository read failed (io={:?}, corrupt={})",
+        error
+            .downcast_any_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        error.is_corrupted()
+    );
+    S::INTERNAL_SERVER_ERROR
 }
 
 impl Repo {
@@ -27,6 +35,37 @@ fn id(hex: &str) -> Result<ObjectId, S> {
     ObjectId::from_hex(hex.as_bytes()).map_err(missing)
 }
 
+// Git publishes packed-refs before pruning loose files. A removed directory
+// entry can disappear silently, or the walk can hit ENOENT after listing it.
+// Discard the whole result on either transition, including any cursor hash.
+fn ref_snapshot<T>(db: &Repository, scan: impl Fn() -> gix::Result<T>) -> Result<T, S> {
+    let packed = || db.refs.cached_packed_buffer().map_err(failure);
+    let mut before = packed()?;
+    for _ in 0..4 {
+        let page = scan();
+        let after = packed()?;
+        let changed = match (&before, &after) {
+            (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        match page {
+            Err(e)
+                if after.is_some()
+                    && e.downcast_any_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                db.refs.force_refresh_packed_buffer().map_err(failure)?;
+                before = packed()?;
+            }
+            Ok(_) if changed => before = after,
+            result => return result.map_err(failure),
+        }
+    }
+    eprintln!("Git reference snapshot unstable during maintenance");
+    Err(S::SERVICE_UNAVAILABLE)
+}
+
 pub async fn resolve(
     repo: &Repo,
     name: &str,
@@ -40,25 +79,36 @@ pub async fn resolve(
             if name.contains(['\\', '\0']) {
                 return Err(S::NOT_FOUND);
             }
-            ["heads", "tags"]
-                .into_iter()
-                .filter(|k| namespace.is_none_or(|ns| ns == *k))
-                .find_map(|k| {
+            ref_snapshot(db, || {
+                for k in ["heads", "tags"]
+                    .into_iter()
+                    .filter(|k| namespace.is_none_or(|ns| ns == *k))
+                {
                     let exact = format!("refs/{k}/{name}");
-                    let r = db.find_reference(exact.as_str()).ok()?;
-                    if r.name().as_bstr() != exact.as_str() {
-                        return None;
+                    if <&gix::refs::FullNameRef>::try_from(exact.as_str()).is_err() {
+                        continue;
                     }
-                    r.try_id().map(|v| v.detach())
-                })
-                .ok_or(S::NOT_FOUND)?
+                    if let Some(r) = db.try_find_reference(exact.as_str())?
+                        && r.name().as_bstr() == exact.as_str()
+                        && let Some(id) = r.try_id()
+                    {
+                        return Ok(Some(id.detach()));
+                    }
+                }
+                Ok(None)
+            })?
+            .ok_or(S::NOT_FOUND)?
         };
-        let header = db.find_header(oid).map_err(missing)?;
+        // The default gix ODB refreshes the pack list on misses (AfterAllIndicesLoaded).
+        let header = db
+            .try_find_header(oid)
+            .map_err(failure)?
+            .ok_or(S::NOT_FOUND)?;
         match header.kind() {
             Kind::Commit => Ok(oid.to_string()),
             Kind::Tag => Ok(db
                 .find_object(oid)
-                .map_err(missing)?
+                .map_err(failure)?
                 .peel_to_commit()
                 .map_err(missing)?
                 .id
@@ -83,36 +133,37 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
         let _guard = guard;
-        let mut rows = Vec::new();
-        let mut index = 0;
-        let mut hash = Context::new(&SHA256);
-        hash.update(id.as_bytes());
-        hash.update(prefix.as_bytes());
-        let platform = db.references().map_err(invalid)?;
-        for row in platform.all().map_err(invalid)? {
-            let mut row = row.map_err(invalid)?;
-            let name = row.name().as_bstr().to_string();
-            let tag = name.starts_with("refs/tags/");
-            if !name.starts_with(&prefix) || !(tag || name.starts_with("refs/heads/")) {
-                continue;
-            }
-            let oid = row.try_id().ok_or(S::UNPROCESSABLE_ENTITY)?.detach();
-            hash.update(name.as_bytes());
-            hash.update(oid.as_slice());
-            if index >= start && rows.len() < take {
-                let sha = if tag {
-                    row.peel_to_id().map_err(invalid)?.to_string()
-                } else {
-                    oid.to_string()
+        ref_snapshot(db, || {
+            let mut rows = Vec::new();
+            let mut index = 0;
+            let mut hash = Context::new(&SHA256);
+            hash.update(id.as_bytes());
+            hash.update(prefix.as_bytes());
+            let platform = db.references()?;
+            for row in platform.all()? {
+                let mut row = row?;
+                let name = row.name().as_bstr().to_string();
+                let tag = name.starts_with("refs/tags/");
+                if !name.starts_with(&prefix) || !(tag || name.starts_with("refs/heads/")) {
+                    continue;
+                }
+                let oid = match row.try_id() {
+                    Some(id) => id.detach(),
+                    None => row.peel_to_id()?.detach(),
                 };
-                rows.push((name, sha));
+                hash.update(name.as_bytes());
+                hash.update(oid.as_slice());
+                if index >= start && rows.len() < take {
+                    let sha = if tag { row.peel_to_id()?.detach() } else { oid };
+                    rows.push((name, sha.to_string()));
+                }
+                index += 1;
             }
-            index += 1;
-        }
-        Ok(RefPage {
-            rows,
-            snapshot: URL_SAFE_NO_PAD.encode(hash.finish().as_ref()),
-            more: index > start.saturating_add(take),
+            Ok(RefPage {
+                rows,
+                snapshot: URL_SAFE_NO_PAD.encode(hash.finish().as_ref()),
+                more: index > start.saturating_add(take),
+            })
         })
     })
     .await
@@ -124,12 +175,12 @@ pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> R
     repo.read(move |db| {
         let tree = db
             .find_object(oid)
-            .map_err(missing)?
+            .map_err(failure)?
             .peel_to_tree()
-            .map_err(missing)?;
+            .map_err(failure)?;
         let entry = tree
             .lookup_entry_by_path(path)
-            .map_err(missing)?
+            .map_err(failure)?
             .ok_or(S::NOT_FOUND)?;
         let mode = entry.mode();
         if mode.is_commit() || (kind == "tree") != mode.is_tree() {
@@ -143,9 +194,9 @@ pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> R
 pub async fn commit(repo: &Repo, sha: &str) -> Result<Value, S> {
     let oid = id(sha)?;
     repo.read(move |db|{
-        let commit=db.find_object(oid).map_err(missing)?.peel_to_commit().map_err(missing)?;
-        let message=commit.message_raw().map_err(invalid)?;
-        let tree=commit.tree_id().map_err(invalid)?;
+        let commit=db.find_object(oid).map_err(failure)?.peel_to_commit().map_err(failure)?;
+        let message=commit.message_raw().map_err(failure)?;
+        let tree=commit.tree_id().map_err(failure)?;
         Ok(json!({"sha":oid.to_string(),"commit":{"message":message.to_string().trim_end(),"tree":{"sha":tree.to_string()}}}))
     }).await
 }
@@ -164,11 +215,11 @@ pub async fn tree(
         let mut items=Vec::new();
         let mut pending=vec![(String::new(),oid)];
         while let Some((prefix,oid))=pending.pop() {
-            let tree=db.find_object(oid).map_err(missing)?.peel_to_tree().map_err(missing)?;
+            let tree=db.try_find_object(oid).map_err(failure)?.ok_or(S::NOT_FOUND)?.peel_to_tree().map_err(failure)?;
             let mut children=Vec::new();
             for entry in tree.iter(){
                 if items.len()==take{return Ok((items,true));}
-                let entry=entry.map_err(invalid)?;
+                let entry=entry.map_err(failure)?;
                 let mode=entry.mode();
                 if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE)}
                 let name=format!("{prefix}{}",entry.filename());

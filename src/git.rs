@@ -252,6 +252,11 @@ fn spawn(
             "gc.packRefs=false",
             "-c",
             "receive.autogc=false",
+            // Repack prunes empty loose-object directories, including ones
+            // receive-pack has just created to migrate quarantined objects.
+            // Keep incoming objects packed and protected by Git's .keep.
+            "-c",
+            "receive.unpackLimit=1",
             "-c",
             "receive.denyDeleteCurrent=true",
             "-c",

@@ -483,6 +483,113 @@ fn import(dir: &Path, branches: bool, count: usize, base: &str) {
 }
 
 #[test]
+fn reads_during_external_maintenance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = dir.path();
+    let store = root.join("store");
+    let app = Server::start(&store, None);
+    let bare = store.join("gh-docs");
+    let token = app.token(json!({"repositories":["docs"],"permissions":{"contents":"write"}}));
+    let url = format!("{}/octo/docs.git", app.git);
+    git(root, &token, &["clone", &url, "writer"], true);
+    let work = root.join("writer");
+    let mut versions = vec![(
+        git(&work, &token, &["rev-parse", "HEAD"], true),
+        "Seed docs".to_owned(),
+        "# Azforge\n".to_owned(),
+    )];
+    for i in 1..=8 {
+        let title = format!("Publish {i}");
+        let content = format!("Revision {i}\n");
+        std::fs::write(work.join("README.md"), &content).unwrap();
+        git(&work, &token, &["commit", "-am", &title], true);
+        versions.push((
+            git(&work, &token, &["rev-parse", "HEAD"], true),
+            title,
+            content,
+        ));
+    }
+    let published = AtomicUsize::new(0);
+    let verify = || {
+        let minimum = published.load(Ordering::Acquire);
+        let get = |path: &str| app.get(&format!("/repos/octo/docs/{path}"), &token, 200);
+        let branches = get("branches");
+        assert_eq!(branches.as_array().unwrap().len(), 2);
+        assert_eq!(branches[0]["name"], "main");
+        assert_eq!(branches[1]["name"], "preview");
+        let sha = branches[0]["commit"]["sha"].as_str().unwrap();
+        let index = versions.iter().position(|v| v.0 == sha).unwrap();
+        assert!(index >= minimum);
+        let current = get("commits/main");
+        assert!(
+            versions[index..]
+                .iter()
+                .any(|v| current["sha"] == v.0 && current["commit"]["message"] == v.1)
+        );
+        let commit = get(&format!("commits/{sha}"));
+        assert_eq!(commit["sha"], sha);
+        assert_eq!(commit["commit"]["message"], versions[index].1);
+        let tree = get(&format!(
+            "git/trees/{}",
+            commit["commit"]["tree"]["sha"].as_str().unwrap()
+        ));
+        assert_eq!(tree["tree"][0]["path"], "README.md");
+        let blob = get(&format!(
+            "git/blobs/{}",
+            tree["tree"][0]["sha"].as_str().unwrap()
+        ));
+        assert_eq!(blob["content"], STANDARD.encode(&versions[index].2));
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (i, (sha, _, _)) in versions.iter().enumerate().skip(1) {
+                git(
+                    &work,
+                    &token,
+                    &["push", "origin", &format!("{sha}:refs/heads/main")],
+                    true,
+                );
+                published.store(i, Ordering::Release);
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..12 {
+                git(&bare, &token, &["pack-refs", "--all"], true);
+                git(&bare, &token, &["repack", "-ad"], true);
+            }
+        });
+        scope.spawn(|| {
+            for i in 0..4 {
+                let minimum = published.load(Ordering::Acquire);
+                let target = format!("reader-{i}");
+                git(root, &token, &["clone", &url, &target], true);
+                let path = root.join(target);
+                let sha = git(&path, &token, &["rev-parse", "HEAD"], true);
+                let version = versions[minimum..].iter().find(|v| v.0 == sha).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(path.join("README.md"))
+                        .unwrap()
+                        .replace("\r\n", "\n"),
+                    version.2
+                );
+            }
+        });
+        for _ in 0..2 {
+            scope.spawn(|| {
+                for _ in 0..48 {
+                    verify();
+                    if published.load(Ordering::Acquire) == versions.len() - 1 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    verify();
+}
+
+#[test]
 fn clone_large_negotiation_with_small_post_buffer() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let store = dir.path().join("store");
