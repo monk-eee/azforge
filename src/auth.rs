@@ -90,14 +90,47 @@ fn save(path: &std::path::Path, tokens: &Tokens) -> std::io::Result<()> {
     Ok(())
 }
 
+// Reads check expiry against the clock, independently of housekeeping.
+pub async fn reap(app: &Forge, stop: azuniverse_runtime::Shutdown) -> std::io::Result<()> {
+    let interval = std::time::Duration::from_secs(app.ttl.min(60).into());
+    let mut retry = false;
+    loop {
+        tokio::select! {
+            ()=stop.wait()=>return Ok(()),
+            ()=tokio::time::sleep(interval)=>{}
+        }
+        let mut tokens = app.tokens.clone().lock_owned().await;
+        let now = OffsetDateTime::from(app.clock.now()).unix_timestamp();
+        if !retry && !tokens.values().any(|g| g.expires <= now) {
+            continue;
+        }
+        let path = app.token_file.clone();
+        let result = azuniverse_runtime::exec::spawn_blocking(move || {
+            tokens.retain(|_, g| g.expires > now);
+            if let Some(path) = path {
+                save(&path, &tokens)?
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await;
+        retry = !matches!(result, Ok(Ok(())));
+        if retry {
+            eprintln!("failed to persist installation grant expiry; will retry");
+        }
+    }
+}
+
 // Keep the lock through replacement even if the requesting client leaves.
 // The file contains SHA-256 fingerprints, never bearer values.
 async fn update(app: &Forge, key: String, grant: Option<Grant>) -> Result<(), S> {
     let mut tokens = app.tokens.clone().lock_owned().await;
     let now = OffsetDateTime::from(app.clock.now()).unix_timestamp();
-    tokens.retain(|_, g| g.expires > now);
     let path = app.token_file.clone();
     let update = move || {
+        if grant.is_none() && !tokens.get(&key).is_some_and(|g| g.expires > now) {
+            return Err(S::UNAUTHORIZED);
+        }
+        tokens.retain(|_, g| g.expires > now);
         let old = if let Some(grant) = grant {
             tokens.insert(key.clone(), grant)
         } else {
@@ -158,8 +191,10 @@ pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Re
             .then_some(())
             .ok_or(S::FORBIDDEN);
     }
-    let access = installation(app, token, Some(repo.number)).await?;
-    if access.is_none() || write && access != Some(Access::Write) {
+    let access = installation(app, token, Some(repo.number))
+        .await?
+        .ok_or(S::NOT_FOUND)?;
+    if write && access != Access::Write {
         return Err(S::FORBIDDEN);
     }
     Ok(())
@@ -178,7 +213,7 @@ pub async fn installation(
         return Err(S::UNAUTHORIZED);
     }
     if repo.is_some_and(|n| !grant.repos.contains(&n)) {
-        return Err(S::FORBIDDEN);
+        return Err(S::NOT_FOUND);
     }
     Ok(grant.permissions.get("contents").copied())
 }
@@ -313,12 +348,29 @@ fn allowed(installed: &Permissions, requested: &Permissions) -> bool {
         .all(|(name, level)| installed.get(name).is_some_and(|max| max >= level))
 }
 
+pub const REPOSITORY_LIMIT: usize = 500;
+
+pub fn oversized_request() -> Reply {
+    Ok((S::UNPROCESSABLE_ENTITY,Json(json!({"message":"Token request too large. Select at most 500 repositories.","status":"422"}))).into_response())
+}
+
 pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
     let body = match body.trim_ascii() {
         b"" | b"null" => b"{}".as_slice(),
         other => other,
     };
     let req: Request = serde_json::from_slice(body).map_err(|_| S::UNPROCESSABLE_ENTITY)?;
+    if req
+        .repositories
+        .as_ref()
+        .is_some_and(|r| r.len() > REPOSITORY_LIMIT)
+        || req
+            .repository_ids
+            .as_ref()
+            .is_some_and(|r| r.len() > REPOSITORY_LIMIT)
+    {
+        return oversized_request();
+    }
     let installed = app
         .repos
         .directory
@@ -327,7 +379,7 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
         .ok_or(S::NOT_FOUND)?;
     let repos = match (req.repositories, req.repository_ids) {
         (None, None) => installed.numbers.clone(),
-        (Some(names), None) if (1..=500).contains(&names.len()) => names
+        (Some(names), None) if !names.is_empty() => names
             .iter()
             .map(|name| {
                 installed
@@ -337,7 +389,7 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
                     .ok_or(S::FORBIDDEN)
             })
             .collect::<Result<_, _>>()?,
-        (None, Some(ids)) if (1..=500).contains(&ids.len()) => ids
+        (None, Some(ids)) if !ids.is_empty() => ids
             .into_iter()
             .map(|id| {
                 let n = match id {

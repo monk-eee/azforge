@@ -264,7 +264,7 @@ fn signed_app_lookup_issue_read_and_fail_closed() {
         STANDARD.encode("# Azforge\n")
     );
     app.get(file, &jwt, 401);
-    app.get("/repos/octo/other", token, 403);
+    app.get("/repos/octo/other", token, 404);
     app.get(
         "/octo/docs.git/info/refs?service=git-receive-pack",
         token,
@@ -553,16 +553,25 @@ fn distinct_grants_rechecked_on_every_protocol() {
         assert_eq!(app.issue(body).status(), 403)
     }
     let read = app.token(json!({"repository_ids":[101],"permissions":{"contents":"read"}}));
-    app.get("/repos/octo/other", &read, 403);
+    app.get("/repos/octo/other", &read, 404);
     app.get(
         "/octo/other.git/info/refs?service=git-upload-pack",
         &read,
         403,
     );
-    app.get(
-        "/octo/docs.git/info/refs?service=git-receive-pack",
-        &read,
-        403,
+    let denied = app
+        .http
+        .get(format!(
+            "{}/octo/docs.git/info/refs?service=git-receive-pack",
+            app.git
+        ))
+        .bearer_auth(&read)
+        .send()
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    assert_eq!(
+        denied.text().unwrap().trim(),
+        "Write access to repository not granted."
     );
     let rpc = format!("{}/octo/docs.git/git-receive-pack", app.git);
     assert_eq!(

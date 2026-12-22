@@ -119,12 +119,19 @@ and commits default to 30 entries. Use `per_page` (up to 100) and `page`
 to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
 `continuationToken` with the same filter. `$top` accepts up to 1,000 refs.
 For Azure commits, use `$skip` and `$top`.
+GitHub `/git/refs/heads` and `/git/matching-refs/{ref}` return the whole
+matching set, not a page. GitHub directory contents default to 1,000 children;
+use Git trees for larger directories. Check `truncated` on recursive trees.
 
 The first filtered GitHub history page counts matching commits for the
 exact `last` link. Other pages share that count for the same commit SHA,
 path and filters. Each repository retains up to 1,024 counts and small pages
 combined, enough for a 500-file build within a 2 MiB log-text budget.
-Larger pages aren't cached. Disconnecting drops the active Git stream.
+Larger pages aren't cached. Plain pages have separate workers from filtered
+walks. On commit lists a TCP close or reset cancels the request even before
+Git writes a row; another waiter can restart an unfinished walk. Keep the
+write side open until the response arrives. Git transfers still support
+half-close. Unread pipelined requests can delay detection of a disconnect.
 
 ## HTTPS
 
@@ -246,6 +253,13 @@ Asking for more than the installation grants returns 422.
 
 Installation grants expire after `--token-ttl-seconds` (1–3600, default
 3600) or on `DELETE /installation/token` authenticated with that grant.
+Expiry is checked on every use. Background cleanup removes expired grants
+from memory and disk at least once per minute, even without new requests.
+There is no 1,024-grant cap. Selecting more than 500 repositories returns
+422. A repository outside the selection returns 404 on GitHub REST; a
+readable repository without the necessary permission returns 403.
+Only one GitHub App installation per owner is supported. A second
+`[[github]]` for the same owner prevents startup.
 With `--data-dir`, `.azforge-grants` preserves grant fingerprints,
 scope and absolute expiry, not bearer values. Protect the data directory
 against modification. Restarting rechecks the installation, App key,
@@ -293,6 +307,8 @@ The Git SDK may instead send `Accept: application/json;api-version=7.1`.
 Authenticated `OPTIONS /acme/_apis/git` advertises the commit, changes,
 batch, diff and item routes at 7.1 for an organization the caller can read.
 The legacy `Host: acme.visualstudio.com` header selects the same organization.
+With this header both `/site/_git/docs` and `/DefaultCollection/site/_git/docs`
+address the same repository.
 Other `*.visualstudio.com` organizations are denied. Empty path segments
 are ignored only for REST, e.g. `/defaultcollection/_apis//projects`.
 
@@ -313,8 +329,8 @@ and `versionDescriptor.versionType` are also supported. Version types:
 respectively. Omit `path` and `scopePath`
 to get a list containing the root tree at the selected version. `path=/`
 returns the root item directly. Add `recursionLevel=OneLevel` or `Full`
-to an item list to enumerate descendants, following `x-ms-continuationtoken`
-as `continuationToken` for directories with more than 1,000 entries.
+to an item list to enumerate descendants. Azure item lists and tree entries
+stream in one response, including directories with more than 1,000 entries.
 
 Append `api-version=7.1` to these repository-relative requests:
 
@@ -331,7 +347,16 @@ Append `api-version=7.1` to these repository-relative requests:
 - `GET /diffs/commits?baseVersion=main&targetVersion=preview` returns
   `changes`, `changeCounts`, common/base/target commits and ahead/behind
   counts. Use `baseVersionType`, `targetVersionType`, `diffCommonCommit`,
-  `$skip` and `$top` (default 100 changes).
+  `$skip` and `$top` (default 100 changes). `diffCommonCommit` defaults to
+  `true`; pass `false` to compare the two tips directly. Only the last
+  page includes `allChangesIncluded: true`.
+
+Changed-file pages count both the new path (`rename` or `edit, rename`)
+and the old path (`delete, sourceRename`). Deletes carry `originalObjectId`
+but not `objectId`. `changeCounts` covers the full change, including
+folders. Rename detection follows Git's `-M` similarity rules. Moving a
+directory may show a folder deletion and addition rather than a folder
+rename. Batch summaries do not include changes.
 
 The fixed seed commits are `9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89`
 on `main` and `9845e2e061c0cf571858384c03b6b1f8ff8f403e` on `preview`.

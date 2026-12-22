@@ -27,6 +27,7 @@ const MAX_CACHED_LOG: usize = 2 * 1024 * 1024 / CACHE_CELLS;
 pub(crate) struct History {
     walks: Mutex<HashMap<String, Walk>>,
     slots: Semaphore,
+    plain: Semaphore,
     needs_graph: AtomicBool,
 }
 
@@ -34,6 +35,8 @@ impl Default for History {
     fn default() -> Self {
         Self {
             walks: Mutex::default(),
+            // An unfiltered page must not queue behind unrelated path searches.
+            plain: Semaphore::new(4),
             // Native walks spend part of their lifetime starting Git and
             // waiting on pipes. Allow overlap without unbounded processes.
             slots: Semaphore::new(
@@ -82,8 +85,12 @@ impl History {
                 let result = if let Some(query) = query {
                     self.select(repo, args, &input, query).await?
                 } else {
-                    let _slot = self
-                        .slots
+                    let slots = if args.last() == Some(&"--") {
+                        &self.plain
+                    } else {
+                        &self.slots
+                    };
+                    let _slot = slots
                         .acquire()
                         .await
                         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;

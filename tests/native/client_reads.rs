@@ -13,6 +13,131 @@ fn load(root: &Path, data: &[u8]) {
 }
 
 #[test]
+fn azure_changes_include_both_sides_of_moves_and_default_to_merge_base() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let data=b"commit refs/heads/start\ncommitter Val <val@example.invalid> 1700000001 +0000\ndata 1\nx\nfrom refs/heads/main\nM 100644 inline before\ndata 14\n1\n2\n3\n4\n5\n6\n7\n\nM 100644 inline gone\ndata 1\ng\n\ncommit refs/heads/moved\ncommitter Val <val@example.invalid> 1700000002 +0000\ndata 1\nx\nfrom refs/heads/start\nR README.md moved.md\nD before\nD gone\nM 100644 inline after\ndata 14\n1\n2\n3\n4\n5\n6\n8\n\n\ncommit refs/heads/side\ncommitter Val <val@example.invalid> 1700000003 +0000\ndata 1\nx\nfrom refs/heads/start\nM 100644 inline side\ndata 1\na\n";
+    load(&dir.path().join("az-site"), data);
+    let get = |path: &str| {
+        app.get(
+            &format!("/acme/site/_apis/git/repositories/docs/{path}&api-version=7.1"),
+            "azforge-reader",
+            200,
+        )
+    };
+    let route = "diffs/commits?baseVersion=side&targetVersion=moved";
+    let diff = get(route);
+    assert_eq!(diff, get(&format!("{route}&diffCommonCommit=true")));
+    assert_eq!(
+        get(&format!("{route}&diffCommonCommit=false"))["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    let counts = json!({"Rename":1,"Edit, Rename":1,"Delete, SourceRename":2,"Delete":1});
+    let id = diff["targetCommit"].as_str().unwrap();
+    for result in [
+        diff.clone(),
+        get(&format!("commits/{id}?changeCount=100")),
+        get(&format!("commits/{id}/changes?top=100")),
+    ] {
+        assert_eq!(result["changeCounts"], counts);
+        let rows = result["changes"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let path = row["item"]["path"].as_str().unwrap();
+            match path {
+                "/moved.md" => assert_eq!(row["sourceServerItem"], "/README.md"),
+                "/after" => {
+                    assert_eq!(row["sourceServerItem"], "/before");
+                    assert_eq!(row["changeType"], "edit, rename");
+                }
+                _ => {
+                    assert!(row["item"].get("objectId").is_none());
+                    assert!(row["item"]["originalObjectId"].is_string());
+                    assert_eq!(
+                        row["changeType"],
+                        if path == "/gone" {
+                            "delete"
+                        } else {
+                            "delete, sourceRename"
+                        }
+                    );
+                }
+            }
+        }
+    }
+    for i in 0..5 {
+        let page = get(&format!("{route}&$top=1&$skip={i}"));
+        assert_eq!(page["changes"], json!([diff["changes"][i]]));
+        assert_eq!(page["changeCounts"], counts);
+        assert_eq!(
+            page.get("allChangesIncluded"),
+            (i == 4).then_some(&Value::Bool(true))
+        );
+    }
+}
+
+#[test]
+fn azure_item_lists_do_not_require_undocumented_continuation_tokens() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let mut data = String::from(
+        "blob\nmark :1\ndata 1\nx\ncommit refs/heads/many\ncommitter Val <val@example.invalid> 1700000001 +0000\ndata 1\nx\n",
+    );
+    for i in 0..1100 {
+        data.push_str(&format!("M 100644 :1 file{i:04}\n"));
+    }
+    data.push_str("M 100644 :1 folder/item\n");
+    load(&dir.path().join("az-site"), data.as_bytes());
+    for (level, count, last) in [
+        ("OneLevel", 1102, "/folder"),
+        ("Full", 1103, "/folder/item"),
+    ] {
+        let list=app.get(&format!("/acme/site/_apis/git/repositories/docs/items?api-version=7.1&version=many&recursionLevel={level}"),"azforge-reader",200);
+        assert_eq!(list["count"], count);
+        assert_eq!(list["value"].as_array().unwrap().len(), count);
+        assert_eq!(list["value"][count - 1]["path"], last);
+        let id = list["value"][0]["objectId"].as_str().unwrap();
+        let tree = app.get(
+            &format!(
+                "/acme/site/_apis/git/repositories/docs/trees/{id}?api-version=7.1&recursive={}",
+                level == "Full"
+            ),
+            "azforge-reader",
+            200,
+        );
+        assert_eq!(tree["treeEntries"].as_array().unwrap().len(), count - 1);
+    }
+}
+
+#[test]
+fn github_matching_refs_returns_the_complete_prefix_by_default() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let token = app.token(json!({}));
+    let mut data = String::new();
+    for i in 0..47 {
+        data.push_str(&format!(
+            "reset refs/heads/topic{i:02}\nfrom refs/heads/main\n\n"
+        ));
+    }
+    load(&dir.path().join("gh-docs"), data.as_bytes());
+    let refs = app.get("/repos/octo/docs/git/refs/heads/topic", &token, 200);
+    assert_eq!(refs.as_array().unwrap().len(), 47);
+    assert_eq!(refs[46]["ref"], "refs/heads/topic46");
+    assert_eq!(
+        app.get(
+            "/repos/octo/docs/git/matching-refs/heads/topic?per_page=1",
+            &token,
+            200
+        ),
+        refs
+    );
+}
+
+#[test]
 fn commit_detail_uses_three_hundred_files_unless_client_sets_size() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
