@@ -294,10 +294,11 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
         let param = |name: &str| q.get(name).map(String::as_str);
         let filters = history_filters(param("author"), param("since"), param("until"))?;
         let path = q.get("path");
-        if page.size == 1 && path.is_some_and(|p| !p.trim_matches('/').is_empty()) {
-            let mut commits = browse::filtered(repo, &sha, 2, page.skip, path, &filters).await?;
-            let more = commits.len() > 1;
-            commits.truncate(1);
+        if page.size == 1
+            && let Some(path) = path.filter(|p| !p.trim_matches('/').is_empty())
+        {
+            let (commits, more) =
+                browse::single_path_page(repo, &sha, page.skip, path, &filters).await?;
             return page.links(
                 &url,
                 q,

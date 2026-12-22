@@ -143,8 +143,9 @@ matching set, not a page. GitHub directory contents default to 1,000 children;
 use Git trees for larger directories. Check `truncated` on recursive trees.
 
 Unlike GitHub, `commits?path=README.md&per_page=1` omits `rel="last"`.
-This latest-file query reads one extra matching commit to decide whether
-to send `rel="next"` instead of walking the whole history for a count.
+This latest-file query checks the parent tree to decide whether to send
+`rel="next"`. When that can't answer the question (for example a merge,
+a re-added file or a filtered query), it looks for a second match.
 Other filtered GitHub history requests count matching commits for the
 exact `last` link. Other pages share that count for the same commit SHA,
 path and filters. Each repository retains up to 1,024 counts and small pages

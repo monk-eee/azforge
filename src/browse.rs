@@ -281,6 +281,31 @@ pub async fn history(
     filtered(repo, sha, max, skip, path, &Filters::default()).await
 }
 
+pub async fn single_path_page(
+    repo: &Repo,
+    sha: &str,
+    skip: u32,
+    path: &String,
+    filters: &Filters,
+) -> Result<(Vec<Commit>, bool), S> {
+    if skip == 0 && filters == &Filters::default() {
+        let commits = history(repo, sha, 1, 0, Some(path)).await?;
+        let more = match commits.first() {
+            Some(row) => {
+                crate::objects::earlier_change(repo, &row.sha, path.trim_matches('/')).await?
+            }
+            None => Some(false),
+        };
+        if let Some(more) = more {
+            return Ok((commits, more));
+        }
+    }
+    let mut commits = filtered(repo, sha, 2, skip, Some(path), filters).await?;
+    let more = commits.len() > 1;
+    commits.truncate(1);
+    Ok((commits, more))
+}
+
 pub async fn github_page(
     repo: &Repo,
     sha: &str,
