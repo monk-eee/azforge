@@ -21,7 +21,9 @@ pub async fn open(repo: &Repo, sha: &str) -> Result<(u64, Body), S> {
     let oid = gix::ObjectId::from_hex(sha.as_bytes()).map_err(|_| S::BAD_REQUEST)?;
     let (size, bytes) = repo
         .read(move |db| {
-            let h = db.try_find_header(oid)?.ok_or(S::NOT_FOUND)?;
+            let h = db
+                .try_find_header(oid)?
+                .ok_or(crate::objects::ReadError::ObjectMissing)?;
             if h.kind() != gix::object::Kind::Blob {
                 return Err(S::NOT_FOUND.into());
             }

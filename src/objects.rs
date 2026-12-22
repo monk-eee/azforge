@@ -21,7 +21,24 @@ fn failure(error: gix::Error) -> S {
 
 pub(crate) enum ReadError {
     Request(S),
+    ObjectMissing,
     Git(gix::Error),
+}
+
+impl ReadError {
+    fn needs_fresh_pack_list(&self) -> bool {
+        match self {
+            Self::ObjectMissing => true,
+            Self::Git(e) => {
+                e.is_not_found()
+                    || e.downcast_any_ref::<std::io::Error>().is_some_and(|err| {
+                        err.kind() == std::io::ErrorKind::NotFound
+                            || cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied
+                    })
+            }
+            Self::Request(_) => false,
+        }
+    }
 }
 
 impl From<S> for ReadError {
@@ -44,22 +61,17 @@ impl Repo {
         exec::spawn_blocking(move || {
             let db = repo.to_thread_local();
             let mut result = f(&db);
-            // gix refreshes pack indices on a normal miss. A file removed
-            // between index lookup and open raises an I/O error instead
-            // (including access denied for delete-pending files on Windows).
-            // Reopen once with an independent ODB, never reuse partial output.
-            if let Err(ReadError::Git(e)) = &result
-                && e.downcast_any_ref::<std::io::Error>().is_some_and(|err| {
-                    err.kind() == std::io::ErrorKind::NotFound
-                        || cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied
-                })
-            {
+            // A repack can race gix's own pack refresh. It can report either
+            // a missing object or a failed open (delete-pending on Windows).
+            // Confirm misses against an independent ODB before returning 404.
+            if result.as_ref().is_err_and(ReadError::needs_fresh_pack_list) {
                 let fresh = gix::open::Options::isolated()
                     .open(db.git_dir())
                     .map_err(failure)?;
                 result = f(&fresh);
             }
             result.map_err(|error| match error {
+                ReadError::ObjectMissing => S::NOT_FOUND,
                 ReadError::Request(status) => status,
                 ReadError::Git(e) => failure(e),
             })
@@ -137,7 +149,7 @@ pub async fn resolve(
             })?
             .ok_or(S::NOT_FOUND)?
         };
-        let header = db.try_find_header(oid)?.ok_or(S::NOT_FOUND)?;
+        let header = db.try_find_header(oid)?.ok_or(ReadError::ObjectMissing)?;
         match header.kind() {
             Kind::Commit => Ok(oid.to_string()),
             Kind::Tag => {
@@ -243,7 +255,7 @@ pub async fn tree(
         let mut items=Vec::new();
         let mut pending=vec![(String::new(),oid)];
         while let Some((prefix,oid))=pending.pop() {
-            let tree=db.try_find_object(oid)?.ok_or(S::NOT_FOUND)?.peel_to_tree()?;
+            let tree=db.try_find_object(oid)?.ok_or(ReadError::ObjectMissing)?.peel_to_tree()?;
             let mut children=Vec::new();
             for entry in tree.iter(){
                 if items.len()==take{return Ok((items,true));}
