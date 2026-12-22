@@ -11,7 +11,7 @@ use x509_parser::{
 };
 
 pub struct AppKey {
-    issuer: String,
+    pub issuer: String,
     pub fingerprint: String,
     key: UnparsedPublicKey<Vec<u8>>,
 }
@@ -70,11 +70,7 @@ impl AppKey {
         {
             return Err(invalid());
         }
-        let fingerprint = format!(
-            "{}:{}",
-            issuer,
-            crate::pages::fingerprint(&info.subject_public_key.data)
-        );
+        let fingerprint = crate::pages::fingerprint(&info.subject_public_key.data);
         let key = UnparsedPublicKey::new(
             &RSA_PKCS1_2048_8192_SHA256,
             info.subject_public_key.data.into_owned(),
@@ -120,6 +116,10 @@ pub type Keys = std::collections::HashMap<u64, std::sync::Arc<AppKey>>;
 
 pub async fn keys(defs: &[crate::catalog::Definition], global: Option<AppKey>) -> io::Result<Keys> {
     let mut keys = Keys::new();
+    let per_owner = defs.iter().any(|r| r.app.is_some());
+    if global.is_none() && !per_owner {
+        return Ok(keys);
+    }
     let global = global.map(std::sync::Arc::new);
     let mut issuers = std::collections::HashMap::new();
     let mut fingerprints = std::collections::HashMap::new();
@@ -132,12 +132,7 @@ pub async fn keys(defs: &[crate::catalog::Definition], global: Option<AppKey>) -
             (Some(key), None) => key.clone(),
             (None, Some((issuer, path))) => {
                 let key = AppKey::load(path, issuer.clone()).await?;
-                let digest = key
-                    .fingerprint
-                    .split_once(':')
-                    .ok_or_else(|| io::Error::other("invalid App issuer"))?
-                    .1
-                    .to_owned();
+                let digest = key.fingerprint.clone();
                 if issuers
                     .insert(issuer.clone(), digest.clone())
                     .is_some_and(|v| v != digest)
@@ -151,7 +146,6 @@ pub async fn keys(defs: &[crate::catalog::Definition], global: Option<AppKey>) -
                 }
                 std::sync::Arc::new(key)
             }
-            (None, None) if !defs.iter().any(|r| r.app.is_some()) => continue,
             _ => {
                 return Err(io::Error::other(
                     "configure keys for all installations or one global App, not both",

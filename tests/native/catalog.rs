@@ -124,6 +124,9 @@ fn independent_app_issuers_and_grants_survive_only_matching_configuration() {
     drop(app);
     let app = launch(root.path(), CONFIG);
     app.get("/repos/garden/guide", &tokens[1], 401);
+    drop(app);
+    let app = launch(root.path(), &config);
+    app.get("/repos/garden/guide", &tokens[1], 401);
 }
 
 #[test]

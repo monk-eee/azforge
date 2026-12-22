@@ -43,7 +43,8 @@ fn optional_grant_request_body_and_expiry() {
             .unwrap();
         assert_eq!(res.status(), 201);
         let grant: Value = res.json().unwrap();
-        assert_eq!(grant["permissions"]["contents"], "read");
+        assert_eq!(grant["permissions"]["contents"], "write");
+        assert_eq!(grant["permissions"]["metadata"], "read");
         let timestamp = grant["expires_at"].as_str().unwrap();
         assert!(timestamp.ends_with('Z') && !timestamp.contains('.'));
     }

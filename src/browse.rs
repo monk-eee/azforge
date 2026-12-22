@@ -145,6 +145,21 @@ pub async fn total(
         .map_err(|_| S::INTERNAL_SERVER_ERROR)
 }
 
+const LOG_FORMAT: &str =
+    "--format=%H%x00%s%x00%an%x00%aI%x00%T%x00%P%x00%ae%x00%cn%x00%ce%x00%cI%x00%B";
+
+pub async fn by_ids(repo: &Repo, ids: &[String]) -> Result<Vec<Commit>, S> {
+    let rows = parse_log(&repo.log_ids(ids, LOG_FORMAT).await?)?;
+    if !rows
+        .iter()
+        .map(|c| c.sha.as_str())
+        .eq(ids.iter().map(String::as_str))
+    {
+        return Err(S::NOT_FOUND);
+    }
+    Ok(rows)
+}
+
 pub async fn filtered(
     repo: &Repo,
     sha: &str,
@@ -164,7 +179,7 @@ pub async fn filtered(
         &count,
         &offset,
         "-z",
-        "--format=%H%x00%s%x00%an%x00%aI%x00%T%x00%P%x00%ae%x00%cn%x00%ce%x00%cI%x00%B",
+        LOG_FORMAT,
     ];
     args.extend(filters.iter().map(String::as_str));
     args.extend([sha, "--"]);
@@ -175,7 +190,14 @@ pub async fn filtered(
     } else {
         repo.text(&args).await?.into()
     };
+    parse_log(&log)
+}
+
+fn parse_log(log: &str) -> Result<Vec<Commit>, S> {
     let fields = log.split_terminator('\0').collect::<Vec<_>>();
+    if !fields.len().is_multiple_of(11) {
+        return Err(S::UNSUPPORTED_MEDIA_TYPE);
+    }
     Ok(fields
         .as_chunks::<11>()
         .0

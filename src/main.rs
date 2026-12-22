@@ -312,7 +312,13 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     tokio::fs::create_dir_all(&root).await?;
     let repos = git::seed(&root, definitions, catalog).await?;
     let token_file = data_dir.map(|dir| dir.join(".azforge-grants"));
-    let tokens = auth::load(token_file.as_deref(), &repos.directory, &app_keys).await?;
+    let tokens = auth::load(
+        token_file.as_deref(),
+        &repos.directory,
+        &app_keys,
+        time::OffsetDateTime::from(azuniverse_clock::Clock::now(clock.as_ref())).unix_timestamp(),
+    )
+    .await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
     let port = listener.local_addr()?.port();

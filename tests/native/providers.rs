@@ -89,6 +89,26 @@ fn azure_changed_files_on_commit_batch_and_diff() {
     assert_eq!(one["changeCounts"]["Edit"], 1);
     assert_eq!(one["changes"][0]["item"]["path"], "/README.md");
     assert_eq!(one["parents"][0], commits["value"][1]["commitId"]);
+    let parent = one["parents"][0].as_str().unwrap();
+    let initial = app.get(
+        &format!("{root}/commits/{parent}?api-version=7.1&changeCount=2"),
+        token,
+        200,
+    );
+    assert_eq!(initial["changeCounts"]["Add"], 3);
+    assert_eq!(initial["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["changes"][1]["item"]["isFolder"], true);
+    let batch = app
+        .http
+        .post(format!("{}{root}/commitsbatch?api-version=7.1", app.git))
+        .bearer_auth(token)
+        .json(&json!({"ids":[parent,id]}))
+        .send()
+        .unwrap();
+    assert_eq!(batch.status(), 200);
+    let batch: Value = batch.json().unwrap();
+    assert_eq!(batch["value"][0]["commitId"], parent);
+    assert_eq!(batch["value"][1]["commitId"], id);
     let diff=app.get(&format!("{root}/diffs/commits?api-version=7.1&baseVersion=main&targetVersion={id}&targetVersionType=commit"),token,200);
     assert_eq!(diff["aheadCount"], 1);
     assert_eq!(diff["changes"][0]["changeType"], "edit");

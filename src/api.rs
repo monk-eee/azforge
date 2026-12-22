@@ -443,33 +443,14 @@ async fn compare(app: &Forge, repo: &Repo, range: &str, q: &Params, url: &str) -
         .await?,
     );
     commits.reverse();
-    let diff = repo
-        .text(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            common.trim(),
-            &head,
-        ])
-        .await?;
-    let mut files = Vec::new();
-    let mut fields = diff.split_terminator('\0');
-    while let Some(change) = fields.next() {
-        // Compare exposes the first 300 changed files on the first page only.
-        if files.len() >= 300 || page.skip > 0 {
-            break;
-        }
-        let filename = fields.next().ok_or(S::INTERNAL_SERVER_ERROR)?;
-        let change = match change {
-            "A" => "added",
-            "D" => "removed",
-            _ => "modified",
-        };
-        files.push(json!({"filename":filename,"status":change}));
-    }
+    // Compare exposes the first 300 changed files on the first page only.
+    let files = if page.skip == 0 {
+        crate::changes::files(repo, Some(common.trim()), &head, false, 0, 300)
+            .await?
+            .rows
+    } else {
+        Vec::new()
+    };
     page.reply(url,q,
         json!({"status":status,"ahead_by":ahead,"behind_by":behind,"total_commits":ahead,"commits":commits,"base_commit":{"sha":base},"merge_base_commit":{"sha":common.trim()},"files":files}),
         ahead)

@@ -6,9 +6,22 @@ use crate::{
     git::Repo,
 };
 use axum::http::StatusCode as S;
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use tokio::io::{AsyncBufReadExt, Split};
+use tokio_util::io::StreamReader;
+
+async fn field<R: AsyncBufReadExt + Unpin>(fields: &mut Split<R>) -> Result<Option<String>, S> {
+    fields
+        .next_segment()
+        .await
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
+}
 
 fn number(q: &Params, key: &str, default: u32) -> Result<u32, S> {
     q.get(key).map_or(Ok(default), |v| {
@@ -60,14 +73,18 @@ pub async fn files(
         args.push(from);
     }
     args.push(target);
-    let raw = repo.text(&args).await?;
-    let mut fields = raw.split_terminator('\0');
+    let stream = repo
+        .stream(&args)
+        .await?
+        .into_data_stream()
+        .map_err(std::io::Error::other);
+    let mut fields = StreamReader::new(stream).split(0);
     let mut changes = Changes {
         rows: Vec::new(),
         total: 0,
         counts: BTreeMap::new(),
     };
-    while let Some(header) = fields.next() {
+    while let Some(header) = field(&mut fields).await? {
         let err = S::INTERNAL_SERVER_ERROR;
         let parts = header
             .trim_start_matches(':')
@@ -76,7 +93,7 @@ pub async fn files(
         let [old, new, before, after, code] = parts.as_slice() else {
             return Err(err);
         };
-        let first = fields.next().ok_or(err)?;
+        let first = field(&mut fields).await?.ok_or(err)?;
         let (name, status, kind) = match code.as_bytes().first() {
             Some(b'A') => ("Add", "added", "add"),
             Some(b'D') => ("Delete", "removed", "delete"),
@@ -84,9 +101,9 @@ pub async fn files(
             _ => ("Edit", "modified", "edit"),
         };
         let file = if kind == "rename" {
-            fields.next().ok_or(err)?
+            field(&mut fields).await?.ok_or(err)?
         } else {
-            first
+            first.clone()
         };
         *changes.counts.entry(name).or_default() += 1;
         changes.total += 1;
@@ -227,6 +244,9 @@ pub struct Batch {
     item_version: Option<Version>,
     compare_version: Option<Version>,
     item_path: Option<String>,
+    author: Option<String>,
+    from_date: Option<String>,
+    to_date: Option<String>,
     #[serde(rename = "$top", alias = "top")]
     top: Option<u32>,
     #[serde(rename = "$skip", alias = "skip")]
@@ -271,18 +291,29 @@ pub async fn batch(repo: &Repo, q: &Params, b: Batch) -> Reply {
     if top > 50_000 || skip > 3_000_000 {
         return Err(S::BAD_REQUEST);
     }
-    let mut rows = Vec::new();
-    if let Some(ids) = b.ids {
+    let filters = crate::api::history_filters(
+        b.author.as_deref(),
+        b.from_date.as_deref(),
+        b.to_date.as_deref(),
+    )?;
+    let commits = if let Some(ids) = b.ids {
         if b.item_version.is_some()
             || b.compare_version.is_some()
             || b.item_path.is_some()
+            || !filters.is_empty()
             || ids.iter().any(|id| !browse::is_sha(id))
         {
             return Err(S::BAD_REQUEST);
         }
-        for id in ids.into_iter().skip(skip as usize).take(top as usize) {
-            rows.push(one(repo, &id).await?.azure());
-        }
+        let mut seen = std::collections::HashSet::new();
+        let ids = ids
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| seen.insert(s.clone()))
+            .skip(skip as usize)
+            .take(top as usize)
+            .collect::<Vec<_>>();
+        browse::by_ids(repo, &ids).await?
     } else {
         let mut sha = match b.item_version {
             Some(v) => v.resolve(repo).await?,
@@ -292,11 +323,8 @@ pub async fn batch(repo: &Repo, q: &Params, b: Batch) -> Reply {
         if let Some(other) = b.compare_version {
             sha = format!("{}..{sha}", other.resolve(repo).await?);
         }
-        rows = browse::history(repo, &sha, top, skip, b.item_path.as_ref())
-            .await?
-            .iter()
-            .map(Commit::azure)
-            .collect();
-    }
+        browse::filtered(repo, &sha, top, skip, b.item_path.as_ref(), &filters).await?
+    };
+    let rows = commits.iter().map(Commit::azure).collect::<Vec<_>>();
     json_response(json!({"count":rows.len(),"value":rows}))
 }
