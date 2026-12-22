@@ -1,0 +1,20 @@
+# Security policy
+
+Azforge is for isolated development and CI with synthetic repositories.
+It is not a secure hosting service. Fixture identities are public. Anyone
+with access to the admin listener can read the synthetic repositories.
+The optional App key verifies test signatures; it does not make Azforge
+safe for production identities or confidential data.
+
+Use an unprivileged process, current Git, an empty dedicated directory
+and a disk quota. Don't mount a developer checkout or import a bare
+repository. Keep both listeners on loopback unless the data port is inside
+an isolated network. For HTTPS terminate TLS at a trusted private proxy.
+Never disable certificate verification or expose administration.
+
+## Reporting
+
+Report suspected vulnerabilities privately through the repository's
+**Security** tab or contact the maintainers privately. Include the affected
+version, OS, Git version and a minimal synthetic reproduction. Don't post
+exploit details, private data, tokens or signing keys in public issues.

@@ -1,18 +1,89 @@
 # Azforge
 
-Azforge is a planned local emulator for GitHub and Azure Repos. The first
-test is a Git round trip: clone a seeded repository, push a change, then read
-the same commit through the provider API and a second clone.
+Azforge runs synthetic GitHub and Azure Repos repositories locally. Ordinary
+Git clients clone, fetch and push over Smart HTTP; the provider APIs and the
+read-only explorer use those same bare repositories. No published release yet.
 
-This repository currently contains the Rust project scaffold. There is no
-server or published release yet.
+## Run
+
+Install Git on `PATH` and the pinned Rust toolchain. From this checkout:
 
 ```sh
-cargo run --locked -- --version
+cargo run --locked -- serve --port 0 --admin-port 0
 ```
 
-Azforge will run independently of the [Azuniverse](https://github.com/monk-eee/azuniverse)
-host. Development and tests use synthetic repositories and local identities.
-Don't supply real GitHub or Azure DevOps credentials.
+The first output line reports `git` and `admin` URLs. Both bind to loopback
+by default. Probe `/health` on the admin listener, or use the empty
+unauthenticated `GET /readyz` on the data port for container startup. See
+[synthetic clients and endpoints](docs/clients.md) for credentials, scopes
+and clone paths. Stop with Ctrl+C, SIGTERM or, with `--shutdown-on-stdin-eof`,
+by closing stdin. Without `--data-dir` (alias `--location`), including with
+`--in-memory`, Git uses a disposable directory removed on clean exit.
+For restart tests supply an empty dedicated directory and reuse it. Never
+point it at existing Git data or let other users modify the directory.
 
-This is an independent project, not affiliated with GitHub or Microsoft.
+[Azuniverse](https://github.com/monk-eee/azuniverse) is optional. Set
+`AZUNIVERSE_ADMIN_URL` to the local host's HTTP loopback origin for
+[registration and explorer access](docs/explorer.md). Registration retries
+every three seconds, including after host restart. Discovery contains no
+credentials. Graceful shutdown requests deregistration.
+
+## Boundaries
+
+Only use synthetic data on an isolated machine or network. The fixtures
+are public labels, not a secret store. Do not use private repos, real
+credentials, public endpoints or an exposed admin listener. Configure
+[signed App requests](docs/clients.md#signed-app-requests) to replace
+the fixture App label with a synthetic issuer and local RSA public key.
+There is no upstream, Azure token exchange, SSH, LFS or native
+TLS termination. For HTTPS use a private TLS proxy with a trusted test
+certificate, not disabled certificate verification.
+
+Four concurrent operations, 8 MiB Git requests (before and after
+gzip decoding), streamed clone and fetch responses, 20 seconds
+per native command, a 64 MiB pre-push storage budget per repository and
+16,384 entries per inspection are intended for small documentation sites.
+Use a filesystem quota for a hard disk limit: ref/pack overhead can exceed
+the budget during a push. Git runs without global/system config, templates,
+hooks or remote transports. The explorer reads up to 50 commits, 1,024 refs,
+4,096 tree entries and 256 KiB of text per file or diff.
+
+## Verification
+
+The signed App test also needs `openssl` on `PATH` to generate an ephemeral
+test key. The server does not invoke OpenSSL.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo deny --all-features --locked check
+```
+
+| Scope | Reproducible evidence |
+| --- | --- |
+| Native Git for both providers | `push_fetch_clone_rest_and_restart`: compare SHA and bytes across fetch, REST, explorer and post-restart clone |
+| Signed GitHub App | `signed_app_lookup_issue_read_and_fail_closed` and `invalid_or_partial_app_configuration_rejected_before_serving`: RS256, issuer and time checks, no label fallback |
+| App permissions and Azure membership | `distinct_grants_rechecked_on_every_protocol` and `cached_token_expires_at_exact_boundary`: selectors, denial, revocation, expiry, both project URL forms |
+| Optional host | `discovery_reannounces_after_registry_loss_and_deregisters`: loopback registry protocol fixture |
+
+Development baseline: Azforge 0.1.0, Rust 1.100.0, Git client/server
+2.56.1.windows.2. These tests do not establish provider parity, packaging,
+TLS hostname compatibility or downstream build success.
+
+## Distribution and contributions
+
+The 0.1.0 release plan targets native archives for x86-64 and Arm64 on
+Linux, macOS and Windows, and a Linux image for both architectures at
+`ghcr.io/monk-eee/azforge`. Linux archives target glibc 2.35 or later.
+Unlike a direct `serve` invocation, the prebuilt container is intended for
+an isolated network and binds its Git port to all container interfaces.
+Publish only to loopback (`-p 127.0.0.1:10070:10070`). The synthetic
+credentials are public: never expose this port to untrusted clients.
+The release workflow requires the container
+packaging to be present before preview or publication. Crates.io publishing
+and a Homebrew tap are follow-ups. See the [changelog](CHANGELOG.md),
+[contributor guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
+
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. This is an independent project, not affiliated with GitHub or Microsoft.

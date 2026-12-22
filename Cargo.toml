@@ -5,6 +5,29 @@ edition = "2024"
 description = "Local GitHub and Azure Repos emulation backed by Git"
 repository = "https://github.com/monk-eee/azforge"
 publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+axum = "0.8"
+azuniverse-runtime = { version = "=0.3.0", default-features = false }
+azuniverse-discovery = "=0.3.0"
+azuniverse-clock = "=0.3.0"
+base64 = "0.22"
+flate2 = "1"
+futures-util = "0.3"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+percent-encoding = "2"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+x509-parser = "0.18"
 
 [lints.rust]
 unsafe_code = "forbid"
