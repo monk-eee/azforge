@@ -31,6 +31,8 @@ pub struct Repo {
     store_lock: Arc<std::fs::File>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
+    uploads: Arc<RwLock<()>>,
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
     background_stop: azuniverse_runtime::Shutdown,
     pub(crate) history: Arc<crate::browse::History>,
 }
@@ -194,6 +196,8 @@ async fn open(
         store_lock,
         push: Arc::default(),
         transfers: Arc::default(),
+        uploads: Arc::default(),
+        abandoned: Arc::default(),
         background_stop: azuniverse_runtime::Shutdown::new(),
         history: Arc::default(),
     })
@@ -204,6 +208,12 @@ async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
     exec::spawn_blocking(move || inspect_files(&dir, startup))
         .await
         .map_err(io::Error::other)?
+}
+
+fn quarantine(name: &std::ffi::OsStr) -> bool {
+    ["incoming-", "tmp_objdir-incoming-"]
+        .iter()
+        .any(|prefix| name.to_string_lossy().starts_with(prefix))
 }
 
 fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
@@ -228,16 +238,20 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
             let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
                 if entry.path().parent() == Some(dir.join("objects").as_path())
-                    && ["incoming-", "tmp_objdir-incoming-"]
-                        .iter()
-                        .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix))
+                    && quarantine(&entry.file_name())
                 {
                     incoming.push(entry.path());
                 }
                 pending.push(entry.path())
             } else if !meta.is_file() {
                 return Err(io::Error::other("unsupported repository entry"));
-            } else if entry.path().extension().is_some_and(|ext| ext == "lock") {
+            } else if entry.path().extension().is_some_and(|ext| ext == "lock")
+                || (startup
+                    && entry.path().parent() == Some(dir.join("objects/pack").as_path())
+                    && ["tmp_pack_", "tmp_idx_", "tmp_rev_", ".tmp-"]
+                        .iter()
+                        .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix)))
+            {
                 locks.push(entry.path());
             }
         }
@@ -426,6 +440,33 @@ async fn response_body(
 }
 
 impl Repo {
+    async fn clean_abandoned(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.abandoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Git generates quarantine names. If another receive-pack is live
+        // we cannot infer ownership; let the last writer clean up instead.
+        let Ok(guard) = self.uploads.clone().try_write_owned() else {
+            return Ok(());
+        };
+        let objects = self.dir.join("objects");
+        let abandoned = self.abandoned.clone();
+        exec::spawn_blocking(move || {
+            let _guard = guard;
+            for entry in std::fs::read_dir(objects)? {
+                let entry = entry?;
+                if quarantine(&entry.file_name()) && entry.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(entry.path())?;
+                }
+            }
+            abandoned.store(false, Ordering::Release);
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
         let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
         drop(stdin);
@@ -562,6 +603,11 @@ impl Repo {
         let writer = write && !advertise;
         // This guard tracks detached tasks only for shutdown, never recovery.
         let transfer = self.transfers.clone().read_owned().await;
+        let upload = if writer {
+            Some(self.uploads.clone().read_owned().await)
+        } else {
+            None
+        };
         let repo = self.clone();
         let (mut child, stdin, stdout) = spawn(
             &self.dir,
@@ -575,6 +621,8 @@ impl Repo {
         let task = exec::spawn(async move {
             let _transfer = transfer;
             let mut guard = None;
+            let mut stdout = stdout;
+            let input_publish = input.publication.clone();
             let io = async {
                 tokio::try_join!(
                     async {
@@ -584,6 +632,10 @@ impl Repo {
                             crate::auth::authorize(&app, &repo, &token, write).await?;
                             if writer {
                                 guard = Some(repo.push.read().await);
+                                input_publish.start();
+                                if app.stop.is_triggered() {
+                                    return Err(S::SERVICE_UNAVAILABLE);
+                                }
                             }
                             Ok::<_, S>(tail)
                         };
@@ -594,7 +646,11 @@ impl Repo {
                         };
                         stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)
                     },
-                    async { pump(stdout, &tx, writer).await.map_err(|_| S::BAD_REQUEST) }
+                    async {
+                        pump(&mut stdout, &tx, writer)
+                            .await
+                            .map_err(|_| S::BAD_REQUEST)
+                    }
                 )?;
                 Ok(())
             };
@@ -603,9 +659,38 @@ impl Repo {
                 r = io => r,
             };
             if result.is_err() && child.0.id().is_some() {
-                let _ = child.0.start_kill();
+                // Dropping the forwarding future closed stdin. Drain the
+                // diagnostic result so receive-pack can remove its own
+                // quarantine on EOF rather than dying on a closed pipe.
+                let exited = if writer {
+                    tokio::select! {
+                        () = app.stop.wait() => false,
+                        waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+                            child.0.wait().await
+                        }) => matches!(waited, Ok(Ok(_))),
+                    }
+                } else {
+                    false
+                };
+                if !exited {
+                    let _ = child.0.start_kill();
+                    if writer {
+                        repo.abandoned
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
             }
             let status = child.0.wait().await.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            if guard.is_some() {
+                input_publish.finish();
+            }
+            drop(upload);
+            if writer {
+                repo.clean_abandoned()
+                    .await
+                    .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            }
             let publishing = guard.is_some();
             drop(guard);
             if publishing && !status.success() {
