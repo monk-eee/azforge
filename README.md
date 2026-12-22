@@ -2,23 +2,75 @@
 
 Azforge runs synthetic GitHub and Azure Repos repositories locally. Ordinary
 Git clients clone, fetch and push over Smart HTTP; the provider APIs and the
-read-only explorer use those same bare repositories. No published release yet.
+read-only explorer use those same bare repositories.
 
 ## Run
 
-Install Git on `PATH` and the pinned Rust toolchain. From this checkout:
+Use synthetic data only. **Fixture credentials are public. Never expose the
+port.** Choose one of the following ways to start Azforge 0.1.0.
+
+### Container
+
+The Linux image includes Git and supports x86-64 and Arm64. Run it on an
+isolated machine. It listens on all interfaces inside the container; publish
+only the data port and only on host loopback:
 
 ```sh
-cargo run --locked -- serve --port 0 --admin-port 0
+docker pull ghcr.io/monk-eee/azforge:0.1.0
+docker run --rm -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.0
 ```
 
-The first output line reports `git` and `admin` URLs. Both bind to loopback
-by default. Probe `/health` on the admin listener, or use the empty
+### Native archives
+
+Install Git on `PATH`. Download the [0.1.0 archive](https://github.com/monk-eee/azforge/releases/tag/v0.1.0)
+for your OS and CPU (`x86_64` or `aarch64`). Linux requires glibc 2.35 or
+later. Windows archives are ZIP files; macOS and Linux use `.tar.gz`.
+
+For example, in an empty directory on x86-64 Linux with GitHub CLI and
+GNU coreutils, verify the checksum and build provenance before extracting:
+
+```sh
+set -e
+archive=azforge-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+gh release download v0.1.0 --repo monk-eee/azforge -p "$archive" -p SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify "$archive" --repo monk-eee/azforge --source-ref refs/tags/v0.1.0
+tar -xzf "$archive"
+./azforge serve
+```
+
+Windows and macOS binaries are not code-signed. On managed Windows PCs,
+Microsoft Defender attack surface reduction rules may block `azforge.exe`
+with `Access is denied`. Use the container or build from source instead.
+
+### From source
+
+With Git and the pinned Rust toolchain, run from the `v0.1.0` checkout:
+
+```sh
+cargo run --locked -- serve
+```
+
+### Try a clone
+
+In another terminal, clone the seeded Azure Repos fixture as a reader:
+
+```sh
+git -c "http.extraHeader=Authorization: Bearer azforge-reader" clone http://127.0.0.1:10070/acme/site/_git/docs azforge-demo
+```
+
+The server's first output line reports `git` and `admin` URLs. Both bind to loopback
+by default for native installs. Probe `/health` on the admin listener, or use the empty
 unauthenticated `GET /readyz` on the data port for container startup. See
 [synthetic clients and endpoints](docs/clients.md) for credentials, scopes
 and clone paths. For fixed container commands, [configure `serve` via
 environment variables](docs/clients.md#environment-only-containers),
-including separate provider clone origins. Stop with Ctrl+C, SIGTERM or, with `--shutdown-on-stdin-eof`,
+including separate provider clone origins. To use a local issuer such as
+[Azguard](https://github.com/monk-eee/azguard), start it first, then
+[configure signed Azure requests](docs/clients.md#signed-azure-requests)
+with its issuer, key endpoint and explicit project grants.
+
+Stop with Ctrl+C, SIGTERM or, with `--shutdown-on-stdin-eof`,
 by closing stdin. Without `--data-dir` (alias `--location`), including with
 `--in-memory`, Git uses a disposable directory removed on clean exit.
 For restart tests supply an empty dedicated directory and reuse it. Never
@@ -86,16 +138,7 @@ TLS hostname compatibility or downstream build success.
 
 ## Distribution and contributions
 
-The 0.1.0 release plan targets native archives for x86-64 and Arm64 on
-Linux, macOS and Windows, and a Linux image for both architectures at
-`ghcr.io/monk-eee/azforge`. Linux archives target glibc 2.35 or later.
-Unlike a direct `serve` invocation, the prebuilt container is intended for
-an isolated network and binds its Git port to all container interfaces.
-Publish only to loopback (`-p 127.0.0.1:10070:10070`). The synthetic
-credentials are public: never expose this port to untrusted clients.
-The release workflow requires the container
-packaging to be present before preview or publication. Crates.io publishing
-and a Homebrew tap are follow-ups. See the [changelog](CHANGELOG.md),
+See the [changelog](CHANGELOG.md),
 [contributor guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
