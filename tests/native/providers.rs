@@ -93,6 +93,30 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
         gh("path=docs/index.md&per_page=1", 200)[0]["commit"]["message"],
         "Seed docs"
     );
+    for (path, next) in [
+        ("README.md", true),
+        ("docs/index.md", false),
+        ("absent", false),
+    ] {
+        let response = app
+            .http
+            .get(format!(
+                "{}/repos/octo/docs/commits?sha=preview&path={path}&per_page=1",
+                app.git
+            ))
+            .bearer_auth(&token)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("link")
+                .is_some_and(|h| h.to_str().unwrap().contains("rel=\"next\"")),
+            next,
+            "{path}"
+        );
+    }
     assert_eq!(
         gh("page=2&per_page=1", 200)[0]["commit"]["message"],
         "Seed docs"
