@@ -170,23 +170,23 @@ pub async fn tree(
 
 fn summary(r: &Repo, app: &crate::Forge) -> Value {
     let mut repo = json!({
-        "id":r.id, "name":r.name, "defaultBranch":"main",
+        "id":r.id, "name":r.name, "defaultBranch":r.default_branch,
         "cloneUrl":format!("{}{}",app.git,r.route)
     });
     if let Some(project) = r.project.as_deref() {
         repo["provider"] = json!("azure");
         repo["project"] = json!(project);
-        repo["organization"] = json!("acme");
+        repo["organization"] = json!(r.owner);
         repo["permissions"] = if app.identity.is_some() {
             json!([])
-        } else if project == "site" {
+        } else if r.sample_logins {
             json!(["Read", "Contribute"])
         } else {
             json!(["No access"])
         };
     } else {
         repo["provider"] = json!("github");
-        repo["owner"] = json!("octo");
+        repo["owner"] = json!(r.owner);
         repo["permissions"] = if app.app_key.is_some() {
             json!([])
         } else {
@@ -203,20 +203,41 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
     let path = req.uri().path();
     let Query(params) = Query::<Params>::try_from_uri(req.uri()).map_err(|_| S::BAD_REQUEST)?;
     if path == "/explorer/repos" {
-        let snapshot = &app.repos.snapshot;
-        let start = pages::cursor(&params, "cursor", snapshot)?;
+        let query = params
+            .get("q")
+            .map(|q| q.to_ascii_lowercase())
+            .unwrap_or_default();
+        let snapshot = pages::fingerprint(format!("{}:{query}", app.repos.snapshot).as_bytes());
+        let start = pages::cursor(&params, "cursor", &snapshot)?;
         let rows = app.repos.rows();
-        let end = start.saturating_add(100).min(rows.len());
-        let repos: Vec<_> = rows
-            .get(start..end)
+        let mut matches = rows
+            .get(start..)
             .ok_or(S::BAD_REQUEST)?
             .iter()
-            .map(|r| summary(r, &app))
+            .enumerate()
+            .filter(|(_, r)| {
+                query.is_empty()
+                    || format!(
+                        "{}/{}",
+                        if r.project.is_some() {
+                            &r.scope
+                        } else {
+                            &r.owner
+                        },
+                        r.name
+                    )
+                    .to_ascii_lowercase()
+                    .contains(&query)
+            });
+        let repos: Vec<_> = matches
+            .by_ref()
+            .take(100)
+            .map(|(_, r)| summary(r, &app))
             .collect();
         return pages::explorer(
             json!({"repos":repos}),
-            snapshot,
-            (end < rows.len()).then_some(end),
+            &snapshot,
+            matches.next().map(|(offset, _)| start + offset),
         );
     }
     let (id, op) = path
@@ -225,8 +246,25 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
         .ok_or(S::NOT_FOUND)?;
     let repo = app.repos.by_id(id).ok_or(S::NOT_FOUND)?;
     if op == "refs" {
-        let (page, end) = pages::ref_page(repo, "", &params, "cursor", 100).await?;
         let (mut branches, mut tags) = (Vec::new(), Vec::new());
+        let exact = match (params.get("branch"), params.get("tag")) {
+            (Some(name), None) => Some((name, "heads", &mut branches)),
+            (None, Some(name)) => Some((name, "tags", &mut tags)),
+            (None, None) => None,
+            _ => return Err(S::BAD_REQUEST),
+        };
+        if let Some((name, namespace, rows)) = exact {
+            if name.is_empty() || params.contains_key("cursor") {
+                return Err(S::BAD_REQUEST);
+            }
+            match crate::objects::resolve(repo, name, Some(namespace)).await {
+                Ok(sha) => rows.push(json!({"name":name,"sha":sha})),
+                Err(S::NOT_FOUND) => {}
+                Err(status) => return Err(status),
+            }
+            return crate::api::json_response(json!({"branches":branches,"tags":tags}));
+        }
+        let (page, end) = pages::ref_page(repo, "", &params, "cursor", 100).await?;
         for (name, sha) in page.rows {
             if let Some(name) = name.strip_prefix("refs/heads/") {
                 branches.push(json!({"name":name,"sha":sha}));

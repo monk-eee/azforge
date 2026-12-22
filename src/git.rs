@@ -86,10 +86,12 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub async fn seed(root: &Path) -> io::Result<crate::catalog::Catalog> {
+pub async fn seed(
+    root: &Path,
+    definitions: Vec<crate::catalog::Definition>,
+    catalog: crate::catalog::Catalog,
+) -> io::Result<crate::catalog::Catalog> {
     use futures_util::{StreamExt, TryStreamExt};
-    let definitions = crate::catalog::samples();
-    let catalog = crate::catalog::Catalog::index(&definitions)?;
     let path = root.to_owned();
     let store_lock = Arc::new(
         exec::spawn_blocking(move || lock_store(&path))
@@ -121,11 +123,18 @@ async fn open(
         .map_err(io::Error::other)??;
         run(
             staging.path(),
-            &["init", "--bare", "--initial-branch=main", "--template="],
+            &[
+                "init",
+                "--bare",
+                &format!("--initial-branch={}", definition.default_branch),
+                "--template=",
+            ],
             &[],
         )
         .await?;
-        run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
+        if definition.sample {
+            run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
+        }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
         fs::rename(staging.path(), &dir).await?;
         let _ = staging.keep();
@@ -139,7 +148,16 @@ async fn open(
         return Err(io::Error::other("not an Azforge fixture"));
     }
     recover(&dir, true).await?;
-    run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    if definition.sample {
+        run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    } else if fs::read_to_string(dir.join("HEAD")).await?.trim_end()
+        != format!("ref: refs/heads/{}", definition.default_branch)
+    {
+        return Err(io::Error::other(format!(
+            "default branch changed for {}",
+            definition.route
+        )));
+    }
     let path = dir.clone();
     let objects = exec::spawn_blocking(move || {
         gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())

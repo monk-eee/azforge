@@ -24,19 +24,21 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         return Ok(S::OK.into_response());
     }
     let (parts, body) = req.into_parts();
-    let path = parts.uri.path();
-    if crate::azure::route(path) {
-        crate::azure::check_host(&parts.headers)?;
-    }
-    let installation_route = path.starts_with("/octo/")
+    let canonical = crate::azure::canonical_path(app, parts.uri.path(), &parts.headers)?;
+    let path = canonical.as_ref();
+    let git_request = crate::catalog::git_request(&app.repos, path)?;
+    let repository = path.strip_prefix("/repos/").and_then(|s| {
+        let (owner, rest) = s.split_once('/')?;
+        let (name, op) = rest.split_once('/').unwrap_or((rest, ""));
+        Some((owner, name, op))
+    });
+    let installation_route = git_request.is_some_and(|(repo, _)| repo.project.is_none())
         || matches!(path, "/installation/token" | "/rate_limit")
-        || path
-            .strip_prefix("/repos/octo/")
-            .is_some_and(|rest| !matches!(rest.split_once('/'), Some((_, "installation"))));
+        || repository.is_some_and(|(_, _, op)| op != "installation");
     let token = auth::credential(&parts.headers, installation_route)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
-    if let Some((repo, tail)) = crate::catalog::git_request(&app.repos, path)? {
+    if let Some((repo, tail)) = git_request {
         let advertise = tail == "/info/refs" && method == Method::GET;
         let service = if advertise {
             q.get("service").ok_or(S::BAD_REQUEST)?.as_str()
@@ -71,12 +73,16 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         }
         return Ok(S::NO_CONTENT.into_response());
     }
-    if method == Method::POST && path == "/app/installations/42/access_tokens" {
+    if method == Method::POST
+        && let Some(id) = path
+            .strip_prefix("/app/installations/")
+            .and_then(|s| s.strip_suffix("/access_tokens"))
+    {
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
         // Token options are parsed as a single JSON object, not a Git stream.
         let bytes = transport::bounded(body, 16384).await?;
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
-        return auth::issue(app, &bytes).await;
+        return auth::issue(app, id.parse().map_err(|_| S::NOT_FOUND)?, &bytes).await;
     }
     if method != Method::GET {
         return Err(S::METHOD_NOT_ALLOWED);
@@ -92,21 +98,17 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         .and_then(|p| p.strip_suffix("/installation"))
     {
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
-        if account != "octo" {
-            return Err(S::NOT_FOUND);
-        }
-        return installation();
+        return installation(app, account);
     }
-    if let Some(rest) = path.strip_prefix("/repos/octo/") {
-        let (name, op) = rest.split_once('/').unwrap_or((rest, ""));
+    if let Some((owner, name, op)) = repository {
         let repo = app
             .repos
-            .route(&format!("/octo/{name}"))
-            .filter(|r| r.name == name)
+            .route(&format!("/{owner}/{name}"))
+            .filter(|r| r.name == name && r.project.is_none())
             .ok_or(S::NOT_FOUND)?;
         if op == "installation" {
             crate::app_jwt::authorize(app, &parts.headers, &token)?;
-            return installation();
+            return installation(app, owner);
         }
         auth::authorize(app, repo, &token, false).await?;
         return github(app, repo, op, &q).await;
@@ -117,18 +119,22 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     Err(S::NOT_FOUND)
 }
 
-fn installation() -> Reply {
+fn installation(app: &Forge, owner: &str) -> Reply {
+    let id = app.repos.directory.owners.get(owner).ok_or(S::NOT_FOUND)?;
     json_response(
-        json!({"id":42,"app_id":1,"account":{"login":"octo"},"permissions":{"contents":"write"}}),
+        json!({"id":id,"app_id":1,"account":{"login":owner},"permissions":{"contents":"write"}}),
     )
 }
 
 async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
-    let url = format!("{}/repos/octo/{}/{op}", app.github_public_url, repo.name);
+    let url = format!(
+        "{}/repos/{}/{}/{op}",
+        app.github_public_url, repo.owner, repo.name
+    );
     let page = crate::pages::Github::new(q, 30)?;
     if op.is_empty() {
         return json_response(
-            json!({"id":repo.number,"name":repo.name,"full_name":format!("octo/{}",repo.name),"default_branch":"main","clone_url":format!("{}{}",app.github_public_url,repo.route)}),
+            json!({"id":repo.number,"name":repo.name,"full_name":format!("{}/{}",repo.owner,repo.name),"default_branch":repo.default_branch,"clone_url":format!("{}{}",app.github_public_url,repo.route)}),
         );
     }
     if op == "commits" {
@@ -137,7 +143,12 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         {
             return Err(S::BAD_REQUEST);
         }
-        let sha = browse::resolve(repo, q.get("sha").map_or("main", String::as_str)).await?;
+        let sha = browse::resolve(
+            repo,
+            q.get("sha")
+                .map_or(repo.default_branch.as_str(), String::as_str),
+        )
+        .await?;
         let mut commits =
             browse::history(repo, &sha, page.size + 1, page.skip, q.get("path")).await?;
         let more = commits.len() > page.size as usize;
@@ -185,7 +196,12 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         .strip_prefix("contents/")
         .or_else(|| (op == "contents").then_some(""))
     {
-        let sha = browse::resolve(repo, q.get("ref").map_or("main", String::as_str)).await?;
+        let sha = browse::resolve(
+            repo,
+            q.get("ref")
+                .map_or(repo.default_branch.as_str(), String::as_str),
+        )
+        .await?;
         let path = percent_encoding::percent_decode_str(path)
             .decode_utf8()
             .map_err(|_| S::BAD_REQUEST)?;

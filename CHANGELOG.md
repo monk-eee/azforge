@@ -2,6 +2,9 @@
 
 ## 0.1.0
 
+- Use `--config` to choose GitHub owners, installations and repositories
+  or Azure organizations, projects and repositories.
+
 - Unknown Git destinations return `404`. A push never creates a repository.
 
 Azforge's first release candidate runs local GitHub and Azure Repos
