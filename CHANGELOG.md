@@ -47,7 +47,7 @@ the index is being built.
 For everyday Git work, Azforge takes about as long as plain Git served over
 HTTP. Cloning a 172 MiB repository took 2.2 seconds with either server.
 With 32 clones at once, Azforge took 32 seconds and plain Git took 33.
-The first push of a large repository took 6% to 12% longer because Azforge
+The first push of a large repository took 6% to 11% longer because Azforge
 checks every object. The first request for a file's history can also be
 slower than plain Git because it includes an exact commit count.
 [What to expect](https://github.com/monk-eee/azforge/blob/v0.1.0/docs/performance.md)
