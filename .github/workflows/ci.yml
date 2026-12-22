@@ -73,6 +73,16 @@ jobs:
           for pass in {1..9}; do
             cargo test --locked --all-features --test native reads_during_external_maintenance
           done
+      - name: Clone and push with the mounted config and the derived image
+        if: runner.os == 'Linux' && github.head_ref == 'docs/repository-fixtures'
+        shell: bash
+        run: |
+          install -D target/debug/azforge dist/linux/amd64/azforge
+          docker build --target prebuilt -t azforge:proof .
+          docker build --build-arg AZFORGE_IMAGE=azforge:proof -t azforge:garden examples/garden
+          python3 scripts/image-smoke.py azforge:proof --platform linux/amd64
+          python3 scripts/image-smoke.py azforge:proof --platform linux/amd64 --garden mount
+          python3 scripts/image-smoke.py azforge:garden --platform linux/amd64 --garden image
 
   dependencies:
     name: Dependency policy

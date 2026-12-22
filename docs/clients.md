@@ -61,6 +61,24 @@ Azforge doesn't fetch the other repositories. Progress goes to stderr.
 If you stop it, start again with the same arguments. After a successful
 import, you can remove the source. Later pushes change only the managed copy.
 
+### Run the container example
+
+The [garden example](../examples/garden/azforge.toml) starts with an empty
+GitHub repository and an Azure repository containing `pages/README.md`.
+From the checkout, with `AZFORGE_IMAGE` set to the provider image:
+
+```sh
+docker run --rm -p 127.0.0.1:10070:10070 \
+  -v "$PWD/examples/garden:/seed:ro" \
+  -e AZFORGE_CONFIG=/seed/azforge.toml "$AZFORGE_IMAGE"
+```
+
+This discards pushes when the container exits. To keep them, mount a
+separate directory writable by UID 65534 at `/data` and add
+`-e AZFORGE_DATA_DIR=/data`. Never use the input mount for data.
+For a fixed startup command without a mount, use the
+[FSTOP image example](../fstop/README.md#bring-your-own-repositories).
+
 ## Starting the server
 
 Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults

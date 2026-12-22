@@ -1,6 +1,7 @@
 """Exercise a locally loaded Linux image without publishing any ports."""
 
 import argparse
+from pathlib import Path
 import subprocess
 from time import monotonic, sleep
 import uuid
@@ -12,6 +13,8 @@ def main():
     parser.add_argument("--engine", default="docker")
     parser.add_argument("--platform", required=True, choices=("linux/amd64", "linux/arm64"))
     parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--garden", choices=("mount", "image"),
+                        help="Check examples/garden mounted read-only or included in the image")
     args = parser.parse_args()
     name = f"azforge-proof-{uuid.uuid4().hex}"
 
@@ -26,6 +29,10 @@ def main():
     version = engine("run", "--rm", "--name", name + "-version", *options, args.image, "--version")
     if version != f"azforge {args.version}":
         raise SystemExit("unexpected version")
+    if args.garden == "mount":
+        seed = Path(__file__).resolve().parents[1] / "examples" / "garden"
+        options += ("--mount", f"type=bind,src={seed},dst=/seed,readonly",
+                    "--env", "AZFORGE_CONFIG=/seed/azforge.toml")
     engine("create", "--name", name, *options, "--tmpfs", "/proof:rw,mode=1777",
            "--env", "TMPDIR=/proof", args.image)
     try:
@@ -35,16 +42,24 @@ def main():
             if monotonic() >= deadline:
                 raise SystemExit("image did not become healthy")
             sleep(1)
-        engine("exec", "-i", name, "sh", "-eu", script=r"""
+        engine("exec", "-i", name, "sh", "-eus", "--", args.garden or "samples", script=r"""
 test "$(id -u)" -ne 0
 test "$(curl -q --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:10070/readyz)" = 200
 export HOME=/proof GIT_CONFIG_COUNT=2
 export GIT_CONFIG_KEY_0=http.extraHeader
 export GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'fixture:azforge-reader' | base64)"
 export GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false
-git clone --quiet --branch main http://127.0.0.1:10070/acme/site/_git/docs /proof/site
-test "$(git -C /proof/site rev-parse HEAD)" = 9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89
-test "$(cat /proof/site/README.md)" = '# Azforge'
+if [ "$1" = samples ]; then
+  git clone --quiet --branch main http://127.0.0.1:10070/acme/site/_git/docs /proof/site
+  test "$(git -C /proof/site rev-parse HEAD)" = 9fd04c603a4d6f81c92e3b2f4f1e0ab476f9bb89
+  test "$(cat /proof/site/README.md)" = '# Azforge'
+else
+  git clone --quiet --branch main http://127.0.0.1:10070/garden/web/_git/guide /proof/site
+  test "$(cat /proof/site/README.md)" = '# Fern garden'
+  for path in repos/fern/guide/installation garden/_apis/projects; do
+    test "$(curl -q --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:10070/$path")" = 401
+  done
+fi
 cd /proof/site
 for i in $(seq 1 42); do
   printf 'commit refs/heads/probe-%s\ncommitter Fixture <test@example.invalid> 17001000%02d +0000\ndata 4\ntip\nfrom refs/heads/main\n\n' "$i" "$i"
