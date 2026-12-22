@@ -238,7 +238,7 @@ pub(crate) fn branch(v: &str) -> io::Result<()> {
 }
 
 fn key(value: &str) -> (String, u64) {
-    let hash = digest(&SHA256, value.as_bytes());
+    let hash = digest(&SHA256, value.to_ascii_lowercase().as_bytes());
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&hash.as_ref()[..8]);
     // Numeric IDs must round-trip through JavaScript clients.
@@ -250,14 +250,14 @@ fn key(value: &str) -> (String, u64) {
 fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
     let mut defs = Vec::new();
     let mut installations = HashSet::new();
-    let mut owners = HashSet::new();
+    let mut owners = HashMap::new();
     let mut projects = HashSet::new();
     for group in cfg.github {
         let owner = group.owner;
         account(&owner)?;
-        if !owners.insert(owner.to_ascii_lowercase()) {
+        if let Some(previous) = owners.insert(owner.to_ascii_lowercase(), owner.clone()) {
             return Err(io::Error::other(format!(
-                "only one GitHub App installation per owner is supported: {owner}"
+                "duplicate GitHub owners {previous} and {owner} (case-insensitive); only one GitHub App installation per owner is supported"
             )));
         }
         if !installations.insert(group.installation)

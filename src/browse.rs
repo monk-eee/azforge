@@ -39,9 +39,7 @@ impl Default for History {
             plain: Semaphore::new(4),
             // Native walks spend part of their lifetime starting Git and
             // waiting on pipes. Allow overlap without unbounded processes.
-            slots: Semaphore::new(
-                (2 * std::thread::available_parallelism().map_or(2, usize::from)).clamp(4, 16),
-            ),
+            slots: Semaphore::new((2 * *crate::CPUS).clamp(4, 16)),
             needs_graph: AtomicBool::new(true),
         }
     }
@@ -279,6 +277,31 @@ pub async fn history(
     path: Option<&String>,
 ) -> Result<Vec<Commit>, S> {
     filtered(repo, sha, max, skip, path, &Filters::default()).await
+}
+
+pub async fn single_path_page(
+    repo: &Repo,
+    sha: &str,
+    skip: u32,
+    path: &String,
+    filters: &Filters,
+) -> Result<(Vec<Commit>, bool), S> {
+    if skip == 0 && filters == &Filters::default() {
+        let commits = history(repo, sha, 1, 0, Some(path)).await?;
+        let more = match commits.first() {
+            Some(row) => {
+                crate::objects::earlier_change(repo, &row.sha, path.trim_matches('/')).await?
+            }
+            None => Some(false),
+        };
+        if let Some(more) = more {
+            return Ok((commits, more));
+        }
+    }
+    let mut commits = filtered(repo, sha, 2, skip, Some(path), filters).await?;
+    let more = commits.len() > 1;
+    commits.truncate(1);
+    Ok((commits, more))
 }
 
 pub async fn github_page(

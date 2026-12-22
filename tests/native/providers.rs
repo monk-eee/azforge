@@ -283,10 +283,10 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
         );
         if next {
             assert!(
-                response.headers()["link"]
+                !response.headers()["link"]
                     .to_str()
                     .unwrap()
-                    .contains("page=2>; rel=\"last\"")
+                    .contains("rel=\"last\"")
             );
             let page: Value = response.json().unwrap();
             assert_eq!(page.as_array().unwrap().len(), 1);

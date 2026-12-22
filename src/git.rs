@@ -99,7 +99,6 @@ pub async fn seed(
             .await
             .map_err(io::Error::other)??,
     );
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
     // Finish independent imports even when another repository cannot publish.
     let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
         .map(|(index, definition)| {
@@ -112,7 +111,7 @@ pub async fn seed(
                 (index, result)
             }
         })
-        .buffer_unordered(workers.max(2))
+        .buffer_unordered((*crate::CPUS).max(2))
         .collect::<Vec<_>>()
         .await;
     rows.sort_unstable_by_key(|(index, _)| *index);
@@ -164,7 +163,8 @@ async fn open(
                 ],
                 Some(&store_lock),
                 false,
-            )?;
+            )
+            .await?;
             drop(output);
             crate::import::folder(path, &definition.default_branch, &mut input)
                 .await
@@ -237,16 +237,23 @@ async fn open(
 }
 
 async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
+    let (staged, dir) = (staged.to_owned(), dir.to_owned());
+    exec::spawn_blocking(move || publish_blocking(&staged, &dir))
+        .await
+        .map_err(io::Error::other)?
+}
+
+pub(crate) fn publish_blocking(staged: &Path, dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
     for millis in [20, 40, 80, 160, 320, 400] {
-        match fs::rename(staged, dir).await {
+        match std::fs::rename(staged, dir) {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+                std::thread::sleep(std::time::Duration::from_millis(millis));
             }
             result => return result,
         }
     }
-    fs::rename(staged, dir).await
+    std::fs::rename(staged, dir)
 }
 
 #[cfg(all(windows, test))]
@@ -349,14 +356,22 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
 pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    pub(crate) fn spawn(cmd: Command) -> io::Result<Self> {
-        let mut command = CommandWrap::from(cmd);
-        command.wrap(KillOnDrop);
-        #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
-        #[cfg(unix)]
-        command.wrap(process_wrap::tokio::ProcessGroup::leader());
-        command.spawn().map(Self)
+    // Async workers are pinned to one core each, and on Linux a child keeps
+    // its parent's pin: Git started there would run all its threads on that
+    // core. The runtime unpins every blocking thread as it starts, even one
+    // created by a pinned worker, and starting a process blocks anyway.
+    pub(crate) async fn spawn(cmd: Command) -> io::Result<Self> {
+        exec::spawn_blocking(move || {
+            let mut command = CommandWrap::from(cmd);
+            command.wrap(KillOnDrop);
+            #[cfg(windows)]
+            command.wrap(process_wrap::tokio::JobObject);
+            #[cfg(unix)]
+            command.wrap(process_wrap::tokio::ProcessGroup::leader());
+            command.spawn().map(Self)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 
@@ -413,7 +428,7 @@ pub(crate) fn git_command(dir: &Path) -> Command {
     cmd
 }
 
-fn spawn(
+async fn spawn(
     dir: &Path,
     args: &[&str],
     store_lock: Option<&std::fs::File>,
@@ -435,7 +450,7 @@ fn spawn(
     {
         cmd.stderr(Stdio::from(lock.try_clone()?));
     }
-    let mut child = ProcessTree::spawn(cmd)?;
+    let mut child = ProcessTree::spawn(cmd).await?;
     let stdin = child
         .0
         .stdin()
@@ -450,7 +465,7 @@ fn spawn(
 }
 
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false)?;
+    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false).await?;
     let mut result = Vec::new();
     tokio::try_join!(
         async {
@@ -553,7 +568,8 @@ impl Repo {
     }
 
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
-        let (mut child, stdin, mut stdout) = spawn(&self.dir, args, Some(&self.store_lock), false)?;
+        let (mut child, stdin, mut stdout) =
+            spawn(&self.dir, args, Some(&self.store_lock), false).await?;
         drop(stdin);
         let status = tokio::select! {
             () = self.background_stop.wait() => {
@@ -626,8 +642,9 @@ impl Repo {
     }
 
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
-        let (mut child, stdin, stdout) =
-            spawn(&self.dir, args, None, false).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        let (mut child, stdin, stdout) = spawn(&self.dir, args, None, false)
+            .await
+            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         drop(stdin);
         let (tx, rx) = mpsc::channel(1);
         let task = exec::spawn(async move {
@@ -710,17 +727,20 @@ impl Repo {
             None
         };
         let repo = self.clone();
-        let (mut child, stdin, stdout) = spawn(
-            &self.dir,
-            &args,
-            writer.then_some(self.store_lock.as_ref()),
-            v2,
-        )
-        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         // Allow the pipe to run ahead while Hyper flushes a socket write.
         let (tx, rx) = mpsc::channel(4);
         let task = exec::spawn(async move {
             let _transfer = transfer;
+            // Start Git here so the guards above outlive it even if the
+            // request goes away first.
+            let (mut child, stdin, stdout) = spawn(
+                &repo.dir,
+                &args,
+                writer.then_some(repo.store_lock.as_ref()),
+                v2,
+            )
+            .await
+            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
             let mut guard = None;
             let mut stdout = stdout;
             let input_publish = input.publication.clone();
@@ -843,6 +863,33 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "A failed worker or child must fail this test"
+    )]
+    fn git_can_use_every_core_when_started_from_a_pinned_worker() {
+        use azuniverse_runtime::{BootOptions, boot};
+        let cores = |status: &str| {
+            let list = status.lines().find(|l| l.starts_with("Cpus_allowed_list:"));
+            list.unwrap().to_owned()
+        };
+        let before = cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
+        let child = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
+            let mut cmd = Command::new("cat");
+            cmd.arg("/proc/self/status").stdout(Stdio::piped());
+            let mut tree = ProcessTree::spawn(cmd).await.unwrap();
+            let mut status = String::new();
+            let mut out = tree.0.stdout().take().unwrap();
+            out.read_to_string(&mut status).await.unwrap();
+            tree.0.wait().await.unwrap();
+            status
+        })
+        .unwrap();
+        assert_eq!(cores(&child), before);
+    }
+
     #[tokio::test]
     async fn cancellation_closes_grandchild_socket() -> io::Result<()> {
         use tokio::net::{TcpListener, TcpStream};
@@ -867,7 +914,7 @@ mod tests {
             "AZFORGE_TEST_CHILD_PORT",
             listener.local_addr()?.port().to_string(),
         );
-        let tree = ProcessTree::spawn(cmd)?;
+        let tree = ProcessTree::spawn(cmd).await?;
         let (mut socket, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
         drop(tree);
         let result = timeout(Duration::from_secs(5), socket.read(&mut [0])).await?;

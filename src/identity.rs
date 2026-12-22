@@ -74,7 +74,7 @@ impl Options {
         for grant in &mut self.azure_member {
             grant.project = dir
                 .projects
-                .get(&grant.project)
+                .get(&grant.project.to_ascii_lowercase())
                 .and_then(Clone::clone)
                 .ok_or_else(|| {
                     io::Error::other(format!(

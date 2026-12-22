@@ -18,7 +18,13 @@ pub struct Grant {
     issuer: String,
     expires: i64,
 }
-pub type Tokens = HashMap<String, Grant>;
+#[derive(Default, Deserialize)]
+#[serde(transparent)]
+pub struct Tokens {
+    grants: HashMap<String, Grant>,
+    #[serde(skip)]
+    dirty: bool,
+}
 
 fn identity(keys: &crate::app_jwt::Keys, id: u64) -> String {
     keys.get(&id).map_or_else(
@@ -34,13 +40,40 @@ pub async fn load(
     now: i64,
 ) -> std::io::Result<Tokens> {
     let Some(path) = path else {
-        return Ok(Tokens::new());
+        return Ok(Tokens::default());
     };
-    let mut tokens: Tokens = match tokio::fs::symlink_metadata(path).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Tokens::new()),
+    let store = path.to_owned();
+    let current = azuniverse_runtime::exec::spawn_blocking(move || {
+        for entry in std::fs::read_dir(
+            store
+                .parent()
+                .ok_or_else(|| std::io::Error::other("invalid grant store path"))?,
+        )? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".azforge-grants-tmp-")
+                && entry.file_type()?.is_file()
+                && std::fs::remove_file(entry.path()).is_err()
+            {
+                eprintln!("could not remove staged grant file");
+            }
+        }
+        let pending = store.with_extension("next");
+        match pending.symlink_metadata() {
+            Ok(_) => Ok(pending),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(store),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let mut tokens: Tokens = match tokio::fs::symlink_metadata(&current).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Tokens::default()),
         Err(e) => return Err(e),
         Ok(meta) if meta.is_file() => {
-            let path = path.to_owned();
+            let path = current.clone();
             azuniverse_runtime::exec::spawn_blocking(move || {
                 let input = std::io::BufReader::new(std::fs::File::open(path)?);
                 serde_json::from_reader(input).map_err(std::io::Error::other)
@@ -50,8 +83,8 @@ pub async fn load(
         }
         _ => return Err(std::io::Error::other("invalid installation grant store")),
     };
-    let before = tokens.len();
-    tokens.retain(|_, grant| {
+    let before = tokens.grants.len();
+    tokens.grants.retain(|_, grant| {
         grant.expires > now
             && directory
                 .installations
@@ -62,10 +95,12 @@ pub async fn load(
                         && allowed(&installed.permissions, &grant.permissions)
                 })
     });
-    if tokens.len() != before {
+    if tokens.grants.len() != before || current != path {
         let path = path.to_owned();
         return azuniverse_runtime::exec::spawn_blocking(move || {
-            save(&path, &tokens)?;
+            if let Err(e) = save(&path, &mut tokens) {
+                eprintln!("could not compact installation grant store: {e}");
+            }
             Ok(tokens)
         })
         .await
@@ -74,26 +109,35 @@ pub async fn load(
     Ok(tokens)
 }
 
-fn save(path: &std::path::Path, tokens: &Tokens) -> std::io::Result<()> {
+fn save(path: &std::path::Path, tokens: &mut Tokens) -> std::io::Result<()> {
     use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(
-        path.parent()
-            .ok_or_else(|| std::io::Error::other("invalid grant store path"))?,
-    )?;
+    tokens.dirty = true;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".azforge-grants-tmp-")
+        .tempfile_in(
+            path.parent()
+                .ok_or_else(|| std::io::Error::other("invalid grant store path"))?,
+        )?;
     {
         let mut out = std::io::BufWriter::new(&mut tmp);
-        serde_json::to_writer(&mut out, tokens)?;
+        serde_json::to_writer(&mut out, &tokens.grants)?;
         out.flush()?;
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    // Commit to one known location first. If a reader prevents replacement,
+    // restart always uses this newer snapshot, never the stale one.
+    let pending = path.with_extension("next");
+    tmp.persist(&pending)?;
+    tokens.dirty = false;
+    if let Err(e) = crate::git::publish_blocking(&pending, path) {
+        eprintln!("installation grants committed to pending snapshot: {e}");
+    }
     Ok(())
 }
 
 // Reads check expiry against the clock, independently of housekeeping.
 pub async fn reap(app: &Forge, stop: azuniverse_runtime::Shutdown) -> std::io::Result<()> {
     let interval = std::time::Duration::from_secs(app.ttl.min(60).into());
-    let mut retry = false;
     loop {
         tokio::select! {
             ()=stop.wait()=>return Ok(()),
@@ -101,21 +145,20 @@ pub async fn reap(app: &Forge, stop: azuniverse_runtime::Shutdown) -> std::io::R
         }
         let mut tokens = app.tokens.clone().lock_owned().await;
         let now = OffsetDateTime::from(app.clock.now()).unix_timestamp();
-        if !retry && !tokens.values().any(|g| g.expires <= now) {
+        if !tokens.dirty && !tokens.grants.values().any(|g| g.expires <= now) {
             continue;
         }
         let path = app.token_file.clone();
         let result = azuniverse_runtime::exec::spawn_blocking(move || {
-            tokens.retain(|_, g| g.expires > now);
+            tokens.grants.retain(|_, g| g.expires > now);
             if let Some(path) = path {
-                save(&path, &tokens)?
+                save(&path, &mut tokens)?
             }
             Ok::<_, std::io::Error>(())
         })
         .await;
-        retry = !matches!(result, Ok(Ok(())));
-        if retry {
-            eprintln!("failed to persist installation grant expiry; will retry");
+        if !matches!(result, Ok(Ok(()))) {
+            eprintln!("failed to persist installation grants; will retry");
         }
     }
 }
@@ -127,22 +170,25 @@ async fn update(app: &Forge, key: String, grant: Option<Grant>) -> Result<(), S>
     let now = OffsetDateTime::from(app.clock.now()).unix_timestamp();
     let path = app.token_file.clone();
     let update = move || {
-        if grant.is_none() && !tokens.get(&key).is_some_and(|g| g.expires > now) {
+        if grant.is_none() && !tokens.grants.get(&key).is_some_and(|g| g.expires > now) {
             return Err(S::UNAUTHORIZED);
         }
-        tokens.retain(|_, g| g.expires > now);
-        let old = if let Some(grant) = grant {
-            tokens.insert(key.clone(), grant)
+        tokens.grants.retain(|_, g| g.expires > now);
+        let issuing = grant.is_some();
+        if let Some(grant) = grant {
+            tokens.grants.insert(key.clone(), grant);
         } else {
-            Some(tokens.remove(&key).ok_or(S::UNAUTHORIZED)?)
-        };
+            tokens.grants.remove(&key).ok_or(S::UNAUTHORIZED)?;
+        }
         if let Some(path) = path
-            && save(&path, &tokens).is_err()
+            && save(&path, &mut tokens).is_err()
         {
-            if let Some(old) = old {
-                tokens.insert(key, old);
+            if issuing {
+                tokens.grants.remove(&key);
             } else {
-                tokens.remove(&key);
+                eprintln!(
+                    "grant revoked in memory only; persistence failed, restart may restore it"
+                );
             }
             return Err(S::INTERNAL_SERVER_ERROR);
         }
@@ -207,6 +253,7 @@ pub async fn installation(
 ) -> Result<Option<Access>, S> {
     let tokens = app.tokens.lock().await;
     let grant = tokens
+        .grants
         .get(&crate::pages::fingerprint(token.as_bytes()))
         .ok_or(S::UNAUTHORIZED)?;
     if grant.expires <= OffsetDateTime::from(app.clock.now()).unix_timestamp() {

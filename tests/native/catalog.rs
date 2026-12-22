@@ -54,6 +54,215 @@ fn grant(app: &Server, id: u64, body: Value, status: u16) -> Value {
 }
 
 #[test]
+fn restart_preserves_mixed_case_routes_and_ids() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let first = CONFIG
+        .replace("fern", "FeRn")
+        .replace("guide", "GuIdE")
+        .replace("web", "Web");
+    let app = launch(root.path(), &first);
+    let token = grant(&app, 17, json!({"repositories":["guide"]}), 201)["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let meta = app.get("/repos/fern/guide", &token, 200);
+    let sha = publish(
+        root.path(),
+        meta["clone_url"].as_str().unwrap(),
+        "trunk",
+        &token,
+    );
+    let azure = app.get(
+        "/garden/web/_apis/git/repositories/guide?api-version=7.0",
+        "azforge-reader",
+        200,
+    );
+    drop(app);
+    let app = launch(root.path(), CONFIG);
+    assert_eq!(app.get("/repos/fern/guide", &token, 200)["id"], meta["id"]);
+    assert_eq!(
+        app.get("/repos/fern/guide/commits/trunk", &token, 200)["sha"],
+        sha
+    );
+    let reopened = app.get(
+        "/garden/web/_apis/git/repositories/guide?api-version=7.0",
+        "azforge-reader",
+        200,
+    );
+    assert_eq!(reopened["id"], azure["id"]);
+    assert_eq!(reopened["project"]["id"], azure["project"]["id"]);
+}
+
+#[test]
+fn short_project_grants_must_be_unique_regardless_of_case() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        CONFIG.replacen("project=\"web\"", "project=\"Web\"", 1),
+    )
+    .unwrap();
+    let output = Server::command()
+        .arg("--config")
+        .arg(config)
+        .args([
+            "--azure-issuer",
+            "synthetic",
+            "--azure-jwks",
+            "http://127.0.0.1:1/keys",
+            "--azure-member",
+            "appid:reader:web:read",
+            "--shutdown-on-stdin-eof",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous Azure project: web"));
+}
+
+#[test]
+fn legacy_host_accepts_short_rest_project_paths() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = launch(root.path(), CONFIG);
+    let response = app
+        .http
+        .get(format!(
+            "{}/web/_apis/git/repositories?api-version=7.1",
+            app.git
+        ))
+        .header("host", "garden.visualstudio.com")
+        .bearer_auth("azforge-reader")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().unwrap()["count"], 2);
+}
+
+#[test]
+fn mixed_case_git_marker_checks_legacy_organization() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = launch(root.path(), CONFIG);
+    for marker in ["_git", "_Git", "_GIT"] {
+        for service in ["git-upload-pack", "git-receive-pack"] {
+            let base = format!("{}/garden/web/{marker}/guide", app.git);
+            for request in [
+                app.http.get(format!("{base}/info/refs?service={service}")),
+                app.http.post(format!("{base}/{service}")),
+            ] {
+                let response = request
+                    .header("host", "fern.visualstudio.com")
+                    .bearer_auth("azforge-writer")
+                    .send()
+                    .unwrap();
+                assert_eq!(response.status(), 403);
+            }
+        }
+    }
+    for prefix in ["garden/web", "web", "DefaultCollection/web"] {
+        let response = app
+            .http
+            .get(format!(
+                "{}/{prefix}/_GIT/guide/info/refs?service=git-upload-pack",
+                app.git
+            ))
+            .header("host", "garden.visualstudio.com")
+            .bearer_auth("azforge-reader")
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+}
+
+#[test]
+fn failed_snapshot_write_reports_failure_but_does_not_reauthorize() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(root.path(), None);
+    let token = app.token(json!({}));
+    let blocked = root.path().join(".azforge-grants.next");
+    fs::create_dir(&blocked).unwrap();
+    let response = app
+        .http
+        .delete(format!("{}/installation/token", app.git))
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    app.get("/repos/octo/docs", &token, 401);
+    fs::remove_dir(blocked).unwrap();
+    app.token(json!({}));
+    drop(app);
+    Server::start(root.path(), None).get("/repos/octo/docs", &token, 401);
+}
+
+#[cfg(windows)]
+fn deny_replacement(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_snapshot_cannot_restore_a_revoked_grant() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(root.path(), None);
+    let token = app.token(json!({}));
+    let lock = deny_replacement(&root.path().join(".azforge-grants"));
+    let revoked = app
+        .http
+        .delete(format!("{}/installation/token", app.git))
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    app.get("/repos/octo/docs", &token, 401);
+    assert_eq!(revoked.status(), 204);
+    let second = app.token(json!({}));
+    drop(app);
+    let app = Server::start(root.path(), None);
+    app.get("/repos/octo/docs", &token, 401);
+    app.get("/repos/octo/docs", &second, 200);
+    drop(app);
+    drop(lock);
+    let app = Server::start(root.path(), None);
+    app.get("/repos/octo/docs", &token, 401);
+    app.get("/repos/octo/docs", &second, 200);
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_expired_snapshot_does_not_block_startup() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(root.path(), None);
+    let token = app.token(json!({}));
+    drop(app);
+    let store = root.path().join(".azforge-grants");
+    let mut data: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    for grant in data.as_object_mut().unwrap().values_mut() {
+        grant["expires"] = json!(0)
+    }
+    fs::write(&store, data.to_string()).unwrap();
+    let _lock = deny_replacement(&store);
+    let app = Server::start(root.path(), None);
+    app.get("/repos/octo/docs", &token, 401);
+}
+
+#[test]
+fn restart_removes_only_staged_grant_files() {
+    let root = tempfile::tempdir_in(".").unwrap();
+    let staged = root.path().join(".azforge-grants-tmp-abcdef");
+    let other = root.path().join(".tmpabcdef");
+    for path in [&staged, &other] {
+        fs::write(path, b"pending").unwrap()
+    }
+    let _app = Server::start(root.path(), None);
+    assert!(!staged.exists());
+    assert!(other.exists());
+}
+
+#[test]
 fn independent_app_issuers_and_grants_survive_only_matching_configuration() {
     let root = tempfile::tempdir_in(".").unwrap();
     let mut config = CONFIG.to_string();
@@ -368,6 +577,7 @@ fn bad_catalog_and_unknown_grants_are_startup_errors() {
         .output()
         .unwrap();
     assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("fern and FeRn"));
     assert!(
         String::from_utf8_lossy(&duplicate.stderr)
             .contains("one GitHub App installation per owner")
