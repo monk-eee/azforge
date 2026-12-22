@@ -124,6 +124,22 @@ fn stalled(base: &str, request: &str) -> TcpStream {
 }
 
 #[test]
+fn idle_headers_cannot_exhaust_readiness() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let _idle: Vec<_> = (0..128)
+        .map(|_| stalled(&app.git, "GET / HTTP/1.1\r\n"))
+        .collect();
+    let ready = app
+        .http
+        .get(format!("{}/readyz", app.git))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .unwrap();
+    assert_eq!(ready.status(), 200);
+}
+
+#[test]
 fn stalled_issuance_does_not_starve_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);
@@ -202,28 +218,73 @@ fn incomplete_headers_do_not_hold_the_store_on_shutdown() {
     drop(Server::start(dir.path(), None));
 }
 
-fn import(dir: &Path, branches: bool) {
+fn import(dir: &Path, branches: bool, count: usize, base: &str) {
     let mut child = Command::new("git")
         .current_dir(dir)
+        .arg(if dir.join(".git").is_dir() {
+            "--git-dir=.git"
+        } else {
+            "--git-dir=."
+        })
         .args(["fast-import", "--quiet"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    for n in 0..60 {
+    for n in 0..count {
         let name = if branches {
             format!("many-{n}")
         } else {
             "main".to_owned()
         };
-        writeln!(input,"commit refs/heads/{name}\ncommitter Fixture <fixture@example.invalid> 17000100{n:02} +0000\ndata 6\nlocal").unwrap();
+        writeln!(input,"commit refs/heads/{name}\ncommitter Fixture <fixture@example.invalid> {} +0000\ndata 6\nlocal",1700010000+n).unwrap();
         if n == 0 || branches {
-            writeln!(input, "from refs/remotes/origin/main").unwrap()
+            writeln!(input, "from {base}").unwrap()
         }
         writeln!(input).unwrap();
     }
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn clone_large_negotiation_with_small_post_buffer() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    drop(Server::start(&store, None));
+    // Seed many distinct tips offline rather than timing a 1,500-ref push.
+    import(&store.join("az-site"), true, 1500, "refs/heads/main");
+    let app = Server::start(&store, None);
+    let url = format!("{}/acme/site/_git/docs", app.git);
+    let response = app
+        .http
+        .post(format!("{url}/git-upload-pack"))
+        .bearer_auth("azforge-reader")
+        .body("0000")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.bytes().unwrap().is_empty());
+    git(
+        dir.path(),
+        "azforge-reader",
+        &["-c", "http.postBuffer=65536", "clone", &url, "clone"],
+        true,
+    );
+    assert_eq!(
+        git(
+            &dir.path().join("clone"),
+            "",
+            &["rev-parse", "origin/many-1499"],
+            true
+        ),
+        git(
+            &store.join("az-site"),
+            "",
+            &["rev-parse", "many-1499"],
+            true
+        )
+    );
 }
 
 #[test]
@@ -234,7 +295,7 @@ fn real_git_clone_many_heads() {
     let url = format!("{}/acme/site/_git/docs", app.git);
     git(root, "azforge-reader", &["clone", &url, "writer"], true);
     let work = root.join("writer");
-    import(&work, true);
+    import(&work, true, 60, "refs/remotes/origin/main");
     git(&work, "azforge-writer", &["push", "--all", "origin"], true);
     git(root, "azforge-reader", &["clone", &url, "fresh"], true);
     assert_eq!(
@@ -258,7 +319,7 @@ fn real_git_fetch_with_local_history() {
         git(root, "azforge-reader", &["clone", &url, who], true);
     }
     let local = root.join("reader");
-    import(&local, false);
+    import(&local, false, 60, "refs/remotes/origin/main");
     let remote = root.join("writer");
     git(
         &remote,
@@ -289,6 +350,25 @@ fn rejected_compression_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);
     let url = format!("{}/acme/site/_git/docs/git-upload-pack", app.git);
+    let member = |bytes: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    for (encoded, status) in [
+        (member(b"0000"), 200),
+        ([member(b"00"), member(b"00")].concat(), 400),
+    ] {
+        let response = app
+            .http
+            .post(&url)
+            .bearer_auth("azforge-reader")
+            .header("Content-Encoding", "gzip")
+            .body(encoded)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::copy(
         &mut std::io::repeat(0).take(8 * 1024 * 1024 + 1),
