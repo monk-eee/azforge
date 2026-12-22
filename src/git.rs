@@ -354,6 +354,7 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     let mut pending = vec![dir.to_owned()];
     let mut locks = Vec::new();
     let mut incoming = Vec::new();
+    let objects = dir.join("objects");
     while let Some(path) = pending.pop() {
         if !fs::symlink_metadata(&path)?.is_dir() {
             return Err(io::Error::other("not a managed repository directory"));
@@ -369,22 +370,26 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
                 continue;
             }
             let meta = fs::symlink_metadata(entry.path())?;
+            // Git names its unfinished packs, indexes, graphs and objects this
+            // way and leaves them behind when it is killed.
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let unfinished = startup
+                && entry.path().starts_with(&objects)
+                && (name.starts_with("tmp_")
+                    || name.starts_with(".tmp-")
+                    || name.starts_with("packs_")
+                        && entry.path().parent() == Some(objects.join("info").as_path()));
             if meta.is_dir() {
-                if entry.path().parent() == Some(dir.join("objects").as_path())
-                    && quarantine(&entry.file_name())
+                if entry.path().parent() == Some(objects.as_path())
+                    && (unfinished || quarantine(&entry.file_name()))
                 {
                     incoming.push(entry.path());
                 }
                 pending.push(entry.path())
             } else if !meta.is_file() {
                 return Err(io::Error::other("unsupported repository entry"));
-            } else if entry.path().extension().is_some_and(|ext| ext == "lock")
-                || (startup
-                    && entry.path().parent() == Some(dir.join("objects/pack").as_path())
-                    && ["tmp_pack_", "tmp_idx_", "tmp_rev_", ".tmp-"]
-                        .iter()
-                        .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix)))
-            {
+            } else if unfinished || entry.path().extension().is_some_and(|ext| ext == "lock") {
                 locks.push(entry.path());
             }
         }

@@ -641,6 +641,66 @@ fn restart_cleans_real_abandoned_receive_pack_quarantine() {
     assert!(!abandoned.exists() && !legacy.exists());
 }
 
+#[test]
+fn restart_cleans_an_index_cut_off_by_a_kill() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    drop(Server::start(&store, None));
+    let repo = store.join("az-site");
+    let main = git(&repo, "", &["rev-parse", "main"], true);
+    import(&repo, false, 20_000, &main);
+    let graphs = repo.join("objects/info/commit-graphs");
+    let partial = || {
+        std::fs::read_dir(&graphs)
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap())
+            .find(|e| e.file_name().to_string_lossy().starts_with("tmp_graph_"))
+            .map(|e| e.path())
+    };
+    // Kill Git itself, not Git for Windows' cmd\git.exe launcher.
+    #[cfg(windows)]
+    let executable = Path::new(&git(&repo, "", &["--exec-path"], true)).join("../../bin/git.exe");
+    #[cfg(not(windows))]
+    let executable = std::path::PathBuf::from("git");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    // The file exists only briefly, so try until a kill lands in time.
+    let left = loop {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = std::fs::remove_dir_all(&graphs);
+        let mut git = Command::new(&executable)
+            .current_dir(&repo)
+            .args(["commit-graph", "write", "--reachable", "--split"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while partial().is_none() && git.try_wait().unwrap().is_none() {}
+        let _ = git.kill();
+        git.wait().unwrap();
+        if let Some(path) = partial() {
+            break path;
+        }
+    };
+    // Other names Git uses for unfinished files among its objects.
+    let others = [
+        "objects/pack/tmp_bitmap_cut",
+        "objects/pack/tmp_mtimes_cut",
+        "objects/pack/multi-pack-index.d/tmp_midx_cut",
+        "objects/ab/tmp_obj_cut",
+        "objects/info/packs_cut",
+    ]
+    .map(|name| repo.join(name));
+    for path in &others {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"interrupted").unwrap();
+    }
+    drop(Server::start(&store, None));
+    for path in others.iter().chain([&left]) {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    git(&repo, "", &["fsck", "--full"], true);
+}
+
 fn quarantine(repo: &Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(repo.join("objects"))
         .unwrap()
