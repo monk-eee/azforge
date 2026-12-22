@@ -149,6 +149,23 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
                 .map_or(repo.default_branch.as_str(), String::as_str),
         )
         .await?;
+        // Asking for a second match can double a cold path walk. Prove
+        // whether the link is needed from the first match when possible.
+        if page.size == 1
+            && page.skip == 0
+            && let Some(path) = q.get("path").filter(|p| !p.trim_matches('/').is_empty())
+        {
+            let commits = browse::history(repo, &sha, 1, 0, Some(path)).await?;
+            let more = match commits.first() {
+                Some(row) => {
+                    crate::objects::earlier_change(repo, &row.sha, path.trim_matches('/')).await?
+                }
+                None => Some(false),
+            };
+            if let Some(more) = more {
+                return page.reply(&url, q, Value::Array(github_commits(commits)), more);
+            }
+        }
         let mut commits =
             browse::history(repo, &sha, page.size + 1, page.skip, q.get("path")).await?;
         let more = commits.len() > page.size as usize;
