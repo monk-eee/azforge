@@ -3,7 +3,8 @@
 ## 0.1.0
 
 - Start with a folder snapshot or import the history of a local bare
-  repository. Later runs keep your pushes.
+  repository. Folder imports preserve the owner's execute bit on Unix.
+  Later runs keep your pushes without needing the original source.
 
 - Use `--config` to choose GitHub owners, installations and repositories
   or Azure organizations, projects and repositories.

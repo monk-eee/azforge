@@ -7,6 +7,10 @@ Start with the [README example](../README.md#use-your-own-repository-names).
 Add one `[[github]]` section per owner and one `[[azure]]` per organization
 and project. Add entries to `repositories` for more names. Use letters,
 digits, dots, hyphens and underscores. Don't append `.git` to a name.
+GitHub repositories can start with a dot, as in
+[`.github`](https://docs.github.com/en/communities/setting-up-your-project-for-healthy-contributions/creating-a-default-community-health-file).
+[Azure Repos](https://learn.microsoft.com/en-us/azure/devops/organizations/settings/naming-restrictions?view=azure-devops)
+doesn't allow a leading dot. Neither provider accepts `.` or `..`.
 Set `default_branch = "trunk"` beside `name` before the first push if
 your branch isn't `main`.
 
@@ -27,7 +31,9 @@ name alone works only if it's unique. Use `/garden/web/_git/guide` or
 Use the same data directory on restart. Azforge applies the current access
 rules and adds missing repositories without replacing pushes. Removing a
 name hides it, not its data. Add it back with the original default branch
-to reopen it.
+to reopen it. Once a folder or bare repository has been imported, Azforge
+doesn't check its source again. Branch and tag lookups are case-sensitive,
+even when the filesystem isn't.
 
 ### Start with a folder
 
@@ -41,9 +47,15 @@ azforge serve --import github:fern/guide --folder ./pages --data-dir ./demo
 This creates installation `42`. Use `azure:garden/web/guide` instead for
 Azure's sample reader and writer. Use a separate folder of synthetic files:
 Azforge skips `.git` but includes ignored and untracked files. It reads
-regular files as bytes, without running filters, following links or writing
-to the source. Keep the input still while importing. A failed import won't
-serve an incomplete repository. Fix the input and start again.
+regular files as bytes without running filters or writing to the source.
+On Unix the owner's execute bit makes the file executable in Git. Windows
+has no equivalent bit, so folder imports there use `100644` for every file.
+Use a bare repository to keep the original Git modes on Windows.
+
+Parent directories can be links, but the folder itself and its contents
+can't be links or special files. Keep the input still during import.
+If one import fails, Azforge finishes the others without serving a partial
+set. Fix the reported path and restart with the same data directory.
 
 ### Start with history
 
