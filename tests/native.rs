@@ -13,10 +13,14 @@ use std::{
     time::Duration,
 };
 
+#[path = "native/bare.rs"]
+mod bare;
 #[path = "native/catalog.rs"]
 mod catalog;
 #[path = "native/identity.rs"]
 mod identity;
+#[path = "native/import.rs"]
+mod import;
 #[path = "native/providers.rs"]
 mod providers;
 #[path = "native/regressions.rs"]

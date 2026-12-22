@@ -26,6 +26,41 @@ rules and adds missing repositories without replacing pushes. Removing a
 name hides it, not its data. Add it back with the original default branch
 to reopen it.
 
+### Start with a folder
+
+Add `folder = "pages"` beside `name` to make one commit from that folder.
+Paths in TOML are relative to the file, not your shell. Or skip TOML:
+
+```sh
+azforge serve --import github:fern/guide --folder ./pages --data-dir ./demo
+```
+
+This creates installation `42`. Use `azure:garden/web/guide` instead for
+Azure's sample reader and writer. Use a separate folder of synthetic files:
+Azforge skips `.git` but includes ignored and untracked files. It reads
+regular files as bytes, without running filters, following links or writing
+to the source. Keep the input still while importing. A failed import won't
+serve an incomplete repository. Fix the input and start again.
+
+### Start with history
+
+```sh
+azforge serve --import github:fern/guide --bare ./guide.git --data-dir ./history
+```
+
+Or put `bare = "guide.git"` beside `name` in TOML. Leave out `folder` and
+`default_branch`: the source's `HEAD` names the default branch. Use a
+complete, local bare Git repository with SHA-1 objects and loose or packed
+refs. Don't point this at a checkout, a `.git` folder, a shallow or partial
+clone, or a repository that borrows objects from another one.
+
+Keep the source still during import. A read-only mount works. Azforge reads
+the refs and streams reachable objects into its own store, without using
+your Git settings, hooks or remotes. Submodule entries stay in the tree;
+Azforge doesn't fetch the other repositories. Progress goes to stderr.
+If you stop it, start again with the same arguments. After a successful
+import, you can remove the source. Later pushes change only the managed copy.
+
 ## Starting the server
 
 Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults

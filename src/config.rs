@@ -1,4 +1,5 @@
 use crate::catalog::{Definition, samples};
+use crate::import::{Source, relative};
 use azuniverse_seed::load_seed_file;
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
@@ -44,6 +45,87 @@ fn enabled() -> bool {
 struct Repository {
     name: String,
     default_branch: Option<String>,
+    folder: Option<String>,
+    bare: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct Import {
+    /// One local repository: github:owner/repo or azure:org/project/repo
+    #[arg(long, requires = "source", conflicts_with = "config")]
+    import: Option<String>,
+    /// Snapshot regular files without importing .git
+    #[arg(long, requires = "import", group = "source")]
+    folder: Option<std::path::PathBuf>,
+    /// Import all refs and reachable history from a local bare repository
+    #[arg(long, requires = "import", group = "source")]
+    bare: Option<std::path::PathBuf>,
+}
+
+impl Import {
+    pub fn load(self, path: Option<&Path>, root: &Path) -> io::Result<Vec<Definition>> {
+        let rows = if let Some(target) = self.import {
+            let parts = target.split('/').collect::<Vec<_>>();
+            let (org, project, repo) = match parts.as_slice() {
+                [owner, name] if owner.starts_with("github:") => (&owner[7..], None, *name),
+                [org, project, name] if org.starts_with("azure:") => {
+                    (&org[6..], Some(*project), *name)
+                }
+                _ => {
+                    return Err(io::Error::other(
+                        "use github:owner/repo or azure:org/project/repo",
+                    ));
+                }
+            };
+            let repository = Repository {
+                name: repo.into(),
+                default_branch: None,
+                folder: None,
+                bare: None,
+            };
+            let cfg = if let Some(project) = project {
+                Config {
+                    github: vec![],
+                    azure: vec![Azure {
+                        organization: org.into(),
+                        project: project.into(),
+                        repositories: vec![repository],
+                        sample_logins: true,
+                    }],
+                }
+            } else {
+                Config {
+                    github: vec![Github {
+                        owner: org.into(),
+                        installation: 42,
+                        repositories: vec![repository],
+                    }],
+                    azure: vec![],
+                }
+            };
+            let mut defs = definitions(cfg, Path::new("."))?;
+            if let Some(id) = defs[0].installation {
+                eprintln!("GitHub installation: {id}");
+            }
+            defs[0].source = self
+                .folder
+                .map(Source::Folder)
+                .or_else(|| self.bare.map(Source::Bare));
+            defs
+        } else if let Some(path) = path {
+            let cfg: Config =
+                load_seed_file(path, std::fs::metadata(path)?.len()).map_err(io::Error::other)?;
+            definitions(cfg, path.parent().unwrap_or(Path::new(".")))?
+        } else {
+            samples()
+        };
+        for def in &rows {
+            if let Some(input) = &def.source {
+                input.check(root)?;
+            }
+        }
+        Ok(rows)
+    }
 }
 
 fn name(v: &str) -> io::Result<()> {
@@ -81,7 +163,7 @@ fn account(v: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn branch(v: &str) -> io::Result<()> {
+pub(crate) fn branch(v: &str) -> io::Result<()> {
     if v.starts_with('-')
         || v.ends_with('.')
         || v.contains("..")
@@ -109,12 +191,7 @@ fn key(value: &str) -> (String, u64) {
     (id, number)
 }
 
-pub fn load(path: Option<&Path>) -> io::Result<Vec<Definition>> {
-    let Some(path) = path else {
-        return Ok(samples());
-    };
-    let cfg: Config =
-        load_seed_file(path, std::fs::metadata(path)?.len()).map_err(io::Error::other)?;
+fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
     let mut defs = Vec::new();
     let mut installations = HashSet::new();
     let mut owners = HashSet::new();
@@ -133,7 +210,7 @@ pub fn load(path: Option<&Path>) -> io::Result<Vec<Definition>> {
             )));
         }
         for repo in group.repositories {
-            defs.push(repo.define(&owner, None, Some(group.installation), true)?);
+            defs.push(repo.define(&owner, None, Some(group.installation), true, parent)?);
         }
     }
     let mut orgs = HashMap::new();
@@ -155,7 +232,7 @@ pub fn load(path: Option<&Path>) -> io::Result<Vec<Definition>> {
             )));
         }
         for repo in group.repositories {
-            defs.push(repo.define(&org, Some(&project), None, group.sample_logins)?);
+            defs.push(repo.define(&org, Some(&project), None, group.sample_logins, parent)?);
         }
     }
     if defs.is_empty() {
@@ -181,8 +258,14 @@ impl Repository {
         project: Option<&str>,
         installation: Option<u64>,
         sample_logins: bool,
+        parent: &Path,
     ) -> io::Result<Definition> {
         name(&self.name)?;
+        if self.bare.is_some() && (self.folder.is_some() || self.default_branch.is_some()) {
+            return Err(io::Error::other(
+                "bare uses its own default branch; omit folder and default_branch",
+            ));
+        }
         let default_branch = self.default_branch.unwrap_or_else(|| "main".into());
         branch(&default_branch)?;
         let route = if let Some(p) = project {
@@ -198,6 +281,14 @@ impl Repository {
         };
         let (id, number) = key(&route);
         Ok(Definition {
+            source: if let Some(path) = self.bare {
+                Some(Source::Bare(relative(parent, &path)?))
+            } else {
+                self.folder
+                    .as_deref()
+                    .map(|v| relative(parent, v).map(Source::Folder))
+                    .transpose()?
+            },
             id: format!("repo-{id}"),
             route,
             name: self.name,
