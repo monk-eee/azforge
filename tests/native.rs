@@ -17,6 +17,8 @@ use std::{
 mod bare;
 #[path = "native/catalog.rs"]
 mod catalog;
+#[path = "native/client_reads.rs"]
+mod client_reads;
 #[path = "native/identity.rs"]
 mod identity;
 #[path = "native/import.rs"]
@@ -25,6 +27,8 @@ mod import;
 mod providers;
 #[path = "native/regressions.rs"]
 mod regressions;
+#[path = "native/tls.rs"]
+mod tls;
 
 struct Server {
     child: Child,
@@ -381,7 +385,14 @@ fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> St
         "{args:?} {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    String::from_utf8(result.stdout).unwrap().trim_end().into()
+    String::from_utf8(if success {
+        result.stdout
+    } else {
+        result.stderr
+    })
+    .unwrap()
+    .trim_end()
+    .into()
 }
 
 #[test]
@@ -395,7 +406,7 @@ fn push_fetch_clone_rest_and_restart() {
             (
                 "/octo/docs.git",
                 app.token(json!({"repository_ids":["101"],"permissions":{"contents":"write"}})),
-                app.token(json!({"repositories":["docs"]})),
+                app.token(json!({"repositories":["docs"],"permissions":{"contents":"read"}})),
                 "gh-docs",
             )
         } else {
@@ -529,7 +540,7 @@ fn distinct_grants_rechecked_on_every_protocol() {
         json!({"repository_ids":null}),
         json!({"repositories":["docs"],"repository_ids":[101]}),
         json!({"permissions":{"contents":"admin"}}),
-        json!({"permissions":{"issues":"read"}}),
+        json!({"permissions":{"unknown":"read"}}),
         json!({"permissions":null}),
         json!({"repository_ids":["docs"]}),
     ] {

@@ -34,6 +34,9 @@ enum Phase {
 #[derive(Clone)]
 pub struct Publication(watch::Sender<Phase>);
 
+#[derive(Clone)]
+pub struct TlsName(pub Option<std::sync::Arc<str>>);
+
 impl Publication {
     pub fn reset(&self) {
         self.0.send_replace(Phase::Idle);
@@ -77,7 +80,12 @@ async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut(
     }
 }
 
-pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std::io::Result<()> {
+pub async fn serve(
+    listener: TcpListener,
+    router: Router,
+    stop: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> std::io::Result<()> {
     let (drain, open) = watch::channel(());
     loop {
         tokio::select! {
@@ -86,34 +94,24 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                 if let Err(e) = stream.set_nodelay(true) {
                     eprintln!("TCP_NODELAY unavailable ({:?})", e.kind());
                 }
-                let (phase, mut state) = watch::channel(Phase::Idle);
-                let service = TowerToHyperService::new(router.clone().layer(axum::Extension(Publication(phase))));
+                let router = router.clone();
+                let tls = tls.clone();
                 let stopping = stop.clone();
                 let guard = open.clone();
                 drop(exec::spawn_balanced(async move {
                     let _guard = guard;
-                    let connection = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .half_close(true)
-                        // Before headers finish, there is no request to drain on shutdown.
-                        .header_read_timeout(Duration::from_secs(5))
-                        .serve_connection(TokioIo::new(stream), service);
-                    tokio::pin!(connection);
-                    tokio::select! {
-                        _ = &mut connection => {},
-                        () = stopping.wait() => {
-                            if *state.borrow() != Phase::Idle {
-                                connection.as_mut().graceful_shutdown();
-                                tokio::select! {
-                                    _ = &mut connection => {},
-                                    () = async { let _ = state.wait_for(|phase| *phase != Phase::Publishing).await; } => {
-                                        // After Git exits only the response flush is
-                                        // outstanding. Don't wait for an idle peer.
-                                        let _ = tokio::time::timeout(Duration::from_secs(3), connection).await;
-                                    }
-                                }
-                            }
+                    if let Some(tls) = tls {
+                        let handshake = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream));
+                        let result = tokio::select! {
+                            () = stopping.wait() => return,
+                            result = handshake => result,
+                        };
+                        if let Ok(Ok(stream)) = result {
+                            let name = TlsName(stream.get_ref().1.server_name().map(Into::into));
+                            connection(stream, router.layer(axum::Extension(name)), stopping).await;
                         }
+                    } else {
+                        connection(stream, router, stopping).await;
                     }
                 }));
             }
@@ -123,6 +121,38 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
     drop(open);
     drain.closed().await;
     Ok(())
+}
+
+async fn connection(
+    stream: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+    router: Router,
+    stopping: Shutdown,
+) {
+    let (phase, mut state) = watch::channel(Phase::Idle);
+    let service = TowerToHyperService::new(router.layer(axum::Extension(Publication(phase))));
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .half_close(true)
+        // Before headers finish, there is no request to drain on shutdown.
+        .header_read_timeout(Duration::from_secs(5))
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => {},
+        () = stopping.wait() => {
+            if *state.borrow() != Phase::Idle {
+                connection.as_mut().graceful_shutdown();
+                tokio::select! {
+                    _ = &mut connection => {},
+                    () = async { let _ = state.wait_for(|phase| *phase != Phase::Publishing).await; } => {
+                        // After Git exits only the response flush is
+                        // outstanding. Don't wait for an idle peer.
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection).await;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn public_origin(raw: &str) -> Result<String, &'static str> {
@@ -284,7 +314,7 @@ mod tests {
                 axum::routing::get(|| async { std::thread::current().name().unwrap().to_owned() }),
             );
             let stop = Shutdown::new();
-            let server = exec::spawn(serve(listener, router, stop.clone()));
+            let server = exec::spawn(serve(listener, router, stop.clone(), None));
             let mut workers = std::collections::HashSet::new();
             for _ in 0..4 {
                 let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();

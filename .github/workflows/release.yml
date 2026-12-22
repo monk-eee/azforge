@@ -119,12 +119,25 @@ jobs:
             docker run --rm -v "$PWD/dist/azforge-$VERSION-$TARGET.tar.gz:/archive.tar.gz:ro" \
               -e VERSION "$base" sh -euc '
                 apt-get update -qq
-                apt-get install -y --no-install-recommends git
+                apt-get install -y --no-install-recommends git curl jq
                 mkdir /smoke && cd /smoke
                 tar -xzf /archive.tar.gz
                 test "$(./azforge --version)" = "azforge $VERSION"
-                ./azforge serve --port 0 --admin-port 0 --shutdown-on-stdin-eof </dev/null > ready.json
-                grep -q "\"git\":\"http://127.0.0.1:" ready.json
+                ./azforge serve --port 0 --admin-port 0 > ready.json &
+                server=$!
+                for i in $(seq 1 60); do
+                  grep -q "\"git\":\"http://127.0.0.1:" ready.json && break
+                  kill -0 "$server"
+                  sleep 1
+                done
+                base=$(jq -er .git ready.json)
+                token=$(curl -fsS -H "Authorization: Bearer azforge-app" -d "{}" \
+                  "$base/app/installations/42/access_tokens" | jq -er .token)
+                printf "Authorization: Bearer %s\n" "$token" | curl -fsS -H @- \
+                  "$base/repos/octo/docs/commits?sha=preview&since=2023-11-14T22:13:21Z" \
+                  | jq -e "length == 1 and .[0].commit.message == \"Preview\""
+                kill -TERM "$server"
+                wait "$server"
               '
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

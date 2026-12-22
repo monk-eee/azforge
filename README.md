@@ -1,143 +1,134 @@
 # Azforge
 
-Azforge is a local stand-in for GitHub and Azure Repos. Point a build, script
-or service at it, and `git clone`, `fetch` and `push` work without an account,
-real tokens or a network connection.
+Azforge runs synthetic GitHub and Azure Repos repositories locally. Ordinary
+Git clients clone, fetch and push over Smart HTTP; the provider APIs and the
+read-only explorer use those same bare repositories. No published release yet.
 
-Use the samples or [bring your own repositories](#use-your-own-repositories).
-Push a commit with Git, then read it back through the GitHub or Azure Repos
-API. You can also check what happens when a token has expired or can't write.
+## Run
 
-## Try it
-
-You need Docker or Podman, and Git.
+Install Git on `PATH` and the pinned Rust toolchain. From this checkout:
 
 ```sh
-docker run --rm -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.0
+cargo run --locked -- serve --port 0 --admin-port 0
 ```
 
-In another terminal, clone one of the sample repositories:
+The first output line reports `git` and `admin` URLs. Both bind to loopback
+by default. Probe `/health` on the admin listener, or use the empty
+unauthenticated `GET /readyz` on the data port for container startup. See
+[synthetic clients and endpoints](docs/clients.md) for credentials, scopes
+and clone paths. For fixed container commands, [configure `serve` via
+environment variables](docs/clients.md#environment-only-containers),
+including separate provider clone origins. Stop with Ctrl+C, SIGTERM or, with `--shutdown-on-stdin-eof`,
+by closing stdin. Without `--data-dir` (alias `--location`), including with
+`--in-memory`, Git uses a disposable directory removed on clean exit.
+For restart tests supply an empty dedicated directory and reuse it. Never
+point it at existing Git data or let other users modify the directory.
+
+[Azuniverse](https://github.com/monk-eee/azuniverse) is optional. Set
+`AZUNIVERSE_ADMIN_URL` to the local host's HTTP loopback origin for
+[registration and explorer access](docs/explorer.md). Registration retries
+every three seconds, including after host restart. Discovery contains no
+credentials. Graceful shutdown requests deregistration.
+
+## Use your own repository names
+
+Save this as `azforge.toml`, then run `azforge serve --config azforge.toml --data-dir ./demo`.
+
+```toml
+[[github]]
+owner = "fern"
+installation = 17
+repositories = [{ name = "guide" }]
+
+[[azure]]
+organization = "garden"
+project = "web"
+repositories = [{ name = "guide" }]
+```
+
+You now have two empty repositories: `/fern/guide.git` and
+`/garden/web/_git/guide`. Push `main` to either one. They don't share
+history. A typo won't create a repository. Leave out `--config` to use
+the four samples. See [access and restarts](docs/clients.md#your-own-repositories).
+
+For a container, set `AZFORGE_IMAGE` to an image with this feature. Mount
+just the file, or [mount the folder with its inputs](docs/clients.md#run-the-container-example).
 
 ```sh
-git clone -c "http.extraHeader=Authorization: Bearer azforge-writer" \
-  http://127.0.0.1:10070/acme/site/_git/docs demo
+docker run --rm -p 127.0.0.1:10070:10070 \
+  -v "$PWD/azforge.toml:/seed/azforge.toml:ro" \
+  -e AZFORGE_CONFIG=/seed/azforge.toml "$AZFORGE_IMAGE"
 ```
 
-Change something and push it:
+Choose one of these to start with a folder or keep the history of a local bare repository:
 
 ```sh
-cd demo
-echo "Hello from Azforge" > hello.txt
-git add hello.txt
-git commit -m "Say hello"
-git push
+azforge serve --import azure:garden/web/guide --folder ./pages --data-dir ./demo
+azforge serve --import github:fern/guide --bare ./guide.git --data-dir ./history
 ```
 
-Then read it back through the Azure Repos API:
+Use a fresh data directory the first time. On restart your pushes take
+precedence. The original [folder or repository](docs/clients.md#start-with-history) can be mounted read-only.
+
+## Boundaries
+
+Only use synthetic data on an isolated machine or network. The fixtures
+are public labels, not a secret store. Do not use private repos, real
+credentials, public endpoints or an exposed admin listener. Configure
+[signed App requests](docs/clients.md#signed-app-requests) to replace
+the fixture App label with a synthetic issuer and local RSA public key.
+Optionally [validate synthetic Azure tokens](docs/clients.md#signed-azure-requests)
+against a local key endpoint and explicit project memberships.
+Use `azforge serve --tls-generate` for [HTTPS](docs/clients.md#https).
+There is no upstream Git service, Azure token exchange, SSH or LFS.
+
+Git transfers stream in both directions. There's no repository size or
+transfer time limit. A client that stops sending or receiving data for
+five minutes can time out. Set a filesystem quota if you need a disk limit.
+Git runs without global or system configuration, templates, hooks or remote
+transports. See [the explorer API](docs/explorer.md) for paging.
+
+## Verification
+
+The signed App test also needs `openssl` on `PATH` to generate an ephemeral
+test key. The server does not invoke OpenSSL.
 
 ```sh
-curl -H "Authorization: Bearer azforge-writer" \
-  "http://127.0.0.1:10070/acme/site/_apis/git/repositories/docs/items?path=/hello.txt&api-version=7.0"
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo deny --all-features --locked check
 ```
 
-Stop the container and everything resets.
+| Scope | Reproducible evidence |
+| --- | --- |
+| Native Git for both providers | `push_fetch_clone_rest_and_restart`: compare SHA and bytes across fetch, REST, explorer and post-restart clone |
+| Optional HTTPS | `cargo test --locked --test native tls::`: multiple names, explicit trust, real Git clone, supplied PEM and plain HTTP admin |
+| Signed GitHub App | `signed_app_lookup_issue_read_and_fail_closed` and `invalid_or_partial_app_configuration_rejected_before_serving`: RS256, issuer and time checks, no label fallback |
+| App permissions and Azure membership | `distinct_grants_rechecked_on_every_protocol` and `cached_token_expires_at_exact_boundary`: selectors, denial, revocation, expiry, both project URL forms |
+| Optional host | `discovery_reannounces_after_registry_loss_and_deregisters`: loopback registry protocol fixture |
+| Azure identity | `azure_signed_grants_private_ca_and_rotation`: ephemeral HTTPS issuer, claim checks, project scope and real Git |
 
-> `azforge-writer` isn't a secret. The built-in logins are the same for everyone,
-> so keep the port on `127.0.0.1` and don't put real code or credentials in here.
+See [unsupported operations](docs/clients.md#unsupported-in-010), including
+Azure CLI discovery and REST writes.
 
-## Use your own repositories
+Development baseline: Azforge 0.1.0, Rust 1.100.0, Git client/server
+2.56.1.windows.2. These tests do not establish provider parity, packaging,
+production DNS routing or downstream build success.
 
-With the [binary](#install-without-a-container), start from a folder of
-test files or keep the history of a local bare repository. Pick one:
+## Distribution and contributions
 
-```sh
-azforge serve --import azure:garden/web/guide --folder ./pages
-azforge serve --import github:fern/guide --bare ./guide.git
-```
+The 0.1.0 release plan targets native archives for x86-64 and Arm64 on
+Linux, macOS and Windows, and a Linux image for both architectures at
+`ghcr.io/monk-eee/azforge`. Linux archives target glibc 2.35 or later.
+Unlike a direct `serve` invocation, the prebuilt container is intended for
+an isolated network and binds its Git port to all container interfaces.
+Publish only to loopback (`-p 127.0.0.1:10070:10070`). The synthetic
+credentials are public: never expose this port to untrusted clients.
+The release workflow requires the container
+packaging to be present before preview or publication. Crates.io publishing
+and a Homebrew tap are follow-ups. See the [changelog](CHANGELOG.md),
+[contributor guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
-Azforge reads the source once. Pushes go to its own copy. To keep that
-copy, add `--data-dir ./azforge-data`. For several repositories or a
-container, [use one TOML file](docs/clients.md#your-own-repositories).
-
-## Sample repositories
-
-Start without `--import` or `--config` to get these samples, each with
-`main` and `preview` branches:
-
-| Service | Repository | Built-in login |
-| --- | --- | --- |
-| GitHub | `octo/docs`, `octo/other` | App `azforge-app`, installation `42` |
-| Azure Repos | `acme/site/docs` | `azforge-writer` or `azforge-reader` |
-| Azure Repos | `acme/private/docs` | None, so you can test being refused |
-
-## Test your own service
-
-Most services need three things:
-
-- **The right address.** Set `AZFORGE_GITHUB_PUBLIC_URL` and
-  `AZFORGE_AZURE_PUBLIC_URL` so the clone URLs match what your service expects.
-- **HTTPS**, if your service insists on it. Put a proxy with a test certificate
-  in front; Azforge only speaks HTTP.
-- **Real-looking sign-in.** Azforge can check signed GitHub App requests, or
-  Azure tokens from a local issuer such as
-  [Azguard](https://github.com/monk-eee/azguard), instead of the built-in logins.
-
-[Connecting a client](docs/clients.md) has the settings, routes and examples.
-
-## Keep your changes
-
-Give the server its own empty directory and use the same one next time:
-
-```sh
-azforge serve --data-dir ./azforge-data
-```
-
-Don't point it at a Git repository you care about.
-Azforge streams large pushes and clones. If you need to cap disk use,
-set a quota on the directory.
-
-## Install without a container
-
-You need Git on your `PATH`. Download the archive for your machine from the
-[0.1.0 release](https://github.com/monk-eee/azforge/releases/tag/v0.1.0),
-unpack it and run `./azforge serve`. On Linux you need glibc 2.35 or later.
-
-To check the download first, on Linux:
-
-```sh
-archive=azforge-0.1.0-x86_64-unknown-linux-gnu.tar.gz
-gh release download v0.1.0 --repo monk-eee/azforge -p "$archive" -p SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify "$archive" --repo monk-eee/azforge
-```
-
-The Windows and macOS builds aren't code-signed. A company-managed Windows PC
-may refuse to run `azforge.exe` with "Access is denied". Use the container there.
-
-Or build it from a checkout with `cargo run --locked -- serve`.
-
-## See it in a browser
-
-[Azuniverse](https://github.com/monk-eee/azuniverse) has a Git explorer for the
-repositories, commits, files and diffs. Set `AZUNIVERSE_ADMIN_URL` to your local
-Azuniverse address before starting Azforge and it shows up there. It's optional.
-If you're building your own viewer, see the [explorer API](docs/explorer.md).
-
-## What it doesn't do
-
-- Pull requests, issues, commit statuses or webhooks.
-- `az devops` and `az repos`. Plain Git, `curl` and `gh api` work.
-- Changing files through the API. Push with Git instead.
-- SSH or Git LFS.
-
-Azforge covers what a documentation build needs, not all of GitHub or Azure
-DevOps. If your code passes here, still test it against the real thing.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) if you've
-found a vulnerability.
-
-Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you
-prefer. Azforge is an independent project and isn't affiliated with GitHub or
-Microsoft.
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. This is an independent project, not affiliated with GitHub or Microsoft.

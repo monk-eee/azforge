@@ -589,6 +589,22 @@ impl Repo {
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
     }
+    pub async fn log_ids(&self, ids: &[String], format: &str) -> Result<String, S> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        if ids.iter().any(|s| !crate::browse::is_sha(s)) {
+            return Err(S::BAD_REQUEST);
+        }
+        let bytes = run(
+            &self.dir,
+            &["log", "--no-walk=unsorted", "--stdin", "-z", format],
+            ids.join("\n").as_bytes(),
+        )
+        .await
+        .map_err(|_| S::NOT_FOUND)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
     pub async fn rpc(
         &self,
         write: bool,

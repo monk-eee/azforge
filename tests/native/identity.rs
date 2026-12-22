@@ -17,7 +17,7 @@ struct Issuer {
 
 impl Issuer {
     fn start(ca: &Path) -> Self {
-        let fixture = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let fixture = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         std::fs::write(ca, fixture.cert.pem()).unwrap();
         #[allow(
             deprecated,
@@ -72,7 +72,7 @@ impl Issuer {
             }
         });
         Self {
-            url: format!("https://{address}/keys"),
+            url: format!("https://localhost:{}/keys", address.port()),
             address,
             body,
             requests,

@@ -1,0 +1,9 @@
+{
+  "name": "azforge-client-checks",
+  "private": true,
+  "dependencies": {
+    "@octokit/auth-app": "8.3.1",
+    "@octokit/rest": "22.0.1",
+    "azure-devops-node-api": "17.0.2"
+  }
+}

@@ -377,6 +377,37 @@ def serve(root, env, binary, public=None):
                 raise RuntimeError("Azforge exited unsuccessfully")
 
 
+def sdk(root, env, binary, dotnet):
+    # Keep the App key and installation cache in one Node process across both servers.
+    script = Path(__file__).resolve().with_name("sdk.mjs")
+    public = root / "public.pem"
+    with subprocess.Popen(
+        ["node", script], env=env, cwd=root, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, text=True,
+    ) as client:
+        try:
+            if client.stdout.readline() != "ready\n":
+                raise RuntimeError("SDK startup failed; restore scripts dependencies first")
+            for phase in ("restart", "done"):
+                with serve(root, env, binary, public) as base:
+                    client.stdin.write(base + "\n")
+                    client.stdin.flush()
+                    if client.stdout.readline() != phase + "\n":
+                        raise RuntimeError("SDK read failed")
+            if client.wait(timeout=10):
+                raise RuntimeError("SDK client failed")
+        finally:
+            if client.poll() is None:
+                client.kill()
+    results = {"octokit": "passed", "azure-devops-node-api": "passed"}
+    if dotnet:
+        with serve(root, env, binary) as base:
+            _, token = credentials(env, base, "github", "azforge-app")
+            run(["dotnet", dotnet.resolve(strict=True), base], env, data=token.encode(), cwd=root)
+        results["octokit.net"] = "passed"
+    return results
+
+
 def verify(root, env, binary, public=None, app="azforge-app"):
     with binary.open("rb") as source:
         digest = file_digest(source, "sha256").hexdigest()
@@ -421,6 +452,9 @@ def main():
     proof.add_argument("--signed-app", action="store_true", help="use an ephemeral RSA App via Node")
     stress = commands.add_parser("transport", help="exercise large packs and compressed requests")
     stress.add_argument("--binary", type=Path, required=True)
+    clients = commands.add_parser("sdk", help="check provider reads with the pinned Node clients")
+    clients.add_argument("--binary", type=Path, required=True)
+    clients.add_argument("--octokit-net", type=Path, help="also run the built Octokit.NET proof DLL")
     push = commands.add_parser("push", help="update README.md on a running synthetic fixture")
     push.add_argument("--port", type=int, default=10070)
     push.add_argument("--provider", choices=("github", "azure"), required=True)
@@ -435,7 +469,9 @@ def main():
             with serve(root, env, args.binary.resolve(strict=True)) as base:
                 transport(root, env, base)
             return
-        if args.command == "verify" and args.signed_app:
+        if args.command == "sdk":
+            result = sdk(root, env, args.binary.resolve(strict=True), args.octokit_net)
+        elif args.command == "verify" and args.signed_app:
             with signed_app(env) as (public, jwt):
                 result = verify(root, env, args.binary.resolve(strict=True), public, jwt)
         elif args.command == "verify":
