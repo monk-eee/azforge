@@ -55,6 +55,7 @@ test key. The server does not invoke OpenSSL.
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
+cargo deny --all-features --locked check
 ```
 
 | Scope | Reproducible evidence |
@@ -68,4 +69,14 @@ Development baseline: Azforge 0.1.0, Rust 1.100.0, Git client/server
 2.56.1.windows.2. These tests do not establish provider parity, packaging,
 TLS hostname compatibility or downstream build success.
 
-This is an independent project, not affiliated with GitHub or Microsoft.
+## Distribution and contributions
+
+The 0.1.0 release plan targets native archives for x86-64 and Arm64 on
+Linux, macOS and Windows, and a Linux image for both architectures at
+`ghcr.io/monk-eee/azforge`. The release workflow requires the container
+packaging to be present before preview or publication. Crates.io publishing
+and a Homebrew tap are follow-ups. See the [changelog](CHANGELOG.md),
+[contributor guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
+
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. This is an independent project, not affiliated with GitHub or Microsoft.

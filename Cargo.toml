@@ -5,6 +5,7 @@ edition = "2024"
 description = "Local GitHub and Azure Repos emulation backed by Git"
 repository = "https://github.com/monk-eee/azforge"
 publish = false
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 axum = "0.8"
