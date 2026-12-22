@@ -16,6 +16,8 @@ fn rest_names_can_end_with_git_service_suffixes() {
         "api/info/refs",
         "man/git-upload-pack",
         "man/git-receive-pack",
+        "docs/installation",
+        "installation/page",
     ];
     for path in files {
         std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
@@ -45,6 +47,19 @@ fn rest_names_can_end_with_git_service_suffixes() {
             app.get(&format!("/repos/octo/docs/contents/{path}"), &token, 200)["content"],
             STANDARD.encode(path)
         );
+    }
+    for (route, status) in [
+        ("contents/docs/installation", 200),
+        ("contents/installation", 200),
+        ("installation", 401),
+    ] {
+        let response = app
+            .http
+            .get(format!("{}/repos/octo/docs/{route}", app.git))
+            .header("authorization", format!("token {token}"))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status, "{route}");
     }
     assert_eq!(
         app.get("/repos/octo/docs/commits/topic/info/refs", &token, 200)["sha"],
