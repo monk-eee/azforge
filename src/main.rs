@@ -233,7 +233,12 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
         .await;
 }
 
+// Read before the workers start: from a worker pinned to one core this is 1.
+static CPUS: std::sync::LazyLock<usize> =
+    std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
+
 fn main() -> io::Result<()> {
+    std::sync::LazyLock::force(&CPUS);
     let cli = cli();
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.

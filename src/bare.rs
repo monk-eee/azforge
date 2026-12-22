@@ -116,8 +116,7 @@ pub async fn import(input: &Path, target: &Path, lock: &fs::File) -> io::Result<
         azuniverse_runtime::exec::spawn_blocking(move || prepare(&source, &dest))
             .await
             .map_err(io::Error::other)??;
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = format!("--threads={threads}");
+    let threads = format!("--threads={}", *crate::CPUS);
     let mut pack = git_command(target);
     pack.env("GIT_OBJECT_DIRECTORY", objects)
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -150,8 +149,8 @@ pub async fn import(input: &Path, target: &Path, lock: &fs::File) -> io::Result<
         index.stderr(Stdio::from(lock.try_clone()?));
         pack.stderr(Stdio::from(lock.try_clone()?));
     }
-    let mut pack = ProcessTree::spawn(pack)?;
-    let mut index = ProcessTree::spawn(index)?;
+    let mut pack = ProcessTree::spawn(pack).await?;
+    let mut index = ProcessTree::spawn(index).await?;
     let mut source = pack
         .0
         .stdout()
