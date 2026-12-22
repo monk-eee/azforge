@@ -35,7 +35,9 @@ unsupported content. No upstream requests or provider administration.
 Gitlinks appear as `kind: "submodule"` with `type: "commit"` and the
 recorded SHA. Don't follow them as directories or request their contents.
 Invalid UTF-8 in displayed filenames, authors and subjects appears as
-U+FFFD (`�`); a substituted path can't identify the original byte name.
+U+FFFD (`�`). Substituted paths carry `lossy: true`; never open one as a
+file or directory. A literal U+FFFD without the marker is an ordinary
+UTF-8 character and may identify a different entry in the same directory.
 
 To find one ref without walking every page, add `?branch=main` or `?tag=v1`
 to `/explorer/repos/{id}/refs`. Use one name and no cursor. A missing

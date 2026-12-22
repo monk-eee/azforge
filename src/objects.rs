@@ -251,8 +251,8 @@ pub async fn tree(
     repo.read(move |db|{
         let mut total=0;
         let mut items=Vec::new();
-        let mut pending=vec![(String::new(),oid)];
-        while let Some((prefix,oid))=pending.pop() {
+        let mut pending=vec![(String::new(),oid,false)];
+        while let Some((prefix,oid,parent_lossy))=pending.pop() {
             let tree=db.try_find_object(oid)?.ok_or(ReadError::ObjectMissing)?.peel_to_tree()?;
             let mut children=Vec::new();
             for entry in tree.iter(){
@@ -260,14 +260,18 @@ pub async fn tree(
                 total+=1;
                 if !recursive && (total<=skip || items.len()==take){continue;}
                 let mode=entry.mode();
-                let name=format!("{prefix}{}",String::from_utf8_lossy(entry.filename()));
+                let filename=String::from_utf8_lossy(entry.filename());
+                let lossy=parent_lossy || matches!(filename,std::borrow::Cow::Owned(_));
+                let name=format!("{prefix}{filename}");
                 let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
                 let dir=mode.is_tree();
-                if recursive && dir {children.push((format!("{name}/"),entry.object_id()));}
+                if recursive && dir {children.push((format!("{name}/"),entry.object_id(),lossy));}
                 if total<=skip || items.len()==take{continue;}
                 let (kind,object)=if dir {("dir","tree")}else if mode.is_commit(){("submodule","commit")}else{("file","blob")};
                 let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
-                items.push(json!({"path":full,"name":name,"kind":kind,"type":object,"mode":mode,"sha":entry.id().to_string()}));
+                let mut item=json!({"path":full,"name":name,"kind":kind,"type":object,"mode":mode,"sha":entry.id().to_string()});
+                if lossy{item["lossy"]=true.into();}
+                items.push(item);
             }
             pending.extend(children.into_iter().rev());
         }
