@@ -63,14 +63,10 @@ pub struct Identity {
     client: Client,
     url: Url,
     members: Vec<Member>,
-    refresh: Mutex<Refresh>,
+    loaded: Mutex<Instant>,
+    refresh: Mutex<Option<Instant>>,
     clock: Arc<dyn azuniverse_clock::Clock>,
     issuer: String,
-}
-
-struct Refresh {
-    loaded: Instant,
-    attempted: Option<Instant>,
 }
 
 impl Options {
@@ -164,10 +160,8 @@ impl Options {
             clock,
             issuer,
             members: self.azure_member,
-            refresh: Mutex::new(Refresh {
-                loaded: Instant::now(),
-                attempted: None,
-            }),
+            loaded: Mutex::new(Instant::now()),
+            refresh: Mutex::new(None),
         }))
     }
 }
@@ -203,27 +197,23 @@ struct ExtraClaims {
 
 impl Identity {
     async fn permissions(&self, token: &str) -> Result<Vec<(&str, bool)>, S> {
-        // Coalesce refreshes, rate-limit unknown kids and expire stale keys
-        // even when the issuer goes offline.
-        let mut state = self.refresh.lock().await;
-        let expired = state.loaded.elapsed() >= Duration::from_secs(300);
+        // Only requests needing new keys wait for the issuer's response.
+        let expired = self.loaded.lock().await.elapsed() >= Duration::from_secs(300);
         let mut validated = self.validator.validate(token);
-        if (expired || matches!(validated, Err(Rejected::Jwt(JwtError::UnknownKey))))
-            && state
-                .attempted
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
-        {
-            state.attempted = Some(Instant::now());
-            if let Ok(keys) = fetch(&self.client, &self.url).await {
-                self.validator.replace_keys(keys);
-                state.loaded = Instant::now();
-                validated = self.validator.validate(token);
+        if expired || matches!(validated, Err(Rejected::Jwt(JwtError::UnknownKey))) {
+            let mut attempted = self.refresh.lock().await;
+            if attempted.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+                *attempted = Some(Instant::now());
+                if let Ok(keys) = fetch(&self.client, &self.url).await {
+                    self.validator.replace_keys(keys);
+                    *self.loaded.lock().await = Instant::now();
+                }
             }
+            validated = self.validator.validate(token);
         }
-        if state.loaded.elapsed() >= Duration::from_secs(300) {
+        if self.loaded.lock().await.elapsed() >= Duration::from_secs(300) {
             return Err(S::SERVICE_UNAVAILABLE);
         }
-        drop(state);
         let principal = validated.map_err(|_| S::UNAUTHORIZED)?;
         // Principal omits sub and normalizes issuer slashes. Read only the
         // already verified payload for exact issuer, expiry and subject.

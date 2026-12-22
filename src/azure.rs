@@ -171,8 +171,42 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
             json_response(json!({"objectId":tree.trim(),"treeEntries":entries}))
         }
         ["commits"] => {
+            if q.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "api-version"
+                        | "version"
+                        | "versionType"
+                        | "versionDescriptor.version"
+                        | "versionDescriptor.versionType"
+                        | "searchCriteria.itemVersion.version"
+                        | "searchCriteria.itemVersion.versionType"
+                        | "$top"
+                        | "$skip"
+                        | "itemPath"
+                        | "searchCriteria.$top"
+                        | "searchCriteria.$skip"
+                        | "searchCriteria.itemPath"
+                )
+            }) {
+                return Err(S::BAD_REQUEST);
+            }
+            let filter = |key: &str| match (q.get(key), q.get(&format!("searchCriteria.{key}"))) {
+                (Some(_), Some(_)) => Err(S::BAD_REQUEST),
+                (a, b) => Ok(a.or(b)),
+            };
+            let top = filter("$top")?
+                .map_or("50", String::as_str)
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=1000).contains(n))
+                .ok_or(S::BAD_REQUEST)?;
+            let skip = filter("$skip")?
+                .map_or("0", String::as_str)
+                .parse::<u32>()
+                .map_err(|_| S::BAD_REQUEST)?;
             let sha = revision(repo, q).await?;
-            let commits = browse::history(repo, &sha, 50).await?;
+            let commits = browse::history(repo, &sha, top, skip, filter("itemPath")?).await?;
             list(
                 commits
                     .iter()

@@ -87,9 +87,14 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                 });
                 let service = TowerToHyperService::new(router.clone().layer(admission));
                 let stopping = stop.clone();
+                // Reserve the last connections for one request at a time so
+                // idle keep-alives can't fill every slot.
+                let keep_alive = jobs.len() < 96;
                 let job = jobs.spawn(async move {
                     let connection = http1::Builder::new()
                         .timer(TokioTimer::new())
+                        .keep_alive(keep_alive)
+                        .half_close(true)
                         .header_read_timeout(Duration::from_secs(5))
                         .serve_connection(TokioIo::new(stream), service);
                     tokio::pin!(connection);
@@ -136,10 +141,16 @@ pub fn public_origin(raw: &str) -> Result<String, &'static str> {
     Ok(url.origin().ascii_serialization())
 }
 
+// Five seconds to start, then at least 32 KiB/s on average.
+pub fn progress_deadline(start: Instant, bytes: usize) -> Instant {
+    start + Duration::from_secs(5) + Duration::from_micros(bytes as u64 * 1_000_000 / 32768)
+}
+
 pub async fn bounded(body: Body, limit: usize) -> Result<Bytes, S> {
     let mut chunks = body.into_data_stream();
     let mut bytes = Vec::new();
-    let end = Instant::now() + Duration::from_secs(120);
+    let start = Instant::now();
+    let end = start + Duration::from_secs(120);
     let idle = Duration::from_secs(5);
     let mut deadline = Instant::now() + idle;
     while let Some(chunk) = timeout_at(deadline.min(end), chunks.next())
@@ -152,7 +163,7 @@ pub async fn bounded(body: Body, limit: usize) -> Result<Bytes, S> {
         }
         if !chunk.is_empty() {
             bytes.extend_from_slice(&chunk);
-            deadline = Instant::now() + idle;
+            deadline = (Instant::now() + idle).min(progress_deadline(start, bytes.len()));
         }
     }
     Ok(Bytes::from(bytes))
@@ -211,14 +222,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn trickle_cannot_extend_a_body_read_indefinitely() {
+        let slow = Body::from_stream(futures_util::stream::iter(0..4).then(|_| async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok::<_, io::Error>(Bytes::from_static(b"x"))
+        }));
+        assert_eq!(bounded(slow, 8).await, Err(S::REQUEST_TIMEOUT));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn body_read_tracks_progress_and_still_has_an_overall_deadline() {
         let slow = |chunks| {
             Body::from_stream(futures_util::stream::iter(0..chunks).then(|_| async {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                Ok::<_, io::Error>(Bytes::from_static(b"x"))
+                Ok::<_, io::Error>(Bytes::from(vec![0; 128 * 1024]))
             }))
         };
-        assert_eq!(bounded(slow(3), 8).await, Ok(Bytes::from_static(b"xxx")));
-        assert_eq!(bounded(slow(48), 64).await, Err(S::REQUEST_TIMEOUT));
+        assert_eq!(
+            bounded(slow(3), LIMIT).await.map(|v| v.len()),
+            Ok(3 * 128 * 1024)
+        );
+        assert_eq!(bounded(slow(48), LIMIT).await, Err(S::REQUEST_TIMEOUT));
     }
 }

@@ -11,6 +11,7 @@ struct Issuer {
     url: String,
     address: std::net::SocketAddr,
     body: Arc<Mutex<Value>>,
+    requests: std::sync::mpsc::Receiver<()>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -41,6 +42,7 @@ impl Issuer {
         let address = listener.local_addr().unwrap();
         let body = Arc::new(Mutex::new(Value::Null));
         let response = body.clone();
+        let (notify, requests) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let stream = conn.unwrap();
@@ -58,6 +60,7 @@ impl Issuer {
                 while !line.ends_with("\r\n\r\n") {
                     assert!(reader.read_line(&mut line).unwrap() > 0);
                 }
+                let _ = notify.try_send(());
                 let body = response.lock().unwrap().to_string();
                 write!(
                     tls,
@@ -72,6 +75,7 @@ impl Issuer {
             url: format!("https://{address}/keys"),
             address,
             body,
+            requests,
             worker: Some(worker),
         }
     }
@@ -164,6 +168,7 @@ fn env_only_signed_providers_and_local_explorer() {
     let repos = app.admin("/explorer/repos");
     for entry in repos["repos"].as_array().unwrap() {
         assert!(entry["cloneUrl"].as_str().unwrap().starts_with(&app.git));
+        assert_eq!(entry["permissions"], json!([]));
     }
 }
 
@@ -209,6 +214,14 @@ fn azure_signed_grants_private_ca_and_rotation() {
         signed(key, json!({"alg":"RS256","kid":kid}), &payload)
     };
     let projects = "/acme/_apis/projects?api-version=7.0";
+    assert_eq!(
+        app.explorer_permissions(),
+        json!({
+            "gh-docs":["Contents: read","Contents: write"],
+            "gh-other":["Contents: read","Contents: write"],
+            "az-site":[],"az-private":[]
+        })
+    );
     let reader = jwt(&key, "a", json!({}));
     let writer = jwt(
         &key,
@@ -278,7 +291,24 @@ fn azure_signed_grants_private_ca_and_rotation() {
     git_auth(&local, &basic(&reader), &push, false);
     git_auth(&local, &basic(&writer), &push, true);
     issuer.publish("b", &next);
-    app.get(projects, &jwt(&next, "b", json!({})), 200);
+    issuer.requests.try_recv().unwrap();
+    let rotating = jwt(&next, "b", json!({}));
+    std::thread::scope(|scope| {
+        let pause = issuer.body.lock().unwrap();
+        scope.spawn(|| app.get(projects, &rotating, 200));
+        issuer
+            .requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let response = app
+            .http
+            .get(format!("{}{projects}", app.git))
+            .bearer_auth(&reader)
+            .timeout(Duration::from_secs(2))
+            .send();
+        drop(pause);
+        assert_eq!(response.unwrap().status(), 200);
+    });
     app.get(projects, &reader, 401);
 }
 

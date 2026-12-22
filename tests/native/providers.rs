@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let token = app.token(json!({}));
+    let gh = |q: &str, status| {
+        app.get(
+            &format!("/repos/octo/docs/commits?sha=preview&{q}"),
+            &token,
+            status,
+        )
+    };
+    let az = |q: &str, status| {
+        app.get(
+            &format!(
+                "/acme/site/_apis/git/repositories/docs/commits?api-version=7.0&version=preview&{q}"
+            ),
+            "azforge-reader",
+            status,
+        )
+    };
+    assert_eq!(
+        gh("path=docs/index.md&per_page=1", 200)[0]["commit"]["message"],
+        "Seed docs"
+    );
+    assert_eq!(
+        gh("page=2&per_page=1", 200)[0]["commit"]["message"],
+        "Seed docs"
+    );
+    assert_eq!(gh("page=3&per_page=1", 200), json!([]));
+    assert_eq!(gh("path=*.md", 200), json!([]));
+    for q in ["page=0", "since=2020", "path=../docs"] {
+        gh(q, 400);
+    }
+    assert_eq!(
+        az("searchCriteria.itemPath=/docs/index.md&$top=1", 200)["value"][0]["comment"],
+        "Seed docs"
+    );
+    for q in [
+        "$top=1&$skip=1",
+        "searchCriteria.$top=1&searchCriteria.$skip=1",
+    ] {
+        let result = az(q, 200);
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["value"][0]["comment"], "Seed docs");
+    }
+    assert_eq!(az("$skip=2", 200)["count"], 0);
+    for q in ["searchCriteria.author=unknown", "$skip=-1", "$top=0"] {
+        az(q, 400);
+    }
+}
+
+#[test]
 fn github_account_lookup_limits_and_unknown_routes() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);

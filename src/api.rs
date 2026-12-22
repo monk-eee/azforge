@@ -29,13 +29,15 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
             .strip_prefix("/repos/octo/")
             .is_some_and(|rest| !matches!(rest.split_once('/'), Some((_, "installation"))));
     let token = auth::credential(&parts.headers, installation_route)?;
-    let permit = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        app.slots.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| S::SERVICE_UNAVAILABLE)?
-    .map_err(|_| S::SERVICE_UNAVAILABLE)?;
+    let slot = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.slots.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| S::SERVICE_UNAVAILABLE)?
+        .map_err(|_| S::SERVICE_UNAVAILABLE)
+    };
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
     for repo in &app.repos {
@@ -59,9 +61,25 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
                 _ => return Err(S::NOT_FOUND),
             };
             auth::authorize(app, repo, &token, write).await?;
+            let buffer = app
+                .uploads
+                .try_acquire()
+                .map_err(|_| S::SERVICE_UNAVAILABLE)?;
             let bytes = transport::git_body(&parts.headers, body).await?;
+            let download = if !write && !advertise {
+                Some(
+                    app.downloads
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| S::SERVICE_UNAVAILABLE)?,
+                )
+            } else {
+                None
+            };
+            let permit = slot().await?;
+            drop(buffer);
             auth::authorize(app, repo, &token, write).await?;
-            return repo.rpc(write, advertise, bytes, permit).await;
+            return repo.rpc(write, advertise, bytes, (permit, download)).await;
         }
     }
     if method == Method::DELETE && path == "/installation/token" {
@@ -72,6 +90,10 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     }
     if method == Method::POST && path == "/app/installations/42/access_tokens" {
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
+        let _buffer = app
+            .uploads
+            .try_acquire()
+            .map_err(|_| S::SERVICE_UNAVAILABLE)?;
         let bytes = transport::bounded(body, 16384).await?;
         crate::app_jwt::authorize(app, &parts.headers, &token)?;
         return auth::issue(app, &bytes).await;
@@ -79,6 +101,7 @@ pub async fn handle(app: &Forge, req: Request) -> Reply {
     if method != Method::GET {
         return Err(S::METHOD_NOT_ALLOWED);
     }
+    let _slot = slot().await?;
     if path == "/rate_limit" {
         auth::installation(app, &token, None, false).await?;
         let rate = json!({"limit":5000,"remaining":5000,"used":0,"reset":app.clock.now_millis()/1000+3600});
@@ -128,15 +151,29 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         );
     }
     if op == "commits" {
-        let sha = browse::resolve(repo, q.get("sha").map_or("main", String::as_str)).await?;
+        if q.keys()
+            .any(|key| !matches!(key.as_str(), "sha" | "per_page" | "page" | "path"))
+        {
+            return Err(S::BAD_REQUEST);
+        }
         let per = q
             .get("per_page")
             .map_or("30", String::as_str)
-            .parse::<usize>()
+            .parse::<u32>()
             .ok()
             .filter(|n| (1..=100).contains(n))
             .ok_or(S::BAD_REQUEST)?;
-        return json_response(Value::Array(github_commits(repo, &sha, per).await?));
+        let skip = q
+            .get("page")
+            .map_or("1", String::as_str)
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| n.checked_mul(per))
+            .ok_or(S::BAD_REQUEST)?;
+        let sha = browse::resolve(repo, q.get("sha").map_or("main", String::as_str)).await?;
+        let commits = browse::history(repo, &sha, per, skip, q.get("path")).await?;
+        return json_response(Value::Array(github_commits(commits)));
     }
     if let Some(range) = op.strip_prefix("compare/") {
         return compare(repo, range).await;
@@ -251,9 +288,8 @@ pub async fn refs(repo: &Repo, prefix: &str) -> Result<Vec<Value>, S> {
     Ok(values)
 }
 
-async fn github_commits(repo: &Repo, range: &str, max: usize) -> Result<Vec<Value>, S> {
-    let commits = browse::history(repo, range, max).await?;
-    Ok(commits
+fn github_commits(commits: Vec<browse::Commit>) -> Vec<Value> {
+    commits
         .into_iter()
         .map(|c| {
             json!({"sha":c.sha,"commit":{
@@ -261,7 +297,7 @@ async fn github_commits(repo: &Repo, range: &str, max: usize) -> Result<Vec<Valu
                 "author":{"name":c.author,"date":c.date}
             }})
         })
-        .collect())
+        .collect()
 }
 
 async fn compare(repo: &Repo, range: &str) -> Reply {
@@ -294,7 +330,8 @@ async fn compare(repo: &Repo, range: &str) -> Reply {
         (_, 0) => "behind",
         _ => "diverged",
     };
-    let mut commits = github_commits(repo, &format!("{base}..{head}"), 250).await?;
+    let mut commits =
+        github_commits(browse::history(repo, &format!("{base}..{head}"), 250, 0, None).await?);
     commits.reverse();
     let diff = repo
         .text(&[

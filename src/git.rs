@@ -9,6 +9,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -27,7 +28,7 @@ pub struct Repo {
     pub number: u32,
     pub project: Option<&'static str>,
     dir: PathBuf,
-    push: tokio::sync::Mutex<()>,
+    push: Arc<tokio::sync::Mutex<()>>,
 }
 
 const IMPORT: &[u8] = b"commit refs/heads/main
@@ -75,7 +76,7 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
             number,
             project,
             dir: dir.clone(),
-            push: tokio::sync::Mutex::new(()),
+            push: Arc::default(),
         };
         if !fs::try_exists(&dir).await? {
             let staging = tempfile::Builder::new().prefix(".seed-").tempdir_in(root)?;
@@ -97,7 +98,7 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
         {
             return Err(io::Error::other("not an Azforge fixture"));
         }
-        inspect(&dir).await?;
+        inspect(&dir, true).await?;
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
         repos.push(repo);
     }
@@ -105,25 +106,42 @@ pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
 }
 
 // Count loose refs and file overhead too: many small pushes need not send packs.
-async fn inspect(dir: &Path) -> io::Result<u64> {
+async fn inspect(dir: &Path, recover: bool) -> io::Result<u64> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || inspect_files(&dir, recover)).await?
+}
+
+fn inspect_files(dir: &Path, recover: bool) -> io::Result<u64> {
+    use std::fs;
     let mut pending = vec![dir.to_owned()];
     let mut used = 0u64;
     let mut count = 0;
+    let mut locks = Vec::new();
     while let Some(path) = pending.pop() {
-        let mut entries = fs::read_dir(path).await?;
-        while let Some(entry) = entries.next_entry().await? {
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::other("not a managed repository directory"));
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
             count += 1;
             if count > 16384 {
                 return Err(io::Error::other("repository entry limit"));
             }
-            let meta = fs::symlink_metadata(entry.path()).await?;
+            let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
                 pending.push(entry.path())
             } else if !meta.is_file() {
                 return Err(io::Error::other("unsupported repository entry"));
+            } else if recover && entry.path().extension().is_some_and(|ext| ext == "lock") {
+                locks.push(entry.path());
+                continue;
             }
             used = used.saturating_add(meta.len().max(4096));
         }
+    }
+    // Only after validating the whole tree, with the data lock and no live writer.
+    for path in locks {
+        fs::remove_file(path)?;
     }
     Ok(used)
 }
@@ -210,7 +228,7 @@ fn spawn(dir: &Path, args: &[&str]) -> io::Result<(ProcessTree, ChildStdin, Chil
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
     let (mut child, mut stdin, stdout) = spawn(dir, args)?;
     let mut result = Vec::new();
-    tokio::time::timeout(Duration::from_secs(20), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
         let ((), _) = tokio::try_join!(
             async {
                 stdin.write_all(input).await?;
@@ -237,7 +255,20 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
         }
         Ok(result)
     })
-    .await?
+    .await
+    .map_err(io::Error::from)
+    .and_then(std::convert::identity);
+    if outcome.is_err()
+        && args.first() == Some(&"receive-pack")
+        && !args.contains(&"--advertise-refs")
+    {
+        if child.0.id().is_some() {
+            child.0.start_kill()?;
+        }
+        child.0.wait().await?;
+        inspect(dir, true).await?;
+    }
+    outcome
 }
 
 async fn pump(
@@ -245,28 +276,30 @@ async fn pump(
     tx: &mpsc::Sender<Bytes>,
 ) -> io::Result<()> {
     let mut chunk = [0u8; 32 * 1024];
+    let mut started = None;
+    let mut sent = 0;
     loop {
         let n = tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut chunk)).await??;
         if n == 0 {
             return Ok(());
         }
-        tokio::time::timeout(
-            Duration::from_secs(5),
+        let now = tokio::time::Instant::now();
+        let progress = crate::transport::progress_deadline(*started.get_or_insert(now), sent);
+        tokio::time::timeout_at(
+            progress.min(now + Duration::from_secs(5)),
             tx.send(Bytes::copy_from_slice(&chunk[..n])),
         )
         .await?
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        sent += n;
     }
 }
 
 // A clone may span many individually bounded pushes. Backpressure keeps only
 // two chunks queued, and the operation retains its slot until Git exits.
-async fn upload(
-    dir: &Path,
-    args: &[&str],
-    input: Bytes,
-    permit: OwnedSemaphorePermit,
-) -> Result<Body, S> {
+type GitSlots = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
+async fn upload(dir: &Path, args: &[&str], input: Bytes, permit: GitSlots) -> Result<Body, S> {
     let (mut child, mut stdin, stdout) = spawn(dir, args).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
     let (tx, mut rx) = mpsc::channel::<Bytes>(2);
     let task = tokio::spawn(async move {
@@ -318,6 +351,10 @@ async fn upload(
 }
 
 impl Repo {
+    pub async fn drain_push(&self) {
+        drop(self.push.lock().await);
+    }
+
     pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, S> {
         run(&self.dir, args, &[]).await.map_err(|e| match e.kind() {
             io::ErrorKind::FileTooLarge => S::PAYLOAD_TOO_LARGE,
@@ -328,13 +365,7 @@ impl Repo {
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
     }
-    pub async fn rpc(
-        &self,
-        write: bool,
-        advertise: bool,
-        input: Bytes,
-        permit: OwnedSemaphorePermit,
-    ) -> Reply {
+    pub async fn rpc(&self, write: bool, advertise: bool, input: Bytes, permit: GitSlots) -> Reply {
         let op = if write { "receive-pack" } else { "upload-pack" };
         let mut args = vec![op, "--stateless-rpc"];
         let mut output = Vec::new();
@@ -354,18 +385,27 @@ impl Repo {
         if !write && !advertise {
             return Ok((headers, upload(&self.dir, &args, input, permit).await?).into_response());
         }
-        let _guard = if write && !advertise {
-            let guard = self.push.try_lock().map_err(|_| S::CONFLICT)?;
-            let used = inspect(&self.dir)
-                .await
-                .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-            if used.saturating_add(input.len() as u64) > 64 * 1024 * 1024 {
-                return Err(S::INSUFFICIENT_STORAGE);
-            }
-            Some(guard)
-        } else {
-            None
-        };
+        if write && !advertise {
+            let guard =
+                tokio::time::timeout(Duration::from_secs(1), self.push.clone().lock_owned())
+                    .await
+                    .map_err(|_| S::CONFLICT)?;
+            // A disconnected client must not cancel Git halfway through a ref update.
+            let dir = self.dir.clone();
+            let output = tokio::spawn(async move {
+                let (_writer, _slot) = (guard, permit);
+                let used = inspect(&dir, false)
+                    .await
+                    .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+                if used.saturating_add(input.len() as u64) > 64 * 1024 * 1024 {
+                    return Err(S::INSUFFICIENT_STORAGE);
+                }
+                run(&dir, &args, &input).await.map_err(|_| S::BAD_REQUEST)
+            })
+            .await
+            .map_err(|_| S::INTERNAL_SERVER_ERROR)??;
+            return Ok((headers, output).into_response());
+        }
         output.extend(
             run(&self.dir, &args, &input)
                 .await
@@ -382,7 +422,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_reader_keeps_streaming_but_a_full_channel_times_out() -> io::Result<()> {
-        let bytes = vec![42; 32 * 1024 * 10];
+        let bytes = vec![42; 32 * 1024 * 30];
         let (tx, mut rx) = mpsc::channel(1);
         let (output, received) = tokio::join!(
             async {
@@ -393,7 +433,7 @@ mod tests {
             async {
                 let mut total = 0;
                 while let Some(chunk) = rx.recv().await {
-                    sleep(Duration::from_secs(3)).await;
+                    sleep(Duration::from_secs(1)).await;
                     total += chunk.len();
                 }
                 total
