@@ -410,6 +410,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -419,6 +420,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "uuid",
+ "winapi-util",
  "x509-parser",
 ]
 

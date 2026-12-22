@@ -20,7 +20,8 @@ Or unpack a [native download](https://github.com/monk-eee/azforge/releases/tag/v
 Put `azforge` and Git on your `PATH`. The server needs:
 
 - Git for Windows 2.48.1 or newer. Use a local NTFS drive for `--data-dir`.
-  Other drive types are untested.
+  Git for Windows 2.56.1 refused to open repositories on a network drive
+  that worked with 2.48.1.
 - Git 2.34.1 or newer on Linux, with glibc 2.35 or newer.
 - Git 2.39.5 or newer on macOS. Apple's command line tools include Git.
 

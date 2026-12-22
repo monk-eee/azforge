@@ -832,6 +832,75 @@ fn import(dir: &Path, branches: bool, count: usize, base: &str) {
 }
 
 #[test]
+fn pruning_loose_ref_after_same_timestamp_pack_never_rewinds_a_read() {
+    use std::fs;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let packed = bare.join("packed-refs");
+    let loose = bare.join("refs/heads/main");
+    let get = |path: &str| app.get(&format!("/repos/octo/docs/{path}"), &token, 200);
+    git(&bare, "", &["pack-refs", "--all"], true);
+    let old_time = packed.metadata().unwrap().modified().unwrap();
+    let old = get("commits/main")["sha"].as_str().unwrap().to_owned();
+    let new = get("commits/preview")["sha"].as_str().unwrap().to_owned();
+    assert_ne!(old, new);
+    fs::write(&loose, format!("{new}\n")).unwrap();
+    assert_eq!(get("branches")[0]["commit"]["sha"], new);
+    assert_eq!(get("commits/main")["sha"], new);
+    // Pack the newer value while keeping the directory entry. Simulate a
+    // filesystem on which both publications have the same timestamp.
+    git(&bare, "", &["pack-refs", "--all", "--no-prune"], true);
+    fs::File::options()
+        .write(true)
+        .open(&packed)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::remove_file(&loose).unwrap();
+    let exact = get("commits/main");
+    let listed = get("branches");
+    assert_eq!(
+        (&exact["sha"], &listed[0]["commit"]["sha"]),
+        (&json!(new), &json!(new))
+    );
+}
+
+// Some drives can't replace a file that anyone has open. std::fs::rename can
+// fall back to a POSIX rename that hides this on NTFS. On Windows, tempfile's
+// persist is a plain MoveFileExW, so it can't.
+#[test]
+fn packed_refs_can_be_replaced_after_a_read() {
+    use std::fs;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let packed = bare.join("packed-refs");
+    let main = git(&bare, "", &["rev-parse", "main"], true);
+    // Large enough that gix maps the file on some platforms.
+    let mut refs = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+    for i in 0..1000 {
+        refs.push_str(&format!("{main} refs/heads/packed-{i:04}\n"));
+    }
+    fs::write(&packed, &refs).unwrap();
+    for path in ["git/ref/heads/packed-0007", "branches"] {
+        app.get(&format!("/repos/octo/docs/{path}"), &token, 200);
+        let mut next = tempfile::NamedTempFile::new_in(&bare).unwrap();
+        std::io::Write::write_all(&mut next, refs.as_bytes()).unwrap();
+        let mut next = next.into_temp_path();
+        // A virus scanner may hold the file briefly; the server must not.
+        let start = std::time::Instant::now();
+        while let Err(e) = next.persist(&packed) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{path}: {e}");
+            next = e.path;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
 fn reads_during_external_maintenance() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir_in(".").unwrap();

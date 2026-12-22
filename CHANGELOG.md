@@ -13,6 +13,8 @@ repository, or describe several repositories in one TOML file.
   same branches, commits, changed files and file contents through the APIs.
 - Get all matching GitHub refs or a complete Azure Repos item or tree
   listing. Follow the next page for commit histories and branch lists.
+  If Git keeps replacing refs during a lookup, Azforge tries up to four
+  times, then returns `503` rather than an older commit. Retry the read.
 - Keep executable scripts runnable when you import a folder on Unix.
   Windows folder imports treat files as non-executable. Use a bare Git
   repository to preserve file modes on either platform.
@@ -32,7 +34,9 @@ repository, or describe several repositories in one TOML file.
 ### Performance
 
 On Linux, Git can use all CPU cores available to Azforge for work such
-as packing objects during a clone.
+as packing objects during a clone. When you import several bare repositories
+at once, they share those cores so Git needs less memory than if each import
+started a thread per core.
 
 **RELEASE BLOCKER: Run Benchmark on merged main, update docs/performance.md
 with that run and the comparison with plain Git, then replace this paragraph
@@ -52,7 +56,9 @@ proven against Azforge yet.
 The [quick start](https://github.com/monk-eee/azforge/blob/v0.1.0/README.md)
 shows how to clone, push and read a file back. The Linux container includes
 Git. The minimum server versions are Git 2.34.1 on Linux (glibc 2.35 or
-newer), Git 2.39.5 on macOS and Git for Windows 2.48.1. Use a local NTFS
-drive for the Windows data directory; other drive types are untested.
+newer), Git 2.39.5 on macOS and Git for Windows 2.48.1. Azforge won't start
+with an older Git for Windows. Use a local NTFS drive for the Windows data
+directory. Git for Windows 2.56.1 refused to open repositories on a network
+drive that worked with 2.48.1.
 The macOS and Windows binaries aren't code-signed; a managed device may
 block them.

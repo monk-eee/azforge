@@ -13,8 +13,10 @@ not to clients that clone or push:
   passed with 2.34.1, 2.39.2, 2.43.0 and 2.47.1.
 - **macOS:** Git 2.39.5 or newer. On [Intel macOS 15](https://github.com/monk-eee/azforge/actions/runs/51114249803/job/157842456037)
   both Apple Git 2.39.5 (Apple Git-154) and Homebrew Git 2.55.0 passed.
-- **Windows:** Git for Windows 2.48.1 or newer. Use a local NTFS drive
-  for the data directory. Other drive types are untested. During concurrent
+- **Windows:** Azforge won't start with Git for Windows older than 2.48.1.
+  Use a local NTFS drive for the data directory. On a network drive,
+  Azforge started with 2.48.1 but not with 2.56.1, which refused to open
+  repositories there. Other drive types aren't fully tested. During concurrent
   reads, `git repack -ad` [couldn't replace a pack](https://github.com/monk-eee/azforge/actions/runs/51110513056/job/157829331461)
   with 2.34.1, 2.39.2, 2.43.0 or 2.47.1. The [same operation passed with 2.48.1](https://github.com/monk-eee/azforge/actions/runs/51112695384/job/157836976150).
 
