@@ -53,6 +53,21 @@ fn https_for_multiple_hosts_with_plain_loopback_admin() {
         }
     }
     let token = server.token(json!({}));
+    let branches = server
+        .http
+        .get(format!(
+            "{}/repos/octo/docs/branches?per_page=1",
+            server.git
+        ))
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    assert!(
+        branches.headers()["link"]
+            .to_str()
+            .unwrap()
+            .starts_with(&format!("<{}/repos/octo/docs/branches?", server.git))
+    );
     let url = format!("{}/octo/docs.git", server.git);
     assert_eq!(
         server.get("/repos/octo/docs", &token, 200)["clone_url"],

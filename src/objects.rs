@@ -169,6 +169,7 @@ pub struct RefPage {
     pub rows: Vec<(String, String)>,
     pub snapshot: String,
     pub more: bool,
+    pub total: usize,
 }
 
 pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Result<RefPage, S> {
@@ -209,6 +210,7 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
                 rows,
                 snapshot: URL_SAFE_NO_PAD.encode(hash.finish().as_ref()),
                 more: index > start.saturating_add(take),
+                total: index,
             })
         })
     })
@@ -230,38 +232,6 @@ pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &'static str) -> R
     .await
 }
 
-// For a complete history, a file in the sole parent's tree must have
-// been introduced earlier. Missing paths can mean a re-add, and merges
-// need Git's history simplification; neither lets us infer a last page.
-pub async fn earlier_change(repo: &Repo, sha: &str, path: &str) -> Result<Option<bool>, S> {
-    let oid = id(sha)?;
-    let path = path.to_owned();
-    repo.read(move |db| {
-        let commit = db.find_object(oid)?.peel_to_commit()?;
-        let mut parents = commit.parent_ids();
-        let Some(parent) = parents.next() else {
-            return Ok(Some(false));
-        };
-        if parents.next().is_some() {
-            return Ok(None);
-        }
-        let tree = parent.object()?.peel_to_tree()?;
-        let entry = tree.lookup_entry_by_path(&path)?;
-        Ok(entry.filter(|e| !e.mode().is_tree()).map(|_| true))
-    })
-    .await
-}
-
-pub async fn commit(repo: &Repo, sha: &str) -> Result<Value, S> {
-    let oid = id(sha)?;
-    repo.read(move |db|{
-        let commit=db.find_object(oid)?.peel_to_commit()?;
-        let message=commit.message_raw()?;
-        let tree=commit.tree_id()?;
-        Ok(json!({"sha":oid.to_string(),"commit":{"message":message.to_string().trim_end(),"tree":{"sha":tree.to_string()}}}))
-    }).await
-}
-
 pub async fn tree(
     repo: &Repo,
     root: &str,
@@ -269,31 +239,32 @@ pub async fn tree(
     recursive: bool,
     skip: usize,
     take: usize,
-) -> Result<(Vec<Value>, bool), S> {
+) -> Result<(Vec<Value>, usize), S> {
     let oid = id(root)?;
     let path = path.to_owned();
     repo.read(move |db|{
-        let mut skip=skip;
+        let mut total=0;
         let mut items=Vec::new();
         let mut pending=vec![(String::new(),oid)];
         while let Some((prefix,oid))=pending.pop() {
             let tree=db.try_find_object(oid)?.ok_or(ReadError::ObjectMissing)?.peel_to_tree()?;
             let mut children=Vec::new();
             for entry in tree.iter(){
-                if items.len()==take{return Ok((items,true));}
                 let entry=entry?;
+                total+=1;
+                if !recursive && (total<=skip || items.len()==take){continue;}
                 let mode=entry.mode();
                 if mode.is_commit(){return Err(S::UNSUPPORTED_MEDIA_TYPE.into())}
                 let name=format!("{prefix}{}",entry.filename());
                 let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
                 let dir=mode.is_tree();
                 if recursive && dir {children.push((format!("{name}/"),entry.object_id()));}
-                if skip>0{skip-=1;continue;}
+                if total<=skip || items.len()==take{continue;}
                 let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
                 items.push(json!({"path":full,"name":name,"kind":if dir{"dir"}else{"file"},"type":if dir{"tree"}else{"blob"},"mode":mode,"sha":entry.id().to_string()}));
             }
             pending.extend(children.into_iter().rev());
         }
-        Ok((items,false))
+        Ok((items,total))
     }).await
 }

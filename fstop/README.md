@@ -42,6 +42,7 @@ ENV AZFORGE_TLS_GENERATE=true \
     AZFORGE_TLS_HOST=github.com,api.github.com,dev.azure.com,acme.visualstudio.com \
     AZFORGE_TLS_EXPORT=/public/azforge.pem \
     AZFORGE_GITHUB_PUBLIC_URL=https://github.com \
+    AZFORGE_GITHUB_API_PUBLIC_URL=https://api.github.com \
     AZFORGE_AZURE_PUBLIC_URL=https://dev.azure.com \
     AZFORGE_AZURE_ISSUER=https://identity:10050/00000000-0000-4000-8000-000000000012/v2.0 \
     AZFORGE_AZURE_JWKS=https://identity:10050/00000000-0000-4000-8000-000000000012/discovery/v2.0/keys \

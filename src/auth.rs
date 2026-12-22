@@ -5,17 +5,128 @@ use axum::{
     response::IntoResponse,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Grant {
     repos: std::collections::HashSet<u64>,
-    write: bool,
-    expires: OffsetDateTime,
+    permissions: Permissions,
+    installation: u64,
+    issuer: String,
+    expires: i64,
 }
 pub type Tokens = HashMap<String, Grant>;
+
+fn identity(keys: &crate::app_jwt::Keys, id: u64) -> String {
+    keys.get(&id).map_or_else(
+        || "fixture".into(),
+        |key| format!("{}:{}", key.issuer, key.fingerprint),
+    )
+}
+
+pub async fn load(
+    path: Option<&std::path::Path>,
+    directory: &crate::directory::Directory,
+    keys: &crate::app_jwt::Keys,
+    now: i64,
+) -> std::io::Result<Tokens> {
+    let Some(path) = path else {
+        return Ok(Tokens::new());
+    };
+    let mut tokens: Tokens = match tokio::fs::symlink_metadata(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Tokens::new()),
+        Err(e) => return Err(e),
+        Ok(meta) if meta.is_file() => {
+            let path = path.to_owned();
+            azuniverse_runtime::exec::spawn_blocking(move || {
+                let input = std::io::BufReader::new(std::fs::File::open(path)?);
+                serde_json::from_reader(input).map_err(std::io::Error::other)
+            })
+            .await
+            .map_err(std::io::Error::other)??
+        }
+        _ => return Err(std::io::Error::other("invalid installation grant store")),
+    };
+    let before = tokens.len();
+    tokens.retain(|_, grant| {
+        grant.expires > now
+            && directory
+                .installations
+                .get(&grant.installation)
+                .is_some_and(|installed| {
+                    grant.issuer == identity(keys, grant.installation)
+                        && grant.repos.is_subset(&installed.numbers)
+                        && allowed(&installed.permissions, &grant.permissions)
+                })
+    });
+    if tokens.len() != before {
+        let path = path.to_owned();
+        return azuniverse_runtime::exec::spawn_blocking(move || {
+            save(&path, &tokens)?;
+            Ok(tokens)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+    }
+    Ok(tokens)
+}
+
+fn save(path: &std::path::Path, tokens: &Tokens) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("invalid grant store path"))?,
+    )?;
+    {
+        let mut out = std::io::BufWriter::new(&mut tmp);
+        serde_json::to_writer(&mut out, tokens)?;
+        out.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+// Keep the lock through replacement even if the requesting client leaves.
+// The file contains SHA-256 fingerprints, never bearer values.
+async fn update(app: &Forge, key: String, grant: Option<Grant>) -> Result<(), S> {
+    let mut tokens = app.tokens.clone().lock_owned().await;
+    let now = OffsetDateTime::from(app.clock.now()).unix_timestamp();
+    tokens.retain(|_, g| g.expires > now);
+    let path = app.token_file.clone();
+    let update = move || {
+        let old = if let Some(grant) = grant {
+            tokens.insert(key.clone(), grant)
+        } else {
+            Some(tokens.remove(&key).ok_or(S::UNAUTHORIZED)?)
+        };
+        if let Some(path) = path
+            && save(&path, &tokens).is_err()
+        {
+            if let Some(old) = old {
+                tokens.insert(key, old);
+            } else {
+                tokens.remove(&key);
+            }
+            return Err(S::INTERNAL_SERVER_ERROR);
+        }
+        Ok(())
+    };
+    if app.token_file.is_some() {
+        azuniverse_runtime::exec::spawn_blocking(update)
+            .await
+            .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+    } else {
+        update()
+    }
+}
+
+pub async fn revoke(app: &Forge, token: &str) -> Result<(), S> {
+    update(app, crate::pages::fingerprint(token.as_bytes()), None).await
+}
 
 pub fn credential(headers: &HeaderMap, installation_route: bool) -> Result<String, S> {
     let (scheme, value) = headers
@@ -47,24 +158,29 @@ pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Re
             .then_some(())
             .ok_or(S::FORBIDDEN);
     }
-    installation(app, token, Some(repo.number), write).await
+    let access = installation(app, token, Some(repo.number)).await?;
+    if access.is_none() || write && access != Some(Access::Write) {
+        return Err(S::FORBIDDEN);
+    }
+    Ok(())
 }
 
 pub async fn installation(
     app: &Forge,
     token: &str,
     repo: Option<u64>,
-    write: bool,
-) -> Result<(), S> {
+) -> Result<Option<Access>, S> {
     let tokens = app.tokens.lock().await;
-    let grant = tokens.get(token).ok_or(S::UNAUTHORIZED)?;
-    if grant.expires <= OffsetDateTime::from(app.clock.now()) {
+    let grant = tokens
+        .get(&crate::pages::fingerprint(token.as_bytes()))
+        .ok_or(S::UNAUTHORIZED)?;
+    if grant.expires <= OffsetDateTime::from(app.clock.now()).unix_timestamp() {
         return Err(S::UNAUTHORIZED);
     }
-    if repo.is_some_and(|n| !grant.repos.contains(&n)) || write && !grant.write {
+    if repo.is_some_and(|n| !grant.repos.contains(&n)) {
         return Err(S::FORBIDDEN);
     }
-    Ok(())
+    Ok(grant.permissions.get("contents").copied())
 }
 
 #[derive(Deserialize)]
@@ -74,8 +190,8 @@ struct Request {
     repositories: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     repository_ids: Option<Vec<Id>>,
-    #[serde(default)]
-    permissions: Permissions,
+    #[serde(default, deserialize_with = "present")]
+    permissions: Option<Permissions>,
 }
 // Missing selectors mean all installed repositories. Explicit null must not.
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -89,17 +205,112 @@ enum Id {
     Number(u64),
     Text(String),
 }
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Permissions {
-    contents: Access,
-}
-#[derive(Deserialize, Default)]
+pub type Permissions = std::collections::BTreeMap<String, Access>;
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
-enum Access {
-    #[default]
+pub enum Access {
     Read,
     Write,
+    Admin,
+}
+
+pub fn defaults() -> Permissions {
+    [
+        "contents",
+        "metadata",
+        "pull_requests",
+        "statuses",
+        "workflows",
+        "issues",
+    ]
+    .into_iter()
+    .map(|name| {
+        (
+            name.into(),
+            if name == "metadata" {
+                Access::Read
+            } else {
+                Access::Write
+            },
+        )
+    })
+    .collect()
+}
+
+pub fn validate(p: &mut Permissions) -> Result<(), S> {
+    p.entry("metadata".into()).or_insert(Access::Read);
+    for (name, access) in p {
+        // GitHub's app-permissions schema has several exceptional levels.
+        let valid = match name.as_str() {
+            "organization_copilot_requests" | "organization_events" | "organization_plan" => {
+                *access == Access::Read
+            }
+            "workflows" | "profile" => *access == Access::Write,
+            "repository_projects"
+            | "organization_custom_properties"
+            | "organization_external_properties_for_repos"
+            | "organization_projects"
+            | "enterprise_custom_properties_for_organizations" => true,
+            "contents"
+            | "metadata"
+            | "pull_requests"
+            | "statuses"
+            | "issues"
+            | "checks"
+            | "actions"
+            | "deployments"
+            | "packages"
+            | "discussions"
+            | "administration"
+            | "environments"
+            | "pages"
+            | "repository_hooks"
+            | "secrets"
+            | "security_events"
+            | "members"
+            | "organization_hooks"
+            | "dependabot_secrets"
+            | "codespaces"
+            | "merge_queues"
+            | "artifact_metadata"
+            | "attestations"
+            | "code_quality"
+            | "repository_custom_properties"
+            | "secret_scanning_alerts"
+            | "single_file"
+            | "vulnerability_alerts"
+            | "custom_properties_for_organizations"
+            | "organization_administration"
+            | "organization_custom_roles"
+            | "organization_custom_org_roles"
+            | "organization_copilot_seat_management"
+            | "organization_copilot_agent_settings"
+            | "organization_announcement_banners"
+            | "organization_personal_access_tokens"
+            | "organization_personal_access_token_requests"
+            | "organization_packages"
+            | "organization_secrets"
+            | "organization_self_hosted_runners"
+            | "organization_user_blocking"
+            | "email_addresses"
+            | "followers"
+            | "git_ssh_keys"
+            | "gpg_keys"
+            | "interaction_limits"
+            | "starring" => *access != Access::Admin,
+            _ => false,
+        };
+        if !valid {
+            return Err(S::UNPROCESSABLE_ENTITY);
+        }
+    }
+    Ok(())
+}
+
+fn allowed(installed: &Permissions, requested: &Permissions) -> bool {
+    requested
+        .iter()
+        .all(|(name, level)| installed.get(name).is_some_and(|max| max >= level))
 }
 
 pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
@@ -116,11 +327,17 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
         .ok_or(S::NOT_FOUND)?;
     let repos = match (req.repositories, req.repository_ids) {
         (None, None) => installed.numbers.clone(),
-        (Some(names), None) if !names.is_empty() => names
+        (Some(names), None) if (1..=500).contains(&names.len()) => names
             .iter()
-            .map(|name| installed.names.get(name).copied().ok_or(S::FORBIDDEN))
+            .map(|name| {
+                installed
+                    .names
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+                    .ok_or(S::FORBIDDEN)
+            })
             .collect::<Result<_, _>>()?,
-        (None, Some(ids)) if !ids.is_empty() => ids
+        (None, Some(ids)) if (1..=500).contains(&ids.len()) => ids
             .into_iter()
             .map(|id| {
                 let n = match id {
@@ -139,15 +356,14 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
             .collect::<Result<_, _>>()?,
         _ => return Err(S::UNPROCESSABLE_ENTITY),
     };
-    let write = matches!(req.permissions.contents, Access::Write);
-    let mut tokens = app.tokens.lock().await;
-    let now = OffsetDateTime::from(app.clock.now());
-    tokens.retain(|_, g| g.expires > now);
-    // Each live grant occupies memory until expiry or revocation. Keep the
-    // grant table bounded without evicting another client's valid token.
-    if tokens.len() >= 1024 {
-        return Err(S::TOO_MANY_REQUESTS);
+    let mut permissions = req
+        .permissions
+        .unwrap_or_else(|| installed.permissions.clone());
+    validate(&mut permissions)?;
+    if !allowed(&installed.permissions, &permissions) {
+        return Err(S::UNPROCESSABLE_ENTITY);
     }
+    let now = OffsetDateTime::from(app.clock.now());
     let token = uuid::Uuid::new_v4().to_string();
     let expires = (now + Duration::seconds(app.ttl.into()))
         .replace_nanosecond(0)
@@ -155,17 +371,21 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
     let expires_at = expires
         .format(&Rfc3339)
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-    tokens.insert(
-        token.clone(),
-        Grant {
+    update(
+        app,
+        crate::pages::fingerprint(token.as_bytes()),
+        Some(Grant {
             repos,
-            write,
-            expires,
-        },
-    );
+            installation,
+            issuer: identity(&app.app_keys, installation),
+            permissions: permissions.clone(),
+            expires: expires.unix_timestamp(),
+        }),
+    )
+    .await?;
     let grant = json!({
         "token":token, "expires_at":expires_at,
-        "permissions":{"contents":if write{"write"}else{"read"}}
+        "permissions":permissions
     });
     Ok((S::CREATED, [("cache-control", "no-store")], Json(grant)).into_response())
 }
@@ -191,11 +411,13 @@ mod tests {
         let app = Arc::new(Forge {
             stop: azuniverse_runtime::Shutdown::new(),
             identity: None,
-            app_key: None,
+            app_keys: Default::default(),
+            token_file: None,
             clock: clock.clone(),
             ttl: 1,
             git: "http://127.0.0.1".into(),
             github_public_url: "http://127.0.0.1".into(),
+            github_api_public_url: "http://127.0.0.1".into(),
             azure_public_url: "http://127.0.0.1".into(),
             repos: crate::git::seed(
                 root.path(),

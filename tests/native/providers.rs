@@ -84,6 +84,69 @@ fn rest_names_can_end_with_git_service_suffixes() {
 }
 
 #[test]
+fn azure_changed_files_on_commit_batch_and_diff() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let root = "/acme/site/_apis/git/repositories/docs";
+    let token = "azforge-reader";
+    let commits = app.get(
+        &format!("{root}/commits?api-version=7.1&version=preview"),
+        token,
+        200,
+    );
+    let tip = &commits["value"][0];
+    let id = tip["commitId"].as_str().unwrap();
+    let one = app.get(
+        &format!("{root}/commits/{id}?api-version=7.1&changeCount=1"),
+        token,
+        200,
+    );
+    assert_eq!(one["changeCounts"]["Edit"], 1);
+    assert_eq!(one["changes"][0]["item"]["path"], "/README.md");
+    assert_eq!(one["parents"][0], commits["value"][1]["commitId"]);
+    let parent = one["parents"][0].as_str().unwrap();
+    let initial = app.get(
+        &format!("{root}/commits/{parent}?api-version=7.1&changeCount=2"),
+        token,
+        200,
+    );
+    assert_eq!(initial["changeCounts"]["Add"], 3);
+    assert_eq!(initial["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["changes"][1]["item"]["isFolder"], true);
+    let batch = app
+        .http
+        .post(format!("{}{root}/commitsbatch?api-version=7.1", app.git))
+        .bearer_auth(token)
+        .json(&json!({"ids":[parent,id]}))
+        .send()
+        .unwrap();
+    assert_eq!(batch.status(), 200);
+    let batch: Value = batch.json().unwrap();
+    assert_eq!(batch["value"][0]["commitId"], parent);
+    assert_eq!(batch["value"][1]["commitId"], id);
+    let diff=app.get(&format!("{root}/diffs/commits?api-version=7.1&baseVersion=main&targetVersion={id}&targetVersionType=commit"),token,200);
+    assert_eq!(diff["aheadCount"], 1);
+    assert_eq!(diff["changes"][0]["changeType"], "edit");
+    assert_eq!(diff["allChangesIncluded"], true);
+    for body in [
+        json!({"ids":[id]}),
+        json!({"itemVersion":{"version":"main","versionType":"branch"},"compareVersion":{"version":"preview"}}),
+    ] {
+        let response = app
+            .http
+            .post(format!("{}{root}/commitsBatch?api-version=7.1", app.git))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let batch: Value = response.json().unwrap();
+        assert_eq!(batch["count"], 1);
+        assert_eq!(&batch["value"][0], tip);
+    }
+}
+
+#[test]
 fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
@@ -131,7 +194,22 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
             next,
             "{path}"
         );
+        if next {
+            assert!(
+                response.headers()["link"]
+                    .to_str()
+                    .unwrap()
+                    .contains("page=2>; rel=\"last\"")
+            );
+            let page: Value = response.json().unwrap();
+            assert_eq!(page.as_array().unwrap().len(), 1);
+            assert_eq!(page[0]["commit"]["message"], "Preview");
+        }
     }
+    assert_eq!(
+        gh("path=README.md&page=2&per_page=1", 200)[0]["commit"]["message"],
+        "Seed docs"
+    );
     assert_eq!(
         gh("page=2&per_page=1", 200)[0]["commit"]["message"],
         "Seed docs"
@@ -154,7 +232,8 @@ fn commit_lists_filter_before_paging_and_reject_unknown_filters() {
         assert_eq!(result["value"][0]["comment"], "Seed docs");
     }
     assert_eq!(az("$skip=2", 200)["count"], 0);
-    for q in ["searchCriteria.author=unknown", "$skip=-1", "$top=0"] {
+    assert_eq!(az("searchCriteria.author=unknown", 200)["count"], 0);
+    for q in ["searchCriteria.unsupported=unknown", "$skip=-1", "$top=0"] {
         az(q, 400);
     }
     let latest =
@@ -272,6 +351,77 @@ fn github_account_lookup_limits_and_unknown_routes() {
 }
 
 #[test]
+fn provider_links_filters_and_git_denials() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::with_args(
+        dir.path(),
+        None,
+        None,
+        &[
+            "--github-public-url",
+            "https://git.example.invalid",
+            "--github-api-public-url",
+            "https://api.example.invalid",
+        ],
+    );
+    let token = app.token(json!({"repositories":["docs"]}));
+    let response = app
+        .http
+        .get(format!(
+            "{}/repos/octo/docs/commits?sha=preview&per_page=1&author=fixture@example.invalid",
+            app.git
+        ))
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let links = response.headers()["link"].to_str().unwrap();
+    for relation in ["next", "last"] {
+        let link = links
+            .split(", ")
+            .find(|s| s.ends_with(&format!("rel=\"{relation}\"")))
+            .unwrap();
+        assert!(link.starts_with("<https://api.example.invalid/repos/octo/docs/commits?"));
+        assert!(link.contains("page=2>"));
+    }
+    for (filter, message) in [
+        ("since=2023-11-14T22:13:21Z", "Preview"),
+        ("until=2023-11-14T22:13:20Z", "Seed docs"),
+    ] {
+        let rows = app.get(
+            &format!("/repos/octo/docs/commits?sha=preview&{filter}"),
+            &token,
+            200,
+        );
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["commit"]["message"], message);
+    }
+    assert_eq!(
+        app.get("/repos/octo/docs/commits?author=unrelated", &token, 200),
+        json!([])
+    );
+    let root=app.get("/acme/site/_apis/git/repositories/docs/items?version=preview&versionType=bRaNcH&api-version=7.1","azforge-reader",200);
+    assert_eq!(root["isFolder"], true);
+    assert_eq!(root["path"], "/");
+    assert_eq!(root["gitObjectType"], "tree");
+    for (route, credential, reason) in [
+        ("octo/other.git", token.as_str(), "GitHub:"),
+        ("acme/private/_git/docs", "azforge-reader", "TF401019"),
+    ] {
+        let diagnostics = git(
+            dir.path(),
+            credential,
+            &["ls-remote", &format!("{}/{route}", app.git)],
+            false,
+        );
+        assert!(
+            diagnostics.contains(&format!("remote: {reason}")),
+            "{diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn github_reads_subtrees_commits_and_comparison() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
@@ -284,6 +434,23 @@ fn github_reads_subtrees_commits_and_comparison() {
     assert_eq!(commits.as_array().unwrap().len(), 1);
     assert_eq!(commits[0]["sha"], preview["object"]["sha"]);
     assert_eq!(commits[0]["commit"]["message"], "Preview");
+    let detail = read("commits/preview");
+    assert_eq!(detail["files"][0]["filename"], "README.md");
+    assert_eq!(detail["files"][0]["status"], "modified");
+    assert_eq!(detail["parents"][0]["sha"], read("commits/main")["sha"]);
+    assert_eq!(
+        detail["html_url"],
+        format!(
+            "{}/octo/docs/commit/{}",
+            app.git,
+            detail["sha"].as_str().unwrap()
+        )
+    );
+    assert_eq!(detail["commit"], commits[0]["commit"]);
+    for person in ["author", "committer"] {
+        assert_eq!(detail["commit"][person]["email"], "fixture@example.invalid");
+        assert_eq!(detail["commit"][person]["name"], "Fixture");
+    }
     app.get("/repos/octo/docs/commits?sha=main&per_page=0", &token, 400);
     let contents = read("contents");
     let docs = &contents[1];

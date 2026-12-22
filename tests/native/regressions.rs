@@ -43,7 +43,8 @@ fn optional_grant_request_body_and_expiry() {
             .unwrap();
         assert_eq!(res.status(), 201);
         let grant: Value = res.json().unwrap();
-        assert_eq!(grant["permissions"]["contents"], "read");
+        assert_eq!(grant["permissions"]["contents"], "write");
+        assert_eq!(grant["permissions"]["metadata"], "read");
         let timestamp = grant["expires_at"].as_str().unwrap();
         assert!(timestamp.ends_with('Z') && !timestamp.contains('.'));
     }
@@ -1016,7 +1017,11 @@ fn follows_links_and_reassembles_utf8_pages_from_one_commit() {
         .send()
         .unwrap();
     let link = first.headers()["link"].to_str().unwrap();
+    assert!(link.contains("rel=\"last\""));
     let url = link
+        .split(", ")
+        .next()
+        .unwrap()
         .strip_prefix('<')
         .unwrap()
         .strip_suffix(">; rel=\"next\"")
