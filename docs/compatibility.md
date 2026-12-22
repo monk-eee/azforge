@@ -4,6 +4,24 @@ You can push a commit with Git, read it back through either API and clone
 the same files after a restart. For Azure Repos, use Git or curl rather
 than the Azure CLI.
 
+## Git on the server
+
+The container includes Git. These minimums apply to the native server,
+not to clients that clone or push:
+
+- **Linux:** Git 2.34.1 or newer. The [native suite](https://github.com/monk-eee/azforge/actions/runs/51110513056/job/157829330704)
+  passed with 2.34.1, 2.39.2, 2.43.0 and 2.47.1.
+- **macOS:** Git 2.39.5 or newer. On [Intel macOS 15](https://github.com/monk-eee/azforge/actions/runs/51114249803/job/157842456037)
+  both Apple Git 2.39.5 (Apple Git-154) and Homebrew Git 2.55.0 passed.
+- **Windows:** Azforge won't start with Git for Windows older than 2.48.1.
+  Use a local NTFS drive for the data directory. On a network drive,
+  Azforge started with 2.48.1 but not with 2.56.1, which refused to open
+  repositories there. Other drive types aren't fully tested. During concurrent
+  reads, `git repack -ad` [couldn't replace a pack](https://github.com/monk-eee/azforge/actions/runs/51110513056/job/157829331461)
+  with 2.34.1, 2.39.2, 2.43.0 or 2.47.1. The [same operation passed with 2.48.1](https://github.com/monk-eee/azforge/actions/runs/51112695384/job/157836976150).
+
+## Clients
+
 | Client and version | What works | What doesn't |
 | --- | --- | --- |
 | Git 2.39.5 and 2.47.3 on Linux, 2.56.1 on Windows | Clone, fetch and push over HTTP or HTTPS, including repositories with many branches. | No SSH or Git LFS. |
@@ -11,11 +29,6 @@ than the Azure CLI.
 | GitHub CLI 2.23.0 and 2.46.0 | `gh api` reads repository details with an installation token. | No pull requests or issues. |
 | Azure CLI 2.74.0 with `azure-devops` 1.0.11 | Use the Azure Repos API directly instead. | General CLI discovery isn't supported. Git discovery only covers five read operations. |
 | Azguard 0.2.0 | Azforge accepts tokens from the local issuer. A writer can push; a reader can clone but can't push. | Azforge won't start if it can't read the certificate or fetch the signing keys. |
-
-On Windows, Azforge itself needs Git for Windows 2.48.1 or newer. We recommend
-a local NTFS drive for its data; other drive types aren't fully tested. Git
-2.56.1 refuses to open repositories on a network drive, so Azforge doesn't
-start there with it. On Linux, 2.34.1 is the oldest Git we've tested.
 
 ## Direct HTTPS
 

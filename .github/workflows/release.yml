@@ -32,11 +32,21 @@ jobs:
             exit 1
           fi
           grep -Fx "## $version" CHANGELOG.md
+          if grep -Fq 'RELEASE BLOCKER' CHANGELOG.md; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              echo "::warning::CHANGELOG.md still contains a RELEASE BLOCKER. This preview cannot be released."
+            else
+              echo "::error::Resolve the RELEASE BLOCKER in CHANGELOG.md before tagging."
+              exit 1
+            fi
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: metadata
     uses: ./.github/workflows/ci.yml
+    with:
+      minimum-git: true
 
   archives:
     needs: metadata

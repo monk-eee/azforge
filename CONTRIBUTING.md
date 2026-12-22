@@ -24,22 +24,26 @@ Give exact commands, outcomes and remaining gaps in the pull request.
 CI runs Rust checks on Linux, Intel macOS and Windows and dependency policy
 on Linux. A newer push to a PR cancels that PR's older checks only.
 Release runs the full suite on Apple silicon before packaging its archive.
+Only the release workflow (including previews) repeats the native suite
+with Git 2.34.1 on Linux and Git for Windows 2.48.1. It reuses the test
+binaries from the regular checks.
 Linux and Windows archives and the image smoke tests can finish while a Mac
 is queued. Publishing still requires all checks, six archives and both image tests.
 
-## Release preparation
+## Releasing
 
-Keep the version in `Cargo.toml` and the matching `## X.Y.Z` heading in
-`CHANGELOG.md` in sync. Once the container packaging is on the same revision,
-run the **Release** workflow manually for a non-publishing preview. Inspect
-the six native archives, SPDX inventory, `SHA256SUMS` and both Linux builds.
-Linux binaries link inside Ubuntu 22.04. The workflow rejects GLIBC symbols
-above 2.35 and smoke-tests the extracted binaries on Debian 12 and Ubuntu
-22.04 and 24.04. It loads the same candidate OCI archive on native amd64 and
-arm64 runners and checks version, non-root startup, health and a real Git
-clone with networking disabled.
+1. Set the version in `Cargo.toml` and write its section in `CHANGELOG.md`. The
+   text under `## X.Y.Z` becomes the GitHub release page, so write it for someone
+   who has never seen Azforge.
+2. Run the **Release** workflow by hand. It builds every download, starts the
+   container on x86-64 and Arm64, and clones a repository from it. Nothing is
+   published. Check the files it produces. A `RELEASE BLOCKER` anywhere
+   in `CHANGELOG.md` warns on a manual preview and stops a tagged release.
+3. Check that the notes link to the performance guide instead of the release
+   blocker, and that the guide uses results from merged main. Push a `vX.Y.Z`
+   tag on the previewed commit to publish.
+4. From a clean directory, follow the [README](README.md) as a new user would,
+   using the published downloads and image.
 
-Only a matching `vX.Y.Z` tag push publishes the tested image by version and
-the GitHub release with provenance. `latest` moves to that digest only after
-the release succeeds. Never tag as part of validation. Crates.io and a
-Homebrew tap are separate follow-ups, not part of 0.1.0.
+Linux builds must run on glibc 2.35, and the workflow fails if they don't. Azforge
+isn't on crates.io or Homebrew yet.

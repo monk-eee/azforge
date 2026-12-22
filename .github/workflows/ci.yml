@@ -6,6 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      minimum-git:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,6 +37,37 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-features
+      - name: Run the native suite with the oldest supported server Git
+        if: inputs.minimum-git && runner.os != 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$PWD/target/minimum-git"
+          mkdir -p "$prefix"
+          if [[ $RUNNER_OS == Windows ]]; then
+            version=2.48.1.windows.1
+            file=PortableGit-2.48.1-64-bit.7z.exe
+            curl -qfsSL --retry 3 -O "https://github.com/git-for-windows/git/releases/download/v$version/$file"
+            echo "a4335111b3363871cac632be93d7466154d8eb08782ff55103866b67d6722257  $file" | sha256sum -c -
+            7z x -y "-o$(cygpath -w "$prefix")" "$file" >/dev/null
+            export PATH="$prefix/cmd:$PATH"
+          else
+            version=2.34.1
+            file="git-$version.tar.xz"
+            curl -qfsSL --retry 3 -O "https://www.kernel.org/pub/software/scm/git/$file"
+            echo "3a0755dd1cfab71a24dd96df3498c29cd0acd13b04f3d08bf933e81286db802c  $file" | sha256sum -c -
+            sudo apt-get update -qq
+            sudo apt-get install -y libcurl4-openssl-dev libssl-dev libexpat1-dev zlib1g-dev
+            tar -xf "$file" -C target
+            make -s -C "target/git-$version" -j"$(nproc)" prefix="$prefix" \
+              NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 install >target/git-build.log
+            export PATH="$prefix/bin:$PATH"
+          fi
+          unset GIT_EXEC_PATH
+          git --version
+          git --exec-path
+          [[ "$(git --version)" == "git version $version" ]]
+          cargo test --locked --all-features --test native
       - name: Import a read-only repository owned by another user
         if: runner.os == 'Linux'
         shell: bash

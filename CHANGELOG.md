@@ -2,48 +2,75 @@
 
 ## 0.1.0
 
-- Start with a folder snapshot or import the history of a local bare
-  repository. Folder imports preserve the owner's execute bit on Unix.
-  Later runs keep your pushes without needing the original source.
+Azforge lets you test a build that uses GitHub or Azure Repos without a
+cloud account. Start with the samples or bring your own test repositories.
+Import a folder as one commit, keep the history of a local bare Git
+repository, or describe several repositories in one TOML file.
 
-- Use `--config` to choose GitHub owners, installations and repositories
-  or Azure organizations, projects and repositories.
+### What you can do
 
-- Unknown Git destinations return `404`. A push never creates a repository.
+- Clone, fetch and push over HTTP or HTTPS with ordinary Git. Read the
+  same branches, commits, changed files and file contents through the APIs.
+- Get all matching GitHub refs or a complete Azure Repos item or tree
+  listing. Follow the next page for commit histories and branch lists.
+  If Git keeps replacing refs during a lookup, Azforge tries up to four
+  times, then returns `503` rather than an older commit. Retry the read.
+- Keep executable scripts runnable when you import a folder on Unix.
+  Windows folder imports treat files as non-executable. Use a bare Git
+  repository to preserve file modes on either platform.
+- Find a bad TOML setting by file, line and column. If one import fails,
+  fix it and restart with the same data directory. Azforge keeps completed
+  imports and no longer needs their original sources.
+- Use built-in logins or check signed GitHub App requests and Azure tokens
+  from a local issuer. Try a read-only grant, revoke a token or let it expire.
+- Keep pushes and unexpired installation grants across restarts with
+  `--data-dir`. Azforge rechecks grants against your current configuration.
+  GitHub reads continue while grants are saved. If a grant file is damaged,
+  startup tells you which file to recover.
+- Supply a certificate and key or generate a certificate for several host
+  names on one listener. You can trust the generated certificate directly.
+- Browse repositories and diffs with the optional Azuniverse explorer.
 
-- On Windows, Azforge needs Git for Windows 2.48.1 or newer and won't start
-  with an older one. Branch reads no longer go back to an older commit while
-  Git packs refs.
+### Performance
 
-Azforge's first release candidate runs local GitHub and Azure Repos
-fixtures over Git Smart HTTP. Use it with synthetic data only.
+On Linux, Git can use all CPU cores available to Azforge for work such
+as packing objects during a clone. When you import several bare repositories
+at once, they share those cores so Git needs less memory than if each import
+started a thread per core.
 
-- Clone, fetch and push two seeded branches, then read the same commits,
-  trees and files through provider APIs and a loopback explorer. Supply
-  a dedicated data directory to preserve changes across restarts.
-- Request scoped GitHub installation tokens with a fixture identity or
-  signed RS256 App JWT. Azure service principals have separate project
-  membership and repository permissions.
-- Keep GitHub reads available during grant-file replacement and name
-  damaged grant files with recovery instructions at startup.
-- Run standalone or register with Azuniverse, including after a host restart.
-- Accept compressed Git negotiations and stream clone and fetch responses
-  across multiple pushes. Single-member gzip requests are limited to 8 MiB
-  before and after decoding. Large negotiations can use flush-only probes.
-- Keep slow transfers moving while timing out idle ones. Cancel Git helpers
-  with their parent, retry failed accepts and reclaim idle header slots.
-- Support GitHub installation `token` authorization, encoded refs, Azure
-  refs prefix filters and `--public-url` for clients behind a TLS proxy.
-- Keep readiness independent of the work queue, bound stalled requests
-  and shutdown, and accept only loopback Host names on the admin listener.
-- Validate synthetic Azure access tokens against an opt-in local JWKS
-  with private CA support, rotation and explicit project grants.
-- Configure every `serve` option through `AZFORGE_*` variables. Advertise
-  distinct GitHub and Azure clone origins without changing local discovery.
-- Read legacy Azure collections, refs, items, trees and blobs. GitHub
-  supports account installation lookup, rate-limit metadata, refs,
-  directories, blobs, commit lists and comparisons. Errors use provider
-  JSON shapes. Azure CLI location discovery and REST writes remain unsupported.
+When GitHub file history spans multiple pages, the `last` link is exact.
+With `per_page=1`, its page number tells you how many commits changed the file.
+Azforge indexes changed paths in the background after imports and pushes.
+The first request for a file in a large repository can take longer while
+the index is being built.
 
-Native installations require Git on `PATH`. There is no upstream proxy,
-hosted-provider parity guarantee, SSH, LFS or built-in TLS termination.
+For everyday Git work, Azforge takes about as long as plain Git served over
+HTTP. Cloning a 172 MiB repository took 2.2 seconds with either server.
+With 32 clones at once, Azforge took 32 seconds and plain Git took 33.
+The first push of a large repository took 6% to 11% longer because Azforge
+checks every object. The first request for a file's history can also be
+slower than plain Git because it includes an exact commit count.
+[What to expect](https://github.com/monk-eee/azforge/blob/v0.1.0/docs/performance.md)
+covers repositories up to 1 GiB, 10,000 branches and 5,000 repositories,
+says where Azforge is slower, and shows how to run the comparison yourself.
+
+### Before you start
+
+Keep the port on loopback. The built-in logins are public. Use synthetic
+data only. Omitting `permissions` when requesting a GitHub token gives
+the full installation grant, including write access on the samples.
+
+Use Git for writes. There's no SSH, Git LFS, pull requests, issues, checks,
+statuses or webhooks. Azure DevOps discovery covers selected Git reads,
+not general Azure CLI commands. A full documentation service hasn't been
+proven against Azforge yet.
+
+The [quick start](https://github.com/monk-eee/azforge/blob/v0.1.0/README.md)
+shows how to clone, push and read a file back. The Linux container includes
+Git. The minimum server versions are Git 2.34.1 on Linux (glibc 2.35 or
+newer), Git 2.39.5 on macOS and Git for Windows 2.48.1. Azforge won't start
+with an older Git for Windows. Use a local NTFS drive for the Windows data
+directory. Git for Windows 2.56.1 refused to open repositories on a network
+drive that worked with 2.48.1.
+The macOS and Windows binaries aren't code-signed; a managed device may
+block them.
