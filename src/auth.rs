@@ -200,7 +200,7 @@ mod tests {
             repos: crate::git::seed(
                 root.path(),
                 crate::catalog::samples(),
-                crate::directory::Directory::index(&crate::catalog::samples()).unwrap(),
+                crate::catalog::Catalog::index(&crate::catalog::samples()).unwrap(),
             )
             .await
             .unwrap(),
