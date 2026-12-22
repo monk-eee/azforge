@@ -21,8 +21,9 @@ repository, or describe several repositories in one TOML file.
 
 ### Performance
 
-**RELEASE BLOCKER: Replace this paragraph with the final measurements from
-merged main and the comparison with plain Git before tagging v0.1.0.**
+**RELEASE BLOCKER: Run Benchmark on merged main, update docs/performance.md
+with that run and the comparison with plain Git, then replace this paragraph
+with a link to the guide before tagging v0.1.0.**
 
 ### Before you start
 

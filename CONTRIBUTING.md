@@ -31,8 +31,9 @@ CI runs Rust checks on Linux, macOS and Windows and dependency policy on Linux.
 2. Run the **Release** workflow by hand. It builds every download, starts the
    container on x86-64 and Arm64, and clones a repository from it. Nothing is
    published. Check the files it produces.
-3. Check that the final benchmark results have replaced the release blocker
-   in the notes. Push a `vX.Y.Z` tag on the previewed commit to publish.
+3. Check that the notes link to the performance guide instead of the release
+   blocker, and that the guide uses results from merged main. Push a `vX.Y.Z`
+   tag on the previewed commit to publish.
 4. From a clean directory, follow the [README](README.md) as a new user would,
    using the published downloads and image.
 
