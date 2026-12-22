@@ -90,6 +90,7 @@ pub async fn serve(listener: TcpListener, router: Router, stop: Shutdown) -> std
                 let job = jobs.spawn(async move {
                     let connection = http1::Builder::new()
                         .timer(TokioTimer::new())
+                        .half_close(true)
                         .header_read_timeout(Duration::from_secs(5))
                         .serve_connection(TokioIo::new(stream), service);
                     tokio::pin!(connection);

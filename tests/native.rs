@@ -115,6 +115,14 @@ impl Server {
             .json()
             .unwrap()
     }
+    fn explorer_permissions(&self) -> Value {
+        let mut permissions = json!({});
+        let data = self.admin("/explorer/repos");
+        for repo in data["repos"].as_array().unwrap() {
+            permissions[repo["id"].as_str().unwrap()] = repo["permissions"].clone();
+        }
+        permissions
+    }
     fn issue(&self, body: Value) -> reqwest::blocking::Response {
         self.issue_as("azforge-app", body)
     }
@@ -214,6 +222,10 @@ fn signed_app_lookup_issue_read_and_fail_closed() {
     let (public, key) = key_pair();
     std::fs::write(&path, public).unwrap();
     let app = Server::configured(dir.path(), None, Some(&path));
+    assert_eq!(
+        app.explorer_permissions(),
+        json!({"gh-docs":[],"gh-other":[],"az-site":["Read","Contribute"],"az-private":["No access"]})
+    );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -604,6 +616,14 @@ fn distinct_grants_rechecked_on_every_protocol() {
     );
     let repos = app.admin("/explorer/repos");
     assert_eq!(repos["repos"][0]["id"], "gh-docs");
+    assert_eq!(
+        app.explorer_permissions(),
+        json!({
+            "gh-docs":["Contents: read","Contents: write"],
+            "gh-other":["Contents: read","Contents: write"],
+            "az-site":["Read","Contribute"],"az-private":["No access"]
+        })
+    );
     let url = format!(
         "{}/explorer/repos/gh-docs/file?sha=main&path=README.md",
         app.admin

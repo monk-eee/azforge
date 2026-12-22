@@ -128,15 +128,29 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params) -> Reply {
         );
     }
     if op == "commits" {
-        let sha = browse::resolve(repo, q.get("sha").map_or("main", String::as_str)).await?;
+        if q.keys()
+            .any(|key| !matches!(key.as_str(), "sha" | "per_page" | "page" | "path"))
+        {
+            return Err(S::BAD_REQUEST);
+        }
         let per = q
             .get("per_page")
             .map_or("30", String::as_str)
-            .parse::<usize>()
+            .parse::<u32>()
             .ok()
             .filter(|n| (1..=100).contains(n))
             .ok_or(S::BAD_REQUEST)?;
-        return json_response(Value::Array(github_commits(repo, &sha, per).await?));
+        let skip = q
+            .get("page")
+            .map_or("1", String::as_str)
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| n.checked_mul(per))
+            .ok_or(S::BAD_REQUEST)?;
+        let sha = browse::resolve(repo, q.get("sha").map_or("main", String::as_str)).await?;
+        let commits = browse::history(repo, &sha, per, skip, q.get("path")).await?;
+        return json_response(Value::Array(github_commits(commits)));
     }
     if let Some(range) = op.strip_prefix("compare/") {
         return compare(repo, range).await;
@@ -251,9 +265,8 @@ pub async fn refs(repo: &Repo, prefix: &str) -> Result<Vec<Value>, S> {
     Ok(values)
 }
 
-async fn github_commits(repo: &Repo, range: &str, max: usize) -> Result<Vec<Value>, S> {
-    let commits = browse::history(repo, range, max).await?;
-    Ok(commits
+fn github_commits(commits: Vec<browse::Commit>) -> Vec<Value> {
+    commits
         .into_iter()
         .map(|c| {
             json!({"sha":c.sha,"commit":{
@@ -261,7 +274,7 @@ async fn github_commits(repo: &Repo, range: &str, max: usize) -> Result<Vec<Valu
                 "author":{"name":c.author,"date":c.date}
             }})
         })
-        .collect())
+        .collect()
 }
 
 async fn compare(repo: &Repo, range: &str) -> Reply {
@@ -294,7 +307,8 @@ async fn compare(repo: &Repo, range: &str) -> Reply {
         (_, 0) => "behind",
         _ => "diverged",
     };
-    let mut commits = github_commits(repo, &format!("{base}..{head}"), 250).await?;
+    let mut commits =
+        github_commits(browse::history(repo, &format!("{base}..{head}"), 250, 0, None).await?);
     commits.reverse();
     let diff = repo
         .text(&[

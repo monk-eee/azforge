@@ -1,67 +1,87 @@
-# Azforge provider 0.1.0
+# Use Azforge with FSTOP
 
-Azforge starts its own disposable synthetic Git stores. FSTOP owns the
-environment. The [sibling Smokey suite](../smokey/suite.yaml) owns the
-startup assertions. A consumer owns its build, renderer and preview.
-There are no external seed jobs, credentials, remote profiles or application
-inputs. Select `azforge-image` and `smokey-image` together.
+If the built-in logins are enough, use [the pack](pack.yaml) as it is.
+To test Azure tokens from [Azguard](https://github.com/monk-eee/azguard),
+follow these steps in your own pack.
 
-The release `prebuilt` target defaults to `serve --bind 0.0.0.0` **inside the
-container**. FSTOP's container adapter doesn't accept a command override.
-Use an internal network and publish only `-p 127.0.0.1:10070:10070` when a
-host client needs access. Never use host networking. The standalone binary
-and `source` image default to loopback. The data port serves an empty
-`GET /readyz`; the private `/health` probe and admin port 10071 remain on
-container loopback. Never publish admin.
+## 1. Build your own image
 
-## Offline handoff
+Put the settings in a derived image because FSTOP's `configEnv` accepts
+short names, not URLs, file paths or permission lists.
 
-Export the declared files and sibling suite together. The installed FSTOP
-CLI rejects undeclared pack entries, including this README. Use an empty
-output directory outside the checkout, not the working `fstop/` directory:
+Start with this Dockerfile. Replace `<published digest>` with the Azforge
+image digest. The example uses a test tenant with a writer and a reader
+for the `site` project. Use the IDs from your Azguard test directory.
 
-```sh
-mkdir -p "$OUTPUT/source"
-git archive HEAD fstop/pack.yaml fstop/components fstop/cases smokey |
-  tar -xf - -C "$OUTPUT/source"
-fstop pack check "$OUTPUT/source/fstop" --json
-smokey check smokey/suite.yaml
-smokey lint smokey/suite.yaml --deny-warnings
-smokey list --suite smokey/suite.yaml --profile fstop --json
+```dockerfile
+FROM ghcr.io/monk-eee/azforge@sha256:<published digest>
+ENV AZFORGE_GITHUB_PUBLIC_URL=https://github.com \
+    AZFORGE_AZURE_PUBLIC_URL=https://dev.azure.com \
+    AZFORGE_AZURE_ISSUER=https://identity:10050/00000000-0000-4000-8000-000000000012/v2.0 \
+    AZFORGE_AZURE_JWKS=https://identity:10050/00000000-0000-4000-8000-000000000012/discovery/v2.0/keys \
+    AZFORGE_AZURE_CA_FILE=/trust/ca.pem \
+    AZFORGE_AZURE_MEMBER=appid:00000000-0000-4000-8000-000000000021:site:contribute,oid:00000000-0000-4000-8000-000000000022:site:read
 ```
 
-For an offline Linux amd64 plan, set the image variables to immutable
-`repository@sha256:...` references from actual image inspection and the
-revision variables to the corresponding full commit IDs. Use a fresh
-destination. Staging does not publish anything.
+Build and publish this image, then pin **its** digest as `azforge-image`
+in your pack. Keep the default startup command and non-root user.
+Use the example GitHub and Azure addresses only on an isolated network
+where private DNS points them at your HTTPS proxy, not the public sites.
 
-```sh
-fstop pack stage "$OUTPUT/source/fstop" --out "$OUTPUT/staged/fstop" \
-  --image "azforge-image=$AZFORGE_IMAGE" --platform azforge-image=linux/amd64 \
-  --repo azforge-image=https://github.com/monk-eee/azforge --rev "azforge-image=$AZFORGE_REV" \
-  --image "smokey-image=$SMOKEY_IMAGE" --platform smokey-image=linux/amd64 \
-  --repo smokey-image=https://github.com/monk-eee/smokey --rev "smokey-image=$SMOKEY_REV" --json
-cp -R "$OUTPUT/source/smokey" "$OUTPUT/staged/"
-fstop pack check "$OUTPUT/staged/fstop" --json
-fstop pack compose "$OUTPUT/staged/fstop" fstop-lde-azforge-preview
+## 2. Connect Azforge to Azguard
+
+This example calls the Azguard component `identity`. It provides an output
+named `identity` with the contract `identity-v1`. Match the names and
+contract in your pack.
+
+Add this to your copy of [components/azforge.yaml](components/azforge.yaml):
+
+```yaml
+requires:
+  identity: {contract: identity-v1}
 ```
 
-The local Linux image and Smokey 0.1.1 manifest passed offline stage, locked
-check and Compose generation. The plan uses an internal network, loopback
-port publication and a curl readiness check. Do not commit the local lock.
-For `0800195`, the local amd64 image manifest was
-`sha256:5b899184476cf54fc194dd472cbb0377ebb272c17013b89afabc3cab81de7390`;
-the corresponding staged pack digest was
-`1bffd58ebcf5f8a326901c976f5561c8d621ef30eeb7a08c674f1aa89c1e16cf`.
-These identify the test inputs, not a published image or approved pack.
-Wait for a published Azforge GHCR manifest and verified provenance before
-generating a portable lock. The explicit `--from-local` route reported
-`program not found`; the successful stage used explicit inspected manifests.
+Connect the two components in `pack.yaml`:
 
-`smokey run smokey/suite.yaml --profile local --shuffle` checks readiness and
-both anonymous JSON challenges against an already running fixture. The
-`fstop` profile is for operator-managed lifecycle discovery, not for the
-in-container suite job. The FSTOP `pack validate` command selects a named
-FSTOP scenario, not a Smokey case. `startup-smoke` is a component; selecting
-it returned `Unknown pack scenario`. No managed execution or approval is
-claimed. See [client evidence](../docs/compatibility.md).
+```yaml
+wiring:
+  - {consumer: azforge, requires: identity, provider: identity}
+```
+
+## 3. Share the certificate
+
+Mount the public CA certificate that signed Azguard's HTTPS certificate
+at `/trust/ca.pem`. Make the volume read-only for Azforge and the file
+readable by UID 65534. Don't share the private key.
+
+## 4. Start Azguard first
+
+Wait until Azguard is healthy, the CA file is in place and the URL in
+`AZFORGE_AZURE_JWKS` returns signing keys over HTTPS. Then start Azforge.
+If the file or keys are missing, Azforge exits with code 1. It doesn't
+retry. Once Azguard is ready, restart Azforge.
+
+## 5. Check the pack
+
+From the parent of your exported `fstop` and `smokey` directories, run:
+
+```sh
+fstop pack check fstop --json
+```
+
+Check the generated Compose file too. Azforge should wait for `identity`
+to be healthy. The default HTTP check doesn't verify the signing keys or
+mount the certificate for you.
+
+The two containers have been tested together in Podman. The pack has
+passed FSTOP's offline checks, but hasn't run in a live FSTOP environment yet.
+
+## Troubleshooting
+
+- **Undeclared file:** Export only `pack.yaml`, `components` and `cases`
+  from this directory. Leave out this README and keep the [Smokey suite](../smokey/suite.yaml)
+  beside `fstop`, not inside it.
+- **Unsatisfied input:** Check that `azforge.identity` is wired to an output
+  with the same contract.
+- **Unknown pack scenario:** `startup-smoke` is a component. Run the startup
+  checks with Smokey, not FSTOP's scenario validator.

@@ -65,7 +65,7 @@ async fn commit_id(repo: &Repo, sha: &str) -> Result<String, S> {
 }
 
 pub async fn commits(repo: &Repo, sha: &str) -> Result<Vec<Value>, S> {
-    Ok(history(repo, sha, 50)
+    Ok(history(repo, sha, 50, 0, None)
         .await?
         .into_iter()
         .map(|c| json!({"sha":c.sha,"subject":c.subject,"author":c.author,"date":c.date}))
@@ -80,16 +80,36 @@ pub struct Commit {
     pub tree: String,
 }
 
-pub async fn history(repo: &Repo, sha: &str, max: usize) -> Result<Vec<Commit>, S> {
-    let log = repo
-        .text(&[
-            "log",
-            &format!("-{max}"),
-            "-z",
-            "--format=%H%x00%s%x00%an%x00%aI%x00%T",
-            sha,
-        ])
-        .await?;
+pub async fn history(
+    repo: &Repo,
+    sha: &str,
+    max: u32,
+    skip: u32,
+    path: Option<&String>,
+) -> Result<Vec<Commit>, S> {
+    if skip > i32::MAX as u32 {
+        return Err(S::BAD_REQUEST);
+    }
+    let count = format!("--max-count={max}");
+    let offset = format!("--skip={skip}");
+    let mut args = vec![
+        "--literal-pathspecs",
+        "log",
+        &count,
+        &offset,
+        "-z",
+        "--format=%H%x00%s%x00%an%x00%aI%x00%T",
+        sha,
+        "--",
+    ];
+    if let Some(path) = path {
+        let path = path.trim_matches('/');
+        if !path.is_empty() {
+            check_path(path)?;
+            args.push(path);
+        }
+    }
+    let log = repo.text(&args).await?;
     let fields = log.split_terminator('\0').collect::<Vec<_>>();
     Ok(fields
         .as_chunks::<5>()
@@ -105,13 +125,18 @@ pub async fn history(repo: &Repo, sha: &str, max: usize) -> Result<Vec<Commit>, 
         .collect())
 }
 
-pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &str) -> Result<String, S> {
+fn check_path(path: &str) -> Result<(), S> {
     if path.len() > 1024
         || path.contains(['\\', '\0'])
         || path.split('/').any(|s| matches!(s, "" | "." | ".."))
     {
         return Err(S::BAD_REQUEST);
     }
+    Ok(())
+}
+
+pub async fn object(repo: &Repo, sha: &str, path: &str, kind: &str) -> Result<String, S> {
+    check_path(path)?;
     let rev = format!("{sha}:{path}");
     let id = repo
         .text(&["rev-parse", "--verify", "--end-of-options", &rev])
@@ -155,16 +180,18 @@ pub async fn tree(repo: &Repo, sha: &str, path: &str, recursive: bool) -> Result
     Ok(items)
 }
 
-fn summary(r: &Repo, git: &str) -> Value {
+fn summary(r: &Repo, app: &crate::Forge) -> Value {
     let mut repo = json!({
         "id":r.id, "name":r.name, "defaultBranch":"main",
-        "cloneUrl":format!("{git}{}",r.route)
+        "cloneUrl":format!("{}{}",app.git,r.route)
     });
     if let Some(project) = r.project {
         repo["provider"] = json!("azure");
         repo["project"] = json!(project);
         repo["organization"] = json!("acme");
-        repo["permissions"] = if project == "site" {
+        repo["permissions"] = if app.identity.is_some() {
+            json!([])
+        } else if project == "site" {
             json!(["Read", "Contribute"])
         } else {
             json!(["No access"])
@@ -172,7 +199,11 @@ fn summary(r: &Repo, git: &str) -> Value {
     } else {
         repo["provider"] = json!("github");
         repo["owner"] = json!("octo");
-        repo["permissions"] = json!(["Contents: read", "Contents: write"]);
+        repo["permissions"] = if app.app_key.is_some() {
+            json!([])
+        } else {
+            json!(["Contents: read", "Contents: write"])
+        };
     }
     repo
 }
@@ -187,7 +218,7 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
         .map_err(|_| S::SERVICE_UNAVAILABLE)?;
     let path = req.uri().path();
     if path == "/explorer/repos" {
-        let repos: Vec<_> = app.repos.iter().map(|r| summary(r, &app.git)).collect();
+        let repos: Vec<_> = app.repos.iter().map(|r| summary(r, &app)).collect();
         return json_response(json!({"repos":repos}));
     }
     let (id, op) = path

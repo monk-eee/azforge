@@ -63,11 +63,37 @@ enum Cli {
 
 fn cli() -> Cli {
     let command = Cli::command().mut_subcommand("serve", |serve| {
+        let known = serve
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .map(env_name)
+            .chain(["AZFORGE_LOCATION".to_owned()])
+            .collect::<Vec<_>>();
+        for (key, value) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if !key.to_ascii_uppercase().starts_with("AZFORGE_") {
+                continue;
+            }
+            let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
+                || key.starts_with("AZFORGE_GITHUB_APP_");
+            if !known.iter().any(|k| k == &key)
+                || (identity && value.to_string_lossy().trim().is_empty())
+            {
+                clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!(
+                        "unknown or blank environment setting: {}\n",
+                        key.escape_default()
+                    ),
+                )
+                .exit();
+            }
+        }
         serve.mut_args(|arg| {
             let Some(long) = arg.get_long() else {
                 return arg;
             };
-            let mut env = format!("AZFORGE_{}", long.replace('-', "_").to_ascii_uppercase());
+            let mut env = env_name(long);
             if long == "data-dir"
                 && std::env::var_os(&env).is_none_or(|v| v.is_empty())
                 && std::env::var_os("AZFORGE_LOCATION").is_some()
@@ -77,7 +103,7 @@ fn cli() -> Cli {
             // Clap would count an explicit false switch as present when
             // checking conflicts. Leave a disabled switch at its default.
             if std::env::var_os(&env).is_some_and(|v| {
-                v.is_empty()
+                v.to_string_lossy().trim().is_empty()
                     || (matches!(arg.get_action(), clap::ArgAction::SetTrue) && v == "false")
             }) {
                 return arg;
@@ -99,6 +125,10 @@ fn cli() -> Cli {
         )
         .exit(),
     }
+}
+
+fn env_name(long: &str) -> String {
+    format!("AZFORGE_{}", long.replace('-', "_").to_ascii_uppercase())
 }
 
 struct Forge {
@@ -224,14 +254,6 @@ async fn main() -> io::Result<()> {
         .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
         .ok_or_else(|| io::Error::other("missing data directory"))?;
     tokio::fs::create_dir_all(&root).await?;
-    let lock = std::fs::File::create_new(root.join(".azforge-lock")).or_else(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            std::fs::File::open(root.join(".azforge-lock"))
-        } else {
-            Err(e)
-        }
-    })?;
-    lock.try_lock()?;
     let repos = git::seed(&root).await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
@@ -273,7 +295,7 @@ async fn main() -> io::Result<()> {
         .fallback(browse::admin)
         .layer(axum::middleware::from_fn(transport::local_admin))
         .with_state(app.clone());
-    let service = Router::new().fallback(data).with_state(app);
+    let service = Router::new().fallback(data).with_state(app.clone());
     println!("{}", json!({"admin":admin,"git":git}));
     tokio::try_join!(
         shutdown_on_signal(stop.clone(), shutdown_on_stdin_eof),
@@ -284,5 +306,13 @@ async fn main() -> io::Result<()> {
         transport::serve(listener, service, stop.clone()),
         transport::serve(admin_listener, admin_router, stop.clone())
     )?;
+    // No new requests can start. Keep the data lock until detached pushes
+    // finish their 20-second Git deadline and any lock recovery.
+    tokio::time::timeout(Duration::from_secs(25), async {
+        for repo in &app.repos {
+            repo.drain_push().await;
+        }
+    })
+    .await?;
     Ok(())
 }
