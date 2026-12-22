@@ -1,0 +1,11 @@
+apiVersion: fstop.dev/v1
+kind: Component
+id: azforge
+description: Synthetic GitHub and Azure Repos REST and Git endpoints.
+runtime:
+  adapter: container
+  artifact: azforge-image
+  readiness: {output: azforge, caseSet: ready, case: ready}
+publicOutputs: [azforge]
+provides:
+  azforge: {contract: http-ready-v1, port: 10070, path: /readyz}
