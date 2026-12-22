@@ -237,7 +237,17 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
 static CPUS: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
 
-fn main() -> io::Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Azforge could not start: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
     std::sync::LazyLock::force(&CPUS);
     let cli = cli();
     // Create and destroy the disposable directory on the caller thread,
@@ -271,7 +281,11 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         ..
     } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
-        (Some(path), Some(issuer)) => Some(app_jwt::AppKey::load(&path, issuer).await?),
+        (Some(path), Some(issuer)) => Some(
+            app_jwt::AppKey::load(&path, issuer)
+                .await
+                .map_err(|e| io::Error::other(format!("GitHub App public key: {e}")))?,
+        ),
         (None, None) => None,
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
@@ -283,11 +297,23 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
             .map_err(io::Error::other)??;
     let catalog = catalog::Catalog::index(&definitions)?;
     azure.resolve(&catalog.directory)?;
-    let identity = azure.load(clock.clone()).await?;
-    tokio::fs::create_dir_all(&root).await?;
-    let repos = git::seed(&root, definitions, catalog).await?;
-    let listener = TcpListener::bind((bind, port)).await?;
-    let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
+    let identity = azure
+        .load(clock.clone())
+        .await
+        .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
+    let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(store_error)?;
+    let repos = git::seed(&root, definitions, catalog)
+        .await
+        .map_err(store_error)?;
+    let listener = TcpListener::bind((bind, port))
+        .await
+        .map_err(|e| io::Error::other(format!("cannot listen on {bind}:{port}: {e}")))?;
+    let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port))
+        .await
+        .map_err(|e| io::Error::other(format!("cannot listen on admin port {admin_port}: {e}")))?;
     let port = listener.local_addr()?.port();
     let git = format!(
         "http://{}:{port}",

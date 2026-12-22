@@ -2,7 +2,7 @@
 //! see the input object database. Never run Git inside the source.
 use crate::{
     git::{ProcessTree, git_command},
-    import::plain,
+    import::{at, plain},
 };
 use std::{
     fs, io,
@@ -12,20 +12,24 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn inspect(path: &Path) -> io::Result<fs::Metadata> {
-    let m = fs::symlink_metadata(path)?;
+    let m = fs::symlink_metadata(path).map_err(at(path))?;
     if !plain(&m) {
-        return Err(io::Error::other(
+        return Err(at(path)(io::Error::other(
             "bare input contains a link or special file",
-        ));
+        )));
     }
     Ok(m)
 }
 
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     if !inspect(from)?.is_file() {
-        return Err(io::Error::other("expected a regular ref file"));
+        return Err(at(from)(io::Error::other("expected a regular ref file")));
     }
-    io::copy(&mut fs::File::open(from)?, &mut fs::File::create_new(to)?)?;
+    io::copy(
+        &mut fs::File::open(from).map_err(at(from))?,
+        &mut fs::File::create_new(to).map_err(at(from))?,
+    )
+    .map_err(at(from))?;
     Ok(())
 }
 
@@ -40,18 +44,26 @@ pub fn branch(head: &str) -> io::Result<&str> {
 
 fn prepare(input: &Path, target: &Path) -> io::Result<(PathBuf, String)> {
     let objects = input.join("objects");
-    if !inspect(input)?.is_dir()
-        || !inspect(&objects)?.is_dir()
-        || !inspect(&input.join("refs"))?.is_dir()
-        || input.join(".git").try_exists()?
-        || input.join("commondir").try_exists()?
-        || input.join("index").try_exists()?
-    {
-        return Err(io::Error::other(
-            "expected a self-contained bare repository, not a working tree",
-        ));
+    for dir in [input, &objects, &input.join("refs")] {
+        if !inspect(dir)?.is_dir() {
+            return Err(at(dir)(io::Error::other(
+                "expected a bare repository directory",
+            )));
+        }
     }
-    if input.join("shallow").try_exists()? {
+    for name in [".git", "commondir", "index"] {
+        let path = input.join(name);
+        if path.try_exists().map_err(at(&path))? {
+            return Err(at(&path)(io::Error::other(
+                "expected a self-contained bare repository, not a working tree",
+            )));
+        }
+    }
+    if input
+        .join("shallow")
+        .try_exists()
+        .map_err(at(Path::new("shallow")))?
+    {
         return Err(io::Error::other(
             "shallow repository: supply the complete history",
         ));
@@ -59,8 +71,8 @@ fn prepare(input: &Path, target: &Path) -> io::Result<(PathBuf, String)> {
     // Git must not follow alternate object stores or fetch missing objects.
     let mut dirs = vec![objects.clone()];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
+        for entry in fs::read_dir(&dir).map_err(at(&dir))? {
+            let path = entry.map_err(at(&dir))?.path();
             let m = inspect(&path)?;
             if m.is_dir() {
                 dirs.push(path);
@@ -72,9 +84,9 @@ fn prepare(input: &Path, target: &Path) -> io::Result<(PathBuf, String)> {
                         || s.eq_ignore_ascii_case("http-alternates")
                 })
             {
-                return Err(io::Error::other(
+                return Err(at(&path)(io::Error::other(
                     "partial or shared object store: supply a complete bare repository",
-                ));
+                )));
             }
         }
     }
@@ -82,24 +94,24 @@ fn prepare(input: &Path, target: &Path) -> io::Result<(PathBuf, String)> {
     if !inspect(&head)?.is_file() {
         return Err(io::Error::other("missing source HEAD"));
     }
-    let head = fs::read_to_string(head)?;
-    let branch = branch(&head)?;
+    let text = fs::read_to_string(&head).map_err(at(&head))?;
+    let branch = branch(&text).map_err(at(&head))?;
     let packed = input.join("packed-refs");
-    if packed.try_exists()? {
+    if packed.try_exists().map_err(at(&packed))? {
         copy_file(&packed, &target.join("packed-refs"))?;
     }
     let mut refs = vec![PathBuf::from("refs")];
     while let Some(dir) = refs.pop() {
-        for entry in fs::read_dir(input.join(&dir))? {
-            let entry = entry?;
+        for entry in fs::read_dir(input.join(&dir)).map_err(at(&dir))? {
+            let entry = entry.map_err(at(&dir))?;
             let rel = dir.join(entry.file_name());
             let output = target.join(&rel);
             if inspect(&entry.path())?.is_dir() {
-                fs::create_dir_all(output)?;
+                fs::create_dir_all(output).map_err(at(&rel))?;
                 refs.push(rel);
             } else {
                 if rel.extension().is_some_and(|s| s == "lock") {
-                    return Err(io::Error::other("source refs are being updated"));
+                    return Err(at(&rel)(io::Error::other("source refs are being updated")));
                 }
                 copy_file(&entry.path(), &output)?;
             }
