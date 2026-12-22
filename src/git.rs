@@ -166,7 +166,7 @@ async fn open(
             .await?;
         }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
-        fs::rename(staging.path(), &dir).await?;
+        publish(staging.path(), &dir).await?;
         let _ = staging.keep();
         fs::remove_file(dir.join("azforge-pending")).await?;
     }
@@ -212,6 +212,44 @@ async fn open(
         background_stop: azuniverse_runtime::Shutdown::new(),
         history: Arc::default(),
     })
+}
+
+async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
+    fs::rename(staged, dir).await
+}
+
+#[cfg(all(windows, test))]
+#[tokio::test]
+#[allow(clippy::unwrap_used, reason = "test fixture")]
+async fn publish_waits_for_a_brief_handle_but_not_a_permanent_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    let root = tempfile::tempdir_in(".").unwrap();
+    let staged = root.path().join("staging");
+    let path = staged.join("HEAD");
+    let target = root.path().join("published");
+    fs::create_dir(&staged).await.unwrap();
+    fs::write(&path, b"fixture").await.unwrap();
+    let handle = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let (result, ()) = tokio::join!(publish(&staged, &target), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(handle);
+    });
+    result.unwrap();
+    let _held = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(target.join("HEAD"))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), publish(&target, &staged))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
 }
 
 async fn recover(dir: &Path, startup: bool) -> io::Result<()> {
