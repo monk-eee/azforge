@@ -1,9 +1,5 @@
 use crate::pages;
-use crate::{
-    Reply, Shared,
-    api::{Params, json_response},
-    git::Repo,
-};
+use crate::{Reply, Shared, api::Params, git::Repo};
 use axum::{
     extract::{Query, Request, State},
     http::{Method, StatusCode as S},
@@ -177,7 +173,7 @@ fn summary(r: &Repo, app: &crate::Forge) -> Value {
         "id":r.id, "name":r.name, "defaultBranch":"main",
         "cloneUrl":format!("{}{}",app.git,r.route)
     });
-    if let Some(project) = r.project {
+    if let Some(project) = r.project.as_deref() {
         repo["provider"] = json!("azure");
         repo["project"] = json!(project);
         repo["organization"] = json!("acme");
@@ -205,16 +201,29 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
         return Err(S::METHOD_NOT_ALLOWED);
     }
     let path = req.uri().path();
+    let Query(params) = Query::<Params>::try_from_uri(req.uri()).map_err(|_| S::BAD_REQUEST)?;
     if path == "/explorer/repos" {
-        let repos: Vec<_> = app.repos.iter().map(|r| summary(r, &app)).collect();
-        return json_response(json!({"repos":repos}));
+        let snapshot = &app.repos.snapshot;
+        let start = pages::cursor(&params, "cursor", snapshot)?;
+        let rows = app.repos.rows();
+        let end = start.saturating_add(100).min(rows.len());
+        let repos: Vec<_> = rows
+            .get(start..end)
+            .ok_or(S::BAD_REQUEST)?
+            .iter()
+            .map(|r| summary(r, &app))
+            .collect();
+        return pages::explorer(
+            json!({"repos":repos}),
+            snapshot,
+            (end < rows.len()).then_some(end),
+        );
     }
     let (id, op) = path
         .strip_prefix("/explorer/repos/")
         .and_then(|s| s.split_once('/'))
         .ok_or(S::NOT_FOUND)?;
-    let repo = app.repos.iter().find(|r| r.id == id).ok_or(S::NOT_FOUND)?;
-    let Query(params) = Query::<Params>::try_from_uri(req.uri()).map_err(|_| S::BAD_REQUEST)?;
+    let repo = app.repos.by_id(id).ok_or(S::NOT_FOUND)?;
     if op == "refs" {
         let (page, end) = pages::ref_page(repo, "", &params, "cursor", 100).await?;
         let (mut branches, mut tags) = (Vec::new(), Vec::new());

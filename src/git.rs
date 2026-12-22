@@ -24,11 +24,7 @@ use tokio::{
 
 #[derive(Clone)]
 pub struct Repo {
-    pub id: &'static str,
-    pub route: &'static str,
-    pub name: &'static str,
-    pub number: u32,
-    pub project: Option<&'static str>,
+    definition: crate::catalog::Definition,
     dir: PathBuf,
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     pub(crate) ref_files: Arc<RwLock<()>>,
@@ -39,6 +35,13 @@ pub struct Repo {
     abandoned: Arc<std::sync::atomic::AtomicBool>,
     background_stop: azuniverse_runtime::Shutdown,
     pub(crate) history: Arc<crate::browse::History>,
+}
+
+impl std::ops::Deref for Repo {
+    type Target = crate::catalog::Definition;
+    fn deref(&self) -> &Self::Target {
+        &self.definition
+    }
 }
 
 const IMPORT: &[u8] = b"commit refs/heads/main
@@ -83,81 +86,80 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub async fn seed(root: &Path) -> io::Result<Vec<Repo>> {
+pub async fn seed(root: &Path) -> io::Result<crate::catalog::Catalog> {
+    use futures_util::{StreamExt, TryStreamExt};
+    let definitions = crate::catalog::samples();
+    let catalog = crate::catalog::Catalog::index(&definitions)?;
     let path = root.to_owned();
     let store_lock = Arc::new(
         exec::spawn_blocking(move || lock_store(&path))
             .await
             .map_err(io::Error::other)??,
     );
-    let mut repos = Vec::new();
-    for (id, route, name, number, project) in [
-        ("gh-docs", "/octo/docs.git", "docs", 101, None),
-        ("gh-other", "/octo/other.git", "other", 102, None),
-        ("az-site", "/acme/site/_git/docs", "docs", 201, Some("site")),
-        (
-            "az-private",
-            "/acme/private/_git/docs",
-            "docs",
-            202,
-            Some("private"),
-        ),
-    ] {
-        let dir = root.join(id);
-        if !fs::try_exists(&dir).await? {
-            let root = root.to_owned();
-            let staging = exec::spawn_blocking(move || {
-                tempfile::Builder::new().prefix(".seed-").tempdir_in(root)
-            })
-            .await
-            .map_err(io::Error::other)??;
-            run(
-                staging.path(),
-                &["init", "--bare", "--initial-branch=main", "--template="],
-                &[],
-            )
-            .await?;
-            run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
-            fs::write(staging.path().join("azforge-fixture"), id).await?;
-            fs::rename(staging.path(), &dir).await?;
-            let _ = staging.keep();
-        }
-        let marker = dir.join("azforge-fixture");
-        if !fs::symlink_metadata(&dir).await?.is_dir()
-            || !fs::symlink_metadata(&marker).await?.is_file()
-            || fs::metadata(&marker).await?.len() != id.len() as u64
-            || fs::read(&marker).await? != id.as_bytes()
-        {
-            return Err(io::Error::other("not an Azforge fixture"));
-        }
-        recover(&dir, true).await?;
-        run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
-        let path = dir.clone();
-        let objects = exec::spawn_blocking(move || {
-            gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let rows = futures_util::stream::iter(definitions)
+        .map(|definition| open(root, definition, store_lock.clone()))
+        .buffered(workers)
+        .try_collect()
+        .await?;
+    Ok(catalog.attach(rows))
+}
+
+async fn open(
+    root: &Path,
+    definition: crate::catalog::Definition,
+    store_lock: Arc<std::fs::File>,
+) -> io::Result<Repo> {
+    let id = &definition.id;
+    let dir = root.join(id);
+    if !fs::try_exists(&dir).await? {
+        let root = root.to_owned();
+        let staging = exec::spawn_blocking(move || {
+            tempfile::Builder::new().prefix(".seed-").tempdir_in(root)
         })
         .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?;
-        repos.push(Repo {
-            id,
-            route,
-            name,
-            number,
-            project,
-            dir,
-            objects: Arc::new(objects),
-            ref_files: Arc::default(),
-            store_lock: store_lock.clone(),
-            push: Arc::default(),
-            transfers: Arc::default(),
-            uploads: Arc::default(),
-            abandoned: Arc::default(),
-            background_stop: azuniverse_runtime::Shutdown::new(),
-            history: Arc::default(),
-        });
+        .map_err(io::Error::other)??;
+        run(
+            staging.path(),
+            &["init", "--bare", "--initial-branch=main", "--template="],
+            &[],
+        )
+        .await?;
+        run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
+        fs::write(staging.path().join("azforge-fixture"), id).await?;
+        fs::rename(staging.path(), &dir).await?;
+        let _ = staging.keep();
     }
-    Ok(repos)
+    let marker = dir.join("azforge-fixture");
+    if !fs::symlink_metadata(&dir).await?.is_dir()
+        || !fs::symlink_metadata(&marker).await?.is_file()
+        || fs::metadata(&marker).await?.len() != id.len() as u64
+        || fs::read(&marker).await? != id.as_bytes()
+    {
+        return Err(io::Error::other("not an Azforge fixture"));
+    }
+    recover(&dir, true).await?;
+    run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    let path = dir.clone();
+    let objects = exec::spawn_blocking(move || {
+        gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+    })
+    .await
+    .map_err(io::Error::other)?
+    .map_err(io::Error::other)?;
+    Ok(Repo {
+        definition,
+        dir,
+        objects: Arc::new(objects),
+        ref_files: Arc::default(),
+        store_lock,
+        push: Arc::default(),
+        transfers: Arc::default(),
+        uploads: Arc::default(),
+        abandoned: Arc::default(),
+        background_stop: azuniverse_runtime::Shutdown::new(),
+        history: Arc::default(),
+    })
 }
 
 async fn recover(dir: &Path, startup: bool) -> io::Result<()> {

@@ -36,41 +36,34 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     let token = auth::credential(&parts.headers, installation_route)?;
     let Query(q) = Query::<Params>::try_from_uri(&parts.uri).map_err(|_| S::BAD_REQUEST)?;
     let method = parts.method;
-    for repo in &app.repos {
-        let tail = path.strip_prefix(repo.route).or_else(|| {
-            repo.route
-                .strip_suffix(".git")
-                .and_then(|short| path.strip_prefix(short))
-        });
-        if let Some(tail) = tail {
-            let advertise = tail == "/info/refs" && method == Method::GET;
-            let service = if advertise {
-                q.get("service").ok_or(S::BAD_REQUEST)?.as_str()
-            } else if method == Method::POST {
-                tail.strip_prefix('/').ok_or(S::NOT_FOUND)?
-            } else {
-                return Err(S::NOT_FOUND);
-            };
-            let write = match service {
-                "git-receive-pack" => true,
-                "git-upload-pack" => false,
-                _ => return Err(S::NOT_FOUND),
-            };
-            auth::authorize(app, repo, &token, write).await?;
-            let input = transport::git_body(
-                &parts.headers,
-                body,
-                publication.ok_or(S::INTERNAL_SERVER_ERROR)?,
-            )?;
-            let v2 = !write
-                && parts
-                    .headers
-                    .get("git-protocol")
-                    .is_some_and(|v| v == "version=2");
-            return repo
-                .rpc(write, advertise, v2, input, app.clone(), token)
-                .await;
-        }
+    if let Some((repo, tail)) = crate::catalog::git_request(&app.repos, path)? {
+        let advertise = tail == "/info/refs" && method == Method::GET;
+        let service = if advertise {
+            q.get("service").ok_or(S::BAD_REQUEST)?.as_str()
+        } else if method == Method::POST {
+            tail.strip_prefix('/').ok_or(S::NOT_FOUND)?
+        } else {
+            return Err(S::NOT_FOUND);
+        };
+        let write = match service {
+            "git-receive-pack" => true,
+            "git-upload-pack" => false,
+            _ => return Err(S::NOT_FOUND),
+        };
+        auth::authorize(app, repo, &token, write).await?;
+        let input = transport::git_body(
+            &parts.headers,
+            body,
+            publication.ok_or(S::INTERNAL_SERVER_ERROR)?,
+        )?;
+        let v2 = !write
+            && parts
+                .headers
+                .get("git-protocol")
+                .is_some_and(|v| v == "version=2");
+        return repo
+            .rpc(write, advertise, v2, input, app.clone(), token)
+            .await;
     }
     if method == Method::DELETE && path == "/installation/token" {
         if app.tokens.lock().await.remove(&token).is_none() {
@@ -108,8 +101,8 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
         let (name, op) = rest.split_once('/').unwrap_or((rest, ""));
         let repo = app
             .repos
-            .iter()
-            .find(|r| r.project.is_none() && r.name == name)
+            .route(&format!("/octo/{name}"))
+            .filter(|r| r.name == name)
             .ok_or(S::NOT_FOUND)?;
         if op == "installation" {
             crate::app_jwt::authorize(app, &parts.headers, &token)?;

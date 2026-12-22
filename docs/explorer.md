@@ -32,7 +32,7 @@ are display-only synthetic summaries, not grants. Render all repository
 content as text. Use non-2xx responses for invalid, missing, oversized or
 unsupported content. No upstream requests or provider administration.
 
-For refs, commits, trees, files and diffs, pass `nextCursor` back as
+For repositories, refs, commits, trees, files and diffs, pass `nextCursor` back as
 `cursor` with the same URL and query parameters. Stop when `nextCursor`
 is absent. Keep the original commit SHA to stay on the same snapshot
 even if a branch moves. If refs change between pages, the next request

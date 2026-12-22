@@ -63,9 +63,10 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
     let access = identity::access(app, token).await?;
     let visible: Vec<_> = app
         .repos
+        .rows()
         .iter()
         .filter(|repo| {
-            repo.project.is_some_and(|name| {
+            repo.project.as_deref().is_some_and(|name| {
                 access.allows(name, false)
                     && scope.is_none_or(|s| s == name || project(repo)["id"] == s)
             })
