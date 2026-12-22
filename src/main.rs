@@ -273,6 +273,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<()> {
     std::sync::LazyLock::force(&CPUS);
+    std::sync::LazyLock::force(&git::STARTERS);
     let cli = cli();
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.

@@ -353,25 +353,55 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     Ok(())
 }
 
+type Start = Box<dyn FnOnce() + Send>;
+
+// Threads that only start processes, so Git never queues behind slow
+// repository reads on the runtime's blocking threads. Create them before the
+// runtime: its async workers are pinned to one core each, and on Linux both
+// threads and child processes keep the pin of the thread that starts them.
+pub(crate) static STARTERS: std::sync::LazyLock<std::sync::mpsc::Sender<Start>> =
+    std::sync::LazyLock::new(|| {
+        let (jobs, queue) = std::sync::mpsc::channel::<Start>();
+        let queue = Arc::new(std::sync::Mutex::new(queue));
+        for _ in 0..*crate::CPUS {
+            let queue = queue.clone();
+            let started = std::thread::Builder::new()
+                .name("azforge-git".into())
+                .spawn(move || {
+                    loop {
+                        let job = queue.lock().map(|queue| queue.recv());
+                        let Ok(Ok(job)) = job else { return };
+                        job();
+                    }
+                });
+            if let Err(e) = started {
+                eprintln!("could not create a thread to start Git: {e}");
+            }
+        }
+        jobs
+    });
+
 pub(crate) struct ProcessTree(pub(crate) Box<dyn ChildWrapper>);
 
 impl ProcessTree {
-    // Async workers are pinned to one core each, and on Linux a child keeps
-    // its parent's pin: Git started there would run all its threads on that
-    // core. The runtime unpins every blocking thread as it starts, even one
-    // created by a pinned worker, and starting a process blocks anyway.
     pub(crate) async fn spawn(cmd: Command) -> io::Result<Self> {
-        exec::spawn_blocking(move || {
+        let runtime = tokio::runtime::Handle::current();
+        let (reply, started) = tokio::sync::oneshot::channel();
+        let start = Box::new(move || {
+            let _runtime = runtime.enter();
             let mut command = CommandWrap::from(cmd);
             command.wrap(KillOnDrop);
             #[cfg(windows)]
             command.wrap(process_wrap::tokio::JobObject);
             #[cfg(unix)]
             command.wrap(process_wrap::tokio::ProcessGroup::leader());
-            command.spawn().map(Self)
-        })
-        .await
-        .map_err(io::Error::other)?
+            // If the caller has gone, dropping the tree here stops Git.
+            let _ = reply.send(command.spawn().map(Self));
+        });
+        STARTERS
+            .send(start)
+            .map_err(|_| io::Error::other("no thread is left to start Git"))?;
+        started.await.map_err(io::Error::other)?
     }
 }
 
@@ -875,6 +905,7 @@ mod tests {
             let list = status.lines().find(|l| l.starts_with("Cpus_allowed_list:"));
             list.unwrap().to_owned()
         };
+        std::sync::LazyLock::force(&STARTERS);
         let before = cores(&std::fs::read_to_string("/proc/thread-self/status").unwrap());
         let child = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
             let mut cmd = Command::new("cat");
@@ -888,6 +919,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cores(&child), before);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "A failed start must fail this test")]
+    fn git_starts_while_the_blocking_threads_are_busy() {
+        use azuniverse_runtime::{BootOptions, boot};
+        std::sync::LazyLock::force(&STARTERS);
+        let started = boot::block_on_with(&BootOptions::new("forge-test"), |_| async {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let read = exec::spawn_blocking(move || wait.recv());
+            let mut cmd = Command::new("git");
+            cmd.arg("--version").stdout(Stdio::null());
+            let started = timeout(Duration::from_secs(10), ProcessTree::spawn(cmd)).await;
+            drop(release);
+            let _ = read.await;
+            started.map(|tree| tree.is_ok())
+        })
+        .unwrap();
+        assert!(matches!(started, Ok(true)));
     }
 
     #[tokio::test]
