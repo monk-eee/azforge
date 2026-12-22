@@ -1,4 +1,13 @@
-"""CPU, memory and process accounting for a server and all its Git children."""
+"""CPU, memory and process accounting for a server and all its Git children.
+
+Two memory figures, each summed over the server and every descendant:
+
+private  Heap and stacks. Cannot be shared or dropped, so this is what grows
+         when a server buffers data. On Windows this is committed memory.
+total    Private memory plus program code and repository files mapped by Git,
+         with shared pages divided between the processes sharing them (PSS).
+         The kernel can drop mapped file pages under pressure. Linux only.
+"""
 
 import ctypes
 import os
@@ -62,6 +71,9 @@ if WINDOWS:
             return dict(cpu=(usage.user + usage.system) / 1e7, active=usage.active, total=usage.total,
                         memory=self._query(28, Memory()).job)
 
+        def footprint(self):
+            return None
+
         def close(self):
             kernel.CloseHandle(self.job)
 
@@ -89,7 +101,7 @@ else:
     TICK = os.sysconf("SC_CLK_TCK")
 
     class Tree:
-        """Walks /proc. Exited children count once their parent has waited."""
+        """Follows child links in /proc. Exited children count once their parent has waited."""
 
         def __init__(self):
             self.roots = []
@@ -99,31 +111,45 @@ else:
             self.roots.append(process.pid)
             return process
 
-        def snapshot(self):
-            children, stats = {}, {}
-            for entry in os.scandir("/proc"):
-                if entry.name.isdigit():
-                    try:
-                        fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
-                    except OSError:
-                        continue
-                    stats[int(entry.name)] = sum(map(int, fields[11:15])) / TICK
-                    children.setdefault(int(fields[1]), []).append(int(entry.name))
-            pending, cpu, memory, active = list(self.roots), 0, 0, 0
+        def _walk(self):
+            # Listing every process first would miss Git children that live a few
+            # milliseconds, so go straight from each parent to its children.
+            pending = []
+            for pid in list(self.roots):
+                if os.path.exists(f"/proc/{pid}"):
+                    pending.append(pid)
+                else:
+                    self.roots.remove(pid)
             while pending:
                 pid = pending.pop()
-                if pid not in stats:
-                    continue
-                pending += children.get(pid, [])
-                active += 1
-                cpu += stats[pid]
                 try:
-                    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-                        if line.startswith(("RssAnon:", "RssShmem:")):
-                            memory += int(line.split()[1]) * 1024
+                    with open(f"/proc/{pid}/stat") as file:
+                        fields = file.read().rsplit(")", 1)[1].split()
+                    for thread in os.listdir(f"/proc/{pid}/task"):
+                        with open(f"/proc/{pid}/task/{thread}/children") as file:
+                            pending += map(int, file.read().split())
                 except OSError:
-                    pass
+                    continue
+                yield pid, fields
+
+        @staticmethod
+        def _kib(path, names):
+            try:
+                with open(path) as file:
+                    return sum(int(line.split()[1]) for line in file if line.startswith(names))
+            except OSError:
+                return 0
+
+        def snapshot(self):
+            cpu, memory, active = 0, 0, 0
+            for pid, fields in self._walk():
+                active += fields[0] != "Z"
+                cpu += sum(map(int, fields[11:15])) / TICK
+                memory += self._kib(f"/proc/{pid}/status", ("RssAnon:", "RssShmem:")) * 1024
             return dict(cpu=cpu, active=active, total=0, memory=memory)
+
+        def footprint(self):
+            return sum(self._kib(f"/proc/{pid}/smaps_rollup", "Pss:") for pid, _ in self._walk()) * 1024
 
         def close(self):
             pass
@@ -136,6 +162,10 @@ else:
         return 0
 
 
+def mib(size):
+    return None if size is None else round(size / 1048576, 1)
+
+
 class Meter:
     """Measures a server tree, and what else the machine was doing."""
 
@@ -144,6 +174,7 @@ class Meter:
         self.result = {}
 
     def _watch(self):
+        resume = 0
         while not self.stop.wait(0.05):
             now = self.server.snapshot()
             self.memory = max(self.memory, now["memory"])
@@ -151,12 +182,17 @@ class Meter:
             self.cpu_seen = max(self.cpu_seen, now["cpu"])
             if self.clients:
                 self.client_seen = max(self.client_seen, self.clients.snapshot()["cpu"])
+            # Reading mapped memory is slow for big repositories: spend at most 5% on it.
+            begin = monotonic()
+            if self.total is not None and begin > resume:
+                self.total = max(self.total, self.server.footprint())
+                resume = monotonic() + max(0.1, 20 * (monotonic() - begin))
 
     def __enter__(self):
         self.before = self.server.snapshot()
         self.client_before = self.client_seen = self.clients.snapshot()["cpu"] if self.clients else 0
         self.memory, self.active = self.before["memory"], self.before["active"]
-        self.cpu_seen = self.before["cpu"]
+        self.cpu_seen, self.total = self.before["cpu"], self.server.footprint()
         self.own, self.scan, self.busy, self.started = os.times(), scanning(), machine_busy(), monotonic()
         self.stop = Event()
         self.thread = Thread(target=self._watch, daemon=True)
@@ -175,6 +211,6 @@ class Meter:
         known = cpu + clients - self.client_before + sum(own[:4]) - sum(self.own[:4]) + scan
         self.result.update(
             wall=round(wall, 4), server_cpu=round(cpu, 3), server_cores=round(cpu / wall, 2),
-            peak_mib=round(self.memory / 1048576, 1), idle_mib=round(after["memory"] / 1048576, 1),
+            private_mib=mib(self.memory), total_mib=mib(self.total),
             peak_processes=self.active, started_processes=after["total"] - self.before["total"],
             system_cores=round(scan / wall, 1), other_cores=round(max(0, busy - known) / wall, 1))

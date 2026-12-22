@@ -6,9 +6,10 @@
     uv run scripts/bench/bench.py run --server target/release/azforge --work DIR
     uv run scripts/bench/bench.py report --work DIR
 
-Each test runs back to back on both servers, swapping the order each time. The
-ratio of each pair is what to trust on a busy machine. Every sample goes to
-DIR/results.jsonl with the CPU other programs were using at the time.
+Add --old PATH to compare with an earlier build too. Each test runs back to back
+on every server, changing the order each time, so trust the ratio within a round
+over absolute times. Every sample goes to DIR/results.jsonl with the CPU other
+programs were using at the time.
 """
 
 import argparse
@@ -31,20 +32,23 @@ sys.dont_write_bytecode = True
 
 from common import client_env, drop_cache, git, link_tree, remove
 import datagen
-from metrics import Meter, Tree, machine_busy
+from load import Connection, get
+from metrics import Meter, Tree, mib
+import summary
+import syscalls
 
 HERE = Path(__file__).parent
 CLIENT_TIMEOUT = 1800
 FULL = ["startup", "clone", "cold-clone", "shallow", "fetch", "push-small", "push-all", "pack",
-        "parallel-clone", "parallel-pack", "clone-while-pushing", "slow-client", "rest"]
+        "parallel-clone", "parallel-pack", "clone-while-pushing", "slow-client", "history", "rest"]
 PLANS = {
     "small": dict(reps=7, scenarios=["startup", "clone", "shallow", "fetch", "push-small", "push-all",
-                                     "parallel-clone", "rest"], parallel=[1, 4, 16, 32]),
+                                     "parallel-clone", "history", "rest"], parallel=[1, 4, 16, 32]),
     "medium": dict(reps=5, scenarios=FULL, parallel=[1, 4, 16, 32]),
     "large": dict(reps=3, scenarios=["startup", "clone", "cold-clone", "shallow", "fetch", "push-small",
-                                     "push-all", "pack", "parallel-pack", "rest"], parallel=[1, 4, 16]),
+                                     "push-all", "pack", "parallel-pack", "history", "rest"], parallel=[1, 4, 16]),
     "many-refs": dict(reps=5, scenarios=["startup", "clone", "shallow", "fetch", "push-small", "push-all",
-                                         "rest"], parallel=[]),
+                                         "history", "rest"], parallel=[]),
 }
 
 
@@ -69,10 +73,10 @@ class Target:
         if self.kind == "plain":
             args = [sys.executable, str(HERE / "baseline.py"), "--root", str(self.root)]
         else:
-            args = self.bench.command(self.root)
+            args = self.bench.command(self.kind, self.root)
         self.log = open(self.bench.work / f"{self.kind}.log", "ab")
         begin = monotonic()
-        self.process = self.tree.spawn(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
+        self.process = self.tree.spawn([*self.bench.wrap, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
                                        env=client_env())
         line = self.process.stdout.readline()
         if not line:
@@ -80,12 +84,9 @@ class Target:
         self.url = json.loads(line)["git"]
         self.port = int(self.url.rsplit(":", 1)[1])
         self.token = None
-        if self.kind == "azforge":
+        if self.kind != "plain":
             urlopen(f"{self.url}/readyz", timeout=30).read()
             self.startup = monotonic() - begin
-            if self.bench.image:
-                # Account for the container, not for the client that started it.
-                self.tree.roots = [int(self.bench.engine("inspect", "-f", "{{.State.Pid}}", self.bench.container))]
             request = Request(f"{self.url}/app/installations/42/access_tokens", method="POST",
                               data=b'{"permissions":{"contents":"write"}}',
                               headers={"Authorization": "Bearer azforge-app"})
@@ -100,8 +101,6 @@ class Target:
             self.process.wait(10)
         except subprocess.TimeoutExpired:
             self.process.kill()
-            if self.bench.image and self.kind == "azforge":
-                self.bench.engine("kill", self.bench.container)
         self.tree.close()
         self.process.wait()
         self.process.stdout.close()
@@ -195,8 +194,9 @@ class SlowClient:
 class Bench:
     def __init__(self, args):
         self.args, self.work = args, args.work.resolve()
-        self.server, self.server_args, self.image = args.server, args.server_arg, args.image
-        self.containers, self.container = 0, None
+        self.builds = {"old": args.old, "new": args.server} if args.old else {"new": args.server}
+        self.systems = ("plain", *self.builds)
+        self.wrap = []
         self.scratch = self.work / "run" / "clients"
         remove(self.work / "run")
         self.scratch.mkdir(parents=True)
@@ -205,28 +205,19 @@ class Bench:
         self.done, self.failed = Counter(), Counter()
         for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
             row = json.loads(line)
-            if row["label"] == args.label:
+            if row["place"] == args.place:
                 self.tally(row)
         self.results = open(log, "a", encoding="utf-8")
         self.template = self.work / "run" / "template"
         self.template.mkdir()
         # Let Azforge lay out its own data directory; plain Git serves the same one.
-        subprocess.run(self.command(self.template), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        subprocess.run(self.command("new", self.template), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        check=True, env=client_env())
         self.counter = 0
 
-    def command(self, root):
-        serve = ["serve", "--port", "0", "--admin-port", "0", "--shutdown-on-stdin-eof", *self.server_args]
-        if not self.image:
-            return [str(self.server.resolve()), *serve, "--data-dir", str(root)]
-        self.containers += 1
-        self.container = f"azforge-proof-perf-{os.getpid()}-{self.containers}"
-        return [self.args.engine, "run", "--rm", "-i", "--name", self.container, "--network", "host",
-                "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{root}:/data", self.image, *serve,
-                "--data-dir", "/data"]
-
-    def engine(self, *args):
-        return subprocess.check_output([self.args.engine, *args], env=client_env(), text=True)
+    def command(self, kind, root):
+        return [str(self.builds[kind].resolve()), "serve", "--port", "0", "--admin-port", "0",
+                "--shutdown-on-stdin-eof", *self.args.server_arg, "--data-dir", str(root)]
 
     def tally(self, row):
         key = (row["dataset"], row["scenario"], row["system"], row.get("n"))
@@ -234,12 +225,14 @@ class Bench:
         self.failed[key] += not row["ok"]
 
     def record(self, scenario, system, **fields):
-        row = dict(label=self.args.label, dataset=self.info["name"], scenario=scenario, system=system,
+        row = dict(place=self.args.place, dataset=self.info["name"], scenario=scenario, system=system,
                    cpus=os.cpu_count(), **fields)
+        if system == "old":
+            row["name"] = self.args.old_name
         self.tally(row)
         self.results.write(json.dumps(row) + "\n")
         self.results.flush()
-        brief = {key: row[key] for key in ("n", "seconds", "median", "p50_ms", "rps", "server_cores", "peak_mib",
+        brief = {key: row[key] for key in ("n", "seconds", "median", "p50_ms", "rps", "server_cores", "private_mib", "total_mib",
                                            "other_cores", "error") if row.get(key) is not None}
         print(f"{self.info['name']:9} {scenario:20} {system:8} {brief}", flush=True)
 
@@ -285,11 +278,13 @@ class Bench:
         finally:
             clients.close()
 
-    def turns(self, scenario, reps, operation, systems=("plain", "azforge"), n=None):
-        """Alternate between systems; stop trying one that keeps refusing."""
+    def turns(self, scenario, reps, operation, systems=None, n=None):
+        """Rotate through the systems; stop trying one that keeps refusing."""
+        systems = systems or self.systems
         keys = {system: (self.info["name"], scenario, system, n) for system in systems}
         for pair in range(min(self.done[key] for key in keys.values()), reps):
-            for system in systems if pair % 2 == 0 else systems[::-1]:
+            start = pair % len(systems)
+            for system in systems[start:] + systems[:start]:
                 if self.done[keys[system]] > pair or self.failed[keys[system]] >= 2:
                     continue
                 if self.deadline and monotonic() > self.deadline:
@@ -328,15 +323,16 @@ class Bench:
         def operation(system):
             target = Target(self, system, self.home)
             sleep(1)
-            memory = target.tree.snapshot()
+            memory, target_total = target.tree.snapshot(), target.tree.footprint()
             target.close()
-            return dict(ok=True, seconds=target.startup, idle_mib=round(memory["memory"] / 1048576, 1))
+            return dict(ok=True, seconds=target.startup, private_mib=mib(memory["memory"]),
+                        total_mib=mib(target_total))
         self.turns("startup", reps, operation)
 
     def push_client(self, _target):
         """Commit a small change on top of main in an up-to-date client."""
         path = self.push_repo
-        branch = f"bench-{self.args.label}-{self.counter}"
+        branch = f"bench-{self.counter}"
         self.counter += 1
         stream = [f"commit refs/heads/{branch}\ncommitter Fixture <fixture@example.invalid> {1_700_000_000 + self.counter}"
                   f" +0000\ndata 13\nSmall change\n\nfrom {self.info['main']}\n"]
@@ -410,41 +406,102 @@ class Bench:
             extra.update(slow_client_dropped=client.dropped, slow_client_kib=client.read // 1024)
             client.close()
 
+    def history(self, reps):
+        """Latest commit for a file when the server cannot have the answer ready."""
+        path = self.info["midway"]
+
+        def ask(target, ref):
+            connection = Connection(("127.0.0.1", target.port))
+            begin = monotonic()
+            status, _ = connection.fetch(get(target.port, f"/repos/octo/docs/commits?sha={ref}&path={path}&per_page=1",
+                                             target.token))
+            seconds = monotonic() - begin
+            connection.close()
+            return dict(ok=status == 200, seconds=seconds, error=None if status == 200 else f"HTTP {status}")
+
+        def command(target, ref):
+            begin = monotonic()
+            git(["log", "-1", "--format=%H", ref, "--", path], cwd=target.root / "gh-docs")
+            return dict(ok=True, seconds=monotonic() - begin)
+
+        def first(system):
+            # A new copy each time, because the server may save an index in the repository.
+            target = Target(self, system, self.home)
+            try:
+                return (command if system == "plain" else ask)(target, "main")
+            finally:
+                target.close()
+
+        def after_push(system):
+            target = self.targets[system]
+            clients = Tree()
+            try:
+                branch = self.push_client(target)
+                pushed = self.push_small(clients, target, branch)
+            finally:
+                clients.close()
+            return (command if system == "plain" else ask)(target, branch) if pushed["ok"] else pushed
+        self.turns("history-first", reps, first)
+        self.turns("history-after-push", reps, after_push)
+
     def rest(self, reps, seconds=5):
+        """Time reads through the API, and the Git command that fetches the same data."""
         info = self.info
         base = "/repos/octo/docs"
-        paths = {"file": f"{base}/contents/{info['file']}", "directory": f"{base}/contents/{info['directory']}",
-                 "commit-recent": f"{base}/commits?path={info['file']}&per_page=1",
-                 "commit-old": f"{base}/commits?path={info['midway']}&per_page=1",
-                 "branches": f"{base}/branches", "harness-limit": "/readyz"}
-        commands = {"file": ["cat-file", "blob", f"main:{info['file']}"],
-                    "directory": ["ls-tree", f"main:{info['directory']}"],
-                    "commit-recent": ["log", "-1", "--format=%H", "main", "--", info["file"]],
-                    "commit-old": ["log", "-1", "--format=%H", "main", "--", info["midway"]],
-                    "branches": ["for-each-ref", "refs/heads"]}
-        reps = min(reps, 3)
-        for name, path in paths.items():
+        log = ["log", "-1", "--format=%H%n%s%n%an%n%aI%n%T", "main", "--"]
+        files = git(["ls-tree", "-r", "--name-only", "main", "src/"], cwd=self.home / "repo.git").splitlines()
+        files = files[::max(1, len(files) // 500)][:500]
+
+        def file(paths):
+            return [(f"contents/{path}", ["cat-file", "blob", f"main:{path}"]) for path in paths]
+
+        def commit(paths):
+            return [(f"commits?path={path}&per_page=1", [*log, path]) for path in paths]
+        # Asking for one file repeatedly favours a server that caches answers, so also ask for many.
+        reads = {
+            "file": file([info["file"]]), "file-varied": file(files),
+            "directory": [(f"contents/{info['directory']}", ["ls-tree", f"main:{info['directory']}"])],
+            "commit-recent": commit([info["file"]]), "commit-old": commit([info["midway"]]),
+            "commit-varied": commit(files), "branches": [("branches", ["for-each-ref", "refs/heads"])],
+        }
+        for name, requests in reads.items():
+            paths = [f"{base}/{path}" for path, _ in requests]
+            commands_used = [command for _, command in requests]
             for n in (1, 16, 64):
                 def operation(system):
-                    target = self.targets["azforge" if system == "azforge" else "plain"]
-                    with self.meter(target) as (clients, usage):
-                        if system == "azforge":
-                            samples = self.load(clients, target, path, n, seconds)
-                        else:
-                            samples = self.command_load(clients, target, commands[name], n, seconds)
-                    return {**usage, **summarise(samples, n, seconds)}
-                systems = ("azforge",) if name == "harness-limit" else ("git", "azforge")
-                self.turns(f"rest-{name}", reps, operation, systems, n)
+                    if system in self.builds:
+                        target = self.targets[system]
+                        with self.meter(target) as (clients, usage):
+                            samples = self.load(clients, target, paths, n, seconds)
+                        return {**usage, **summarise(samples, n, seconds)}
+                    # Here the Git commands are what is being measured, so meter those.
+                    commands = Tree()
+                    try:
+                        with Meter(commands) as meter:
+                            run = self.batch_load if system == "batch" else self.command_load
+                            samples = run(commands, commands_used, n, seconds)
+                    finally:
+                        commands.close()
+                    return {**meter.result, "server_cores": None, **summarise(samples, n, seconds)}
+                extra = ("batch",) if name.startswith("file") else ()
+                self.turns(f"rest-{name}", min(reps, 3), operation, (*self.systems, *extra), n)
+        # The most this load generator can drive, using a request that does no work.
+        for n in (1, 16, 64):
+            def ceiling(system):
+                target = self.targets[system]
+                with self.meter(target) as (clients, usage):
+                    return {**usage, **summarise(self.load(clients, target, ["/readyz"], n, seconds), n, seconds)}
+            self.turns("rest-harness-limit", 1, ceiling, ("new",), n)
 
-    def load(self, clients, target, path, n, seconds):
+    def load(self, clients, target, paths, n, seconds):
         workers = min(8, n)
         processes = []
         for index in range(workers):
             share = n // workers + (index < n % workers)
-            process = clients.spawn([sys.executable, str(HERE / "load.py"), str(target.port), path, "--connections",
-                                     str(share), "--seconds", str(seconds)], stdin=subprocess.PIPE,
+            process = clients.spawn([sys.executable, str(HERE / "load.py"), str(target.port), "--connections",
+                                     str(share), "--first", str(index * 61), "--seconds", str(seconds)], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, env=client_env())
-            process.stdin.write(f"{target.token}\n".encode())
+            process.stdin.write("\n".join([target.token, *paths]).encode())
             process.stdin.close()
             processes.append(process)
         with ThreadPoolExecutor(workers) as pool:
@@ -454,26 +511,49 @@ class Bench:
             process.stdout.close()
         return samples
 
-    def command_load(self, clients, target, command, n, seconds):
+    def command_load(self, commands, choices, n, seconds):
         """The same read as one plain `git` process per request."""
         samples, start = [], monotonic()
 
-        def loop(_):
+        def loop(turn):
             while (begin := monotonic()) < start + seconds:
-                process = clients.spawn(["git", *command], cwd=target.root / "gh-docs", env=client_env(),
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                turn += 1
+                process = commands.spawn(["git", *choices[turn % len(choices)]], cwd=self.targets["plain"].root / "gh-docs",
+                                         env=client_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 output, _ = process.communicate()
                 samples.append((500 if process.returncode else 200, monotonic() - begin, len(output),
                                 monotonic() - start))
+        with ThreadPoolExecutor(n) as pool:
+            list(pool.map(loop, range(0, 37 * n, 37)))
+        return samples
+
+    def batch_load(self, commands, choices, n, seconds):
+        """The same read from one long-running `git cat-file --batch` per client."""
+        samples = []
+        workers = [commands.spawn(["git", "cat-file", "--batch"], cwd=self.targets["plain"].root / "gh-docs",
+                                  env=client_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                   for _ in range(n)]
+        start = monotonic()
+
+        def loop(index):
+            process, turn = workers[index], index * 37
+            while (begin := monotonic()) < start + seconds:
+                turn += 1
+                process.stdin.write(f"{choices[turn % len(choices)][-1]}\n".encode())
+                process.stdin.flush()
+                size = int(process.stdout.readline().split()[2])
+                process.stdout.read(size + 1)
+                samples.append((200, monotonic() - begin, size, monotonic() - start))
+            process.communicate()
         with ThreadPoolExecutor(n) as pool:
             list(pool.map(loop, range(n)))
         return samples
 
     def fresh(self):
-        """Give both servers a clean copy, in case one accepted pushes the other refused."""
+        """Give every server a clean copy, in case one accepted pushes another refused."""
         for target in self.targets.values():
             target.close()
-        self.targets = {kind: Target(self, kind, self.home) for kind in ("plain", "azforge")}
+        self.targets = {kind: Target(self, kind, self.home) for kind in self.systems}
         self.pushed = False
 
     def run(self, name):
@@ -522,7 +602,7 @@ class Bench:
                     self.single(scenario, reps, self.push_small, self.push_client)
                 elif scenario == "rest":
                     self.rest(reps)
-                elif scenario in ("fetch", "push-all"):
+                elif scenario in ("fetch", "push-all", "history"):
                     getattr(self, scenario.replace("-", "_"))(reps)
         finally:
             for target in self.targets.values():
@@ -549,106 +629,33 @@ def summarise(samples, n, seconds):
                 requests=len(samples), refused=sum(refused.values()), error=dict(refused) or None)
 
 
-def report(args):
-    """Print medians, spread and paired ratios as Markdown tables."""
-    groups = {}
-    for line in (args.work / "results.jsonl").read_text(encoding="utf-8").splitlines():
-        row = json.loads(line)
-        if not args.labels or row["label"] in args.labels:
-            key = (row["scenario"].startswith("rest-"), row["dataset"], row["scenario"], row.get("n"), row["label"])
-            system = "plain" if row["system"] == "git" else row["system"]
-            groups.setdefault(key, {}).setdefault(system, []).append(row)
-
-    def spread(values, digits=2):
-        values = [value for value in values if value is not None]
-        if not values:
-            return "-"
-        middle = f"{statistics.median(values):.{digits}f}"
-        return middle if len(values) == 1 else f"{middle} ({min(values):.{digits}f} to {max(values):.{digits}f})"
-
-    def column(rows, field, digits=2):
-        return spread([row.get(field) for row in rows if row["ok"]], digits)
-
-    def ratio(plain, azforge, field):
-        base = {row["pair"]: row[field] for row in plain if row["ok"]}
-        return spread([row[field] / base[row["pair"]] for row in azforge if row["ok"] and base.get(row["pair"])])
-
-    def outcome(rows, rest):
-        errors = Counter()
-        for row in rows:
-            error = row.get("error")
-            errors.update(error if isinstance(error, dict) else [error] if error else [])
-        if rest:
-            total, good = sum(r["requests"] for r in rows), sum(r["requests"] - r["refused"] for r in rows)
-        else:
-            total = sum(row.get("n", 1) for row in rows)
-            good = sum(row.get("completed", int(row["ok"])) for row in rows)
-        if any("pushes" in row for row in rows):
-            refused = Counter()
-            for row in rows:
-                refused.update(row["push_errors"])
-            errors.update({f"concurrent push: {error}": count for error, count in refused.items()})
-            total = f"{total} clones, {sum(row['pushes'] for row in rows)} pushes"
-        reasons = "; ".join(f"{error} (x{count})" for error, count in errors.most_common(2))
-        return f"{good}/{total}" + (f": {reasons}" if reasons else "").replace("|", "/").replace("\n", " ")
-
-    def table(headings, rest):
-        print("\n| " + " | ".join(headings) + " |\n|" + " --- |" * len(headings))
-        for (is_rest, dataset, scenario, n, label), systems in groups.items():
-            if is_rest != rest:
-                continue
-            plain, azforge = systems.get("plain", []), systems.get("azforge", [])
-            test = f"{dataset} {scenario.removeprefix('rest-')}" + (f", {n} at once" if n else "")
-            other = spread([100 * row["other_cores"] / row["cpus"] for row in plain + azforge if "other_cores" in row], 0)
-            field, digits = ("p50_ms", 1) if rest else ("seconds", 2)
-            cells = [test, label, column(plain, field, digits), column(azforge, field, digits),
-                     ratio(plain, azforge, field)]
-            if rest:
-                cells += [column(azforge, "p95_ms", 1), column(azforge, "p99_ms", 1), column(plain, "rps", 0),
-                          column(azforge, "rps", 0)]
-            else:
-                cells += [column(systems.get("file", []), "seconds"), column(plain, "peak_mib", 0)]
-            cells += [column(azforge, "peak_mib", 0)]
-            if not rest:
-                cells += [column(plain, "server_cores", 1)]
-            cells += [column(azforge, "server_cores", 1), column(azforge, "peak_processes", 0),
-                      outcome(azforge, rest), other]
-            print("| " + " | ".join(cells) + " |")
-
-    tail = ["Azforge CPU cores", "Azforge peak processes", "Azforge completed", "Other load, % of CPU"]
-    table(["Git test", "Build", "Plain Git, s", "Azforge, s", "Ratio", "Local clone, s", "Plain peak MiB",
-           "Azforge peak MiB", "Plain CPU cores", *tail], False)
-    table(["REST test", "Build", "One git command, p50 ms", "Azforge p50 ms", "Ratio", "Azforge p95 ms",
-           "Azforge p99 ms", "git commands/s", "Azforge requests/s", "Azforge peak MiB", *tail], True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(required=True)
     run = commands.add_parser("run", help="measure a server build")
-    source = run.add_mutually_exclusive_group(required=True)
-    source.add_argument("--server", type=Path, help="path to the azforge binary")
-    source.add_argument("--image", help="container image to measure instead (Linux hosts only)")
-    run.add_argument("--engine", default="docker", help="container command used with --image")
+    run.add_argument("--server", type=Path, required=True, help="path to the azforge binary")
+    run.add_argument("--old", type=Path, help="an earlier azforge binary to compare with")
+    run.add_argument("--old-name", default="Old", help="what to call it in the report")
     run.add_argument("--server-arg", action="append", default=[], help="extra `azforge serve` argument")
     run.add_argument("--work", type=Path, required=True, help="scratch and results; large needs 25 GiB free")
     run.add_argument("--data", type=Path, help="where generated repositories are cached (default: --work)")
-    run.add_argument("--label", default="current", help="name stored with the results")
+    run.add_argument("--place", default="this machine", help="where this ran, for the report")
     run.add_argument("--datasets", nargs="+", choices=PLANS, default=["small", "many-refs", "medium"])
     run.add_argument("--scenarios", nargs="+", choices=FULL)
     run.add_argument("--reps", type=int)
     run.add_argument("--minutes", type=float, help="start nothing new after this long; rerun to continue")
-    show = commands.add_parser("report", help="summarise saved results")
+    run.add_argument("--trace", action="store_true", help="count system calls with strace instead of timing (Linux)")
+    show = commands.add_parser("report", help="summarise every results.jsonl below a directory")
     show.add_argument("--work", type=Path, required=True)
-    show.add_argument("--labels", nargs="+")
-    show.set_defaults(action=report)
-    run.set_defaults(action=None)
     args = parser.parse_args()
-    if args.action:
-        args.action(args)
+    if "server" not in args:
+        summary.report(args.work)
         return
     bench = Bench(args)
     try:
+        if args.trace:
+            syscalls.run(bench, args.datasets[0], Target, PackRequest)
+            return
         for name in args.datasets:
             bench.run(name)
         print("complete")

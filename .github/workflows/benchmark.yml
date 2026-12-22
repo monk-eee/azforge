@@ -4,21 +4,25 @@ name: Benchmark
 on:
   workflow_dispatch:
     inputs:
-      source:
+      new:
         description: Azforge branch, tag or commit to measure (blank for the selected branch)
         required: false
         type: string
-      reps:
-        description: Repetitions per test (blank for the defaults)
+      old:
+        description: Earlier version to compare with (blank for the one before streaming)
         required: false
         type: string
-  # Needed until this file reaches the default branch. Measures the branch named below.
+  # Needed until this file reaches the default branch. Measures the commit named in NEW below.
   push:
     branches: [perf/benchmark]
     paths: [".github/workflows/benchmark.yml", "scripts/bench/*.py"]
 
 permissions:
   contents: read
+
+env:
+  NEW: ${{ inputs.new || (github.event_name == 'push' && '2bd2a9cf499f10409a03ec4b783f458794441427') || github.sha }}
+  OLD: ${{ inputs.old || 'd9321f6214fbbe1804df37c13798c504e65fa469' }}
 
 jobs:
   measure:
@@ -29,25 +33,28 @@ jobs:
         include:
           - name: small and many refs
             key: small
-            datasets: small many-refs
+            args: --datasets small many-refs
           - name: medium
             key: medium
-            datasets: medium
+            args: --datasets medium
           - name: large
             key: large
-            datasets: large
+            args: --datasets large
           - name: medium, in the container image
             key: container
-            datasets: medium
-            image: azforge-proof-perf:bench
-          # The code before the rebuild, for comparison.
-          - name: medium, before
-            key: before
-            datasets: medium
-            source: d9321f6214fbbe1804df37c13798c504e65fa469
+            args: --datasets medium
+          - name: small operations with and without TCP_NODELAY
+            key: nodelay
+            args: --datasets small medium --scenarios clone shallow fetch push-small --reps 10
+          - name: system calls
+            key: trace
+            args: --datasets medium --trace
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 330
     env:
+      KEY: ${{ matrix.key }}
+      ARGS: ${{ matrix.args }}
+      PLACE: ${{ matrix.key == 'container' && 'container image' || 'Ubuntu runner' }}
       WORK: ${{ github.workspace }}/target/bench
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -56,48 +63,73 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ${{ matrix.source || inputs.source || (github.event_name == 'push' && 'perf/streaming') || github.sha }}
-          path: target/source
+          ref: ${{ env.NEW }}
+          path: target/new
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.key == 'nodelay' && env.NEW || env.OLD }}
+          path: target/old
       - name: Build
-        working-directory: target/source
-        env:
-          IMAGE: ${{ matrix.image }}
         run: |
-          if [ -n "$IMAGE" ]; then
-            docker build --quiet --target source --tag "$IMAGE" .
-          else
-            rustup show
-            cargo build --release --locked
+          mkdir -p "$WORK"
+          if [ "$KEY" = nodelay ]; then
+            sed -i 's/set_nodelay(true)/set_nodelay(false)/' target/old/src/transport.rs
+            if git -C target/old diff --quiet; then echo "no TCP_NODELAY to switch off"; exit 1; fi
           fi
-      - name: Describe the machine
+          if [ "$KEY" = container ]; then
+            docker build --quiet --target source --tag azforge-proof-perf-new target/new
+            docker build --quiet --target source --tag azforge-proof-perf-old target/old
+            # Run the whole benchmark inside, so every server and client uses the image's own Git.
+            printf '%s\n' \
+              'FROM azforge-proof-perf-old AS old' \
+              'FROM azforge-proof-perf-new' \
+              'USER root' \
+              'RUN apt-get update && apt-get install -y --no-install-recommends python3' \
+              'COPY --from=old /usr/local/bin/azforge /usr/local/bin/azforge-old' \
+              'ENTRYPOINT []' | docker build --quiet --tag azforge-proof-perf-bench -
+            exit
+          fi
+          if [ "$KEY" = trace ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq strace
+          fi
+          for side in new old; do
+            (cd "target/$side" && rustup show active-toolchain && cargo build --release --locked)
+          done
+      - name: Check the measurements
+        run: python3 scripts/bench/test_metrics.py
+      - name: Measure
         run: |
           {
             echo "### ${{ matrix.name }}"
             echo
-            echo "\`$(git -C target/source rev-parse --short HEAD)\` on $(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')),"
-            echo "$(free -g | awk '/^Mem/ {print $2}') GiB memory, $(git --version), kernel $(uname -r)"
+            echo "New is \`$(git -C target/new rev-parse --short HEAD)\`, old is \`$(git -C target/old rev-parse --short HEAD)\`."
+            echo "$(nproc) CPUs ($(lscpu | sed -n 's/^Model name: *//p')), $(free -g | awk '/^Mem/ {print $2}') GiB memory."
           } >> "$GITHUB_STEP_SUMMARY"
           df -h .
-      - name: Measure
-        env:
-          DATASETS: ${{ matrix.datasets }}
-          REPS: ${{ inputs.reps }}
-          IMAGE: ${{ matrix.image }}
-        run: |
-          mkdir -p "$WORK"
-          if [ -n "$IMAGE" ]; then
-            server=(--image "$IMAGE")
-          else
-            server=(--server target/source/target/release/azforge)
+          run=()
+          new=target/new/target/release/azforge
+          old=target/old/target/release/azforge
+          if [ "$KEY" = container ]; then
+            run=(docker run --rm --init --no-healthcheck --network none --name azforge-proof-perf-bench
+              --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" azforge-proof-perf-bench)
+            new=/usr/local/bin/azforge
+            old=/usr/local/bin/azforge-old
           fi
-          label="$(git -C target/source rev-parse --short HEAD)"
+          name=Old
+          if [ "$KEY" = nodelay ]; then name="New without TCP_NODELAY"; fi
           # shellcheck disable=SC2086
-          python3 -u scripts/bench/bench.py run "${server[@]}" --work "$WORK" \
-            --label "$label" --datasets $DATASETS ${REPS:+--reps "$REPS"}
+          "${run[@]}" python3 -u scripts/bench/bench.py run --server "$new" --old "$old" --old-name "$name" \
+            --work "$WORK" --place "$PLACE" $ARGS | tee "$WORK/output.txt"
       - name: Summarise
         if: always()
         run: |
-          python3 scripts/bench/bench.py report --work "$WORK" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$KEY" = trace ]; then
+            sed -n '/^####/,$p' "$WORK/output.txt" >> "$GITHUB_STEP_SUMMARY"
+          else
+            python3 scripts/bench/bench.py report --work "$WORK" >> "$GITHUB_STEP_SUMMARY"
+          fi
           df -h .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
@@ -105,5 +137,34 @@ jobs:
           name: benchmark-${{ matrix.key }}
           path: |
             target/bench/results.jsonl
-            target/bench/azforge.log
+            target/bench/output.txt
+            target/bench/new.log
             target/bench/data/*/meta.json
+
+  compare:
+    name: Compare
+    needs: measure
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: target/results
+      - name: Write the comparison
+        run: |
+          rm -rf target/results/benchmark-nodelay target/results/benchmark-trace
+          {
+            echo "### Azforge compared with plain Git"
+            echo
+            echo "New is \`${NEW:0:7}\`, old is \`${OLD:0:7}\`."
+            echo
+            python3 scripts/bench/bench.py report --work target/results
+          } | tee comparison.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: benchmark-comparison
+          path: comparison.md
