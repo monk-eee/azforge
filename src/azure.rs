@@ -10,13 +10,25 @@ use axum::http::{HeaderMap, StatusCode as S, uri::Authority};
 use serde_json::{Value, json};
 
 pub fn route(path: &str) -> bool {
-    matches!(
-        path.split('/').find(|s| !s.is_empty()),
-        Some("acme" | "defaultcollection" | "DefaultCollection")
-    )
+    let mut parts = path.split('/').filter(|s| !s.is_empty());
+    if matches!(parts.next(), Some("repos" | "users" | "orgs" | "app")) {
+        return false;
+    }
+    parts.next() == Some("_apis") || matches!(parts.next(), Some("_apis" | "_git"))
 }
 
-pub fn check_host(headers: &HeaderMap) -> Result<(), S> {
+pub fn canonical_path<'a>(
+    app: &Forge,
+    path: &'a str,
+    headers: &HeaderMap,
+) -> Result<std::borrow::Cow<'a, str>, S> {
+    if !route(path) {
+        return Ok(path.into());
+    }
+    let (first, tail) = path
+        .trim_start_matches('/')
+        .split_once('/')
+        .ok_or(S::NOT_FOUND)?;
     let mut hosts = headers.get_all("host").iter();
     let authority = hosts
         .next()
@@ -24,23 +36,31 @@ pub fn check_host(headers: &HeaderMap) -> Result<(), S> {
         .and_then(|s| s.parse::<Authority>().ok())
         .ok_or(S::BAD_REQUEST)?;
     let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
-    if hosts.next().is_some()
-        || authority.as_str().contains('@')
-        || (host.ends_with(".visualstudio.com") && host != "acme.visualstudio.com")
-    {
+    if hosts.next().is_some() || authority.as_str().contains('@') {
         return Err(S::FORBIDDEN);
     }
-    Ok(())
+    let directory = &app.repos.directory;
+    let legacy = host
+        .strip_suffix(".visualstudio.com")
+        .map(|org| directory.host_org(org).ok_or(S::FORBIDDEN))
+        .transpose()?;
+    if first.eq_ignore_ascii_case("defaultcollection") {
+        let org = legacy
+            .or_else(|| directory.only_org())
+            .ok_or(S::FORBIDDEN)?;
+        return Ok(format!("/{org}/{tail}").into());
+    }
+    if legacy.is_some_and(|org| org != first) {
+        return Err(S::FORBIDDEN);
+    }
+    Ok(path.into())
 }
 
 fn project(repo: &Repo) -> Value {
-    json!({"id":format!("00000000-0000-4000-8000-{:012}",repo.number-200),"name":repo.project})
-}
-fn id(repo: &Repo) -> String {
-    format!("00000000-0000-4000-8000-{:012}", repo.number)
+    json!({"id":repo.project_id,"name":repo.project})
 }
 fn metadata(app: &Forge, repo: &Repo) -> Value {
-    json!({"id":id(repo),"name":repo.name,"project":project(repo),"defaultBranch":"refs/heads/main","remoteUrl":format!("{}{}",app.azure_public_url,repo.route)})
+    json!({"id":repo.azure_id(),"name":repo.name,"project":project(repo),"defaultBranch":format!("refs/heads/{}",repo.default_branch),"remoteUrl":format!("{}{}",app.azure_public_url,repo.route)})
 }
 fn list(values: Vec<Value>) -> Reply {
     json_response(json!({"count":values.len(),"value":values}))
@@ -48,7 +68,9 @@ fn list(values: Vec<Value>) -> Reply {
 
 pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &HeaderMap) -> Reply {
     // Only the REST collection accepts empty segments; Git was routed exactly.
-    let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).skip(1).collect();
+    let mut pieces = path.split('/').filter(|s| !s.is_empty());
+    let org = pieces.next().ok_or(S::NOT_FOUND)?;
+    let segments: Vec<_> = pieces.collect();
     let (scope, resource) = match segments.as_slice() {
         ["_apis", rest @ ..] => (None, rest),
         [p, "_apis", rest @ ..] => (Some(*p), rest),
@@ -61,31 +83,32 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
         return Err(S::BAD_REQUEST);
     }
     let access = identity::access(app, token).await?;
-    let visible: Vec<_> = app
+    let key = match resource {
+        ["git", "repositories", k, ..] => Some(*k),
+        _ => None,
+    };
+    let visible = app
         .repos
-        .rows()
-        .iter()
-        .filter(|repo| {
-            repo.project.as_deref().is_some_and(|name| {
-                access.allows(name, false)
-                    && scope.is_none_or(|s| s == name || project(repo)["id"] == s)
-            })
-        })
-        .collect();
-    if visible.is_empty() {
-        return Err(S::FORBIDDEN);
-    }
-    let parts = match resource {
-        ["projects"] if scope.is_none() => return list(visible.into_iter().map(project).collect()),
+        .directory
+        .azure(app.repos.rows(), org, scope, key, &access)?;
+    let rest = match resource {
+        ["projects"] if scope.is_none() => {
+            let mut seen = std::collections::HashSet::new();
+            return list(
+                visible
+                    .into_iter()
+                    .filter(|r| seen.insert(&r.project_id))
+                    .map(project)
+                    .collect(),
+            );
+        }
         ["git", "repositories"] => {
             return list(visible.into_iter().map(|r| metadata(app, r)).collect());
         }
-        ["git", "repositories", key, rest @ ..] => (*key, rest),
+        ["git", "repositories", _, rest @ ..] => rest,
         _ => return Err(S::NOT_FOUND),
     };
-    let mut matches = visible
-        .into_iter()
-        .filter(|r| parts.0 == r.name || parts.0 == id(r));
+    let mut matches = visible.into_iter();
     let repo = matches.next().ok_or(S::NOT_FOUND)?;
     if matches.next().is_some() {
         return Err(S::CONFLICT);
@@ -105,7 +128,7 @@ pub async fn read(app: &Forge, path: &str, token: &str, q: &Params, headers: &He
                         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
                 })
             });
-    match parts.1 {
+    match rest {
         [] => json_response(metadata(app, repo)),
         ["refs", suffix @ ..] => {
             if q.keys().any(|key| {
@@ -266,7 +289,7 @@ async fn revision(repo: &Repo, q: &Params) -> Result<String, S> {
         .get("versionDescriptor.version")
         .or(q.get("version"))
         .or(q.get("searchCriteria.itemVersion.version"))
-        .map_or("main", String::as_str);
+        .map_or(repo.default_branch.as_str(), String::as_str);
     let kind = q
         .get("versionDescriptor.versionType")
         .or(q.get("versionType"))

@@ -8,6 +8,23 @@ pub struct Definition {
     pub name: String,
     pub number: u64,
     pub project: Option<String>,
+    pub owner: String,
+    pub project_id: String,
+    pub scope: String,
+    pub installation: Option<u64>,
+    pub sample_logins: bool,
+    pub sample: bool,
+    pub default_branch: String,
+}
+
+impl Definition {
+    pub fn azure_id(&self) -> String {
+        if self.sample {
+            format!("00000000-0000-4000-8000-{:012}", self.number)
+        } else {
+            uuid::Uuid::from_u128(self.number.into()).to_string()
+        }
+    }
 }
 
 pub fn samples() -> Vec<Definition> {
@@ -30,6 +47,17 @@ pub fn samples() -> Vec<Definition> {
         name: name.into(),
         number,
         project: project.map(String::from),
+        owner: if project.is_some() { "acme" } else { "octo" }.into(),
+        project_id: if project.is_some() {
+            format!("00000000-0000-4000-8000-{:012}", number - 200)
+        } else {
+            String::new()
+        },
+        scope: project.map(|p| format!("acme/{p}")).unwrap_or_default(),
+        installation: project.is_none().then_some(42),
+        sample_logins: project != Some("private"),
+        sample: true,
+        default_branch: "main".into(),
     })
     .collect()
 }
@@ -40,10 +68,11 @@ pub struct Catalog {
     ids: HashMap<String, usize>,
     routes: HashMap<String, usize>,
     pub snapshot: String,
+    pub directory: crate::directory::Directory,
 }
 
 impl Catalog {
-    pub fn new(rows: Vec<Repo>) -> io::Result<Self> {
+    pub fn new(rows: Vec<Repo>, directory: crate::directory::Directory) -> io::Result<Self> {
         let mut ids = HashMap::new();
         let mut routes = HashMap::new();
         let mut snapshot = Vec::new();
@@ -63,6 +92,7 @@ impl Catalog {
             snapshot.push(0);
         }
         Ok(Self {
+            directory,
             rows,
             ids,
             routes,

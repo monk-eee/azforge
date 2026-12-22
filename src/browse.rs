@@ -170,23 +170,23 @@ pub async fn tree(
 
 fn summary(r: &Repo, app: &crate::Forge) -> Value {
     let mut repo = json!({
-        "id":r.id, "name":r.name, "defaultBranch":"main",
+        "id":r.id, "name":r.name, "defaultBranch":r.default_branch,
         "cloneUrl":format!("{}{}",app.git,r.route)
     });
     if let Some(project) = r.project.as_deref() {
         repo["provider"] = json!("azure");
         repo["project"] = json!(project);
-        repo["organization"] = json!("acme");
+        repo["organization"] = json!(r.owner);
         repo["permissions"] = if app.identity.is_some() {
             json!([])
-        } else if project == "site" {
+        } else if r.sample_logins {
             json!(["Read", "Contribute"])
         } else {
             json!(["No access"])
         };
     } else {
         repo["provider"] = json!("github");
-        repo["owner"] = json!("octo");
+        repo["owner"] = json!(r.owner);
         repo["permissions"] = if app.app_key.is_some() {
             json!([])
         } else {

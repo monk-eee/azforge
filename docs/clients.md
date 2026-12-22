@@ -1,5 +1,33 @@
 # Synthetic client contract
 
+## Your own repositories
+
+Pass `--config azforge.toml` or set `AZFORGE_CONFIG` to the file's path.
+Start with the [README example](../README.md#use-your-own-repository-names).
+Add one `[[github]]` section per owner and one `[[azure]]` per organization
+and project. Add entries to `repositories` for more names. Use letters,
+digits, dots, hyphens and underscores. Don't append `.git` to a name.
+Set `default_branch = "trunk"` beside `name` before the first push if
+your branch isn't `main`.
+
+Installation `17` can issue tokens only for the repositories under `fern`.
+Use a different installation number for each owner. Look it up at
+`/repos/fern/guide/installation`, `/users/fern/installation` or
+`/orgs/fern/installation`. The examples below use the sample names.
+
+Azure's built-in reader and writer work on each configured project unless
+you set `sample_logins = false` in that project. Signed logins replace both.
+Grant access with `--azure-member appid:viewer:garden/web:read`. A project
+name alone works only if it's unique. Use `/garden/web/_git/guide` or
+`/DefaultCollection/web/_git/guide` with `Host: garden.visualstudio.com`.
+
+Use the same data directory on restart. Azforge applies the current access
+rules and adds missing repositories without replacing pushes. Removing a
+name hides it, not its data. Add it back with the original default branch
+to reopen it.
+
+## Starting the server
+
 Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults
 10070/10071; omit DIR flag for disposable state). First stdout line is JSON:
 `{"git":"http://127.0.0.1:1234","admin":"http://127.0.0.1:5678"}`.
@@ -160,7 +188,7 @@ both REST and Git. The server requires RS256, the exact issuer, unexpired
 `499b84ac-1321-427f-aa17-267ca6975798` or a repeatable `--azure-audience`
 value. Identity validation uses `azuniverse-identity` 0.3.0.
 
-Each `--azure-member` maps `appid`, `oid` or `sub` to `site` or `private`
+Each `--azure-member` maps `appid`, `oid` or `sub` to a project
 and `read` or `contribute`. Exact matches combine. A valid token without
 membership gets 403. Only explicit `contribute` permits Git pushes.
 Token roles do not grant access.

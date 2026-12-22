@@ -5,6 +5,8 @@ mod azure;
 mod blob;
 mod browse;
 mod catalog;
+mod config;
+mod directory;
 mod git;
 mod identity;
 mod objects;
@@ -28,6 +30,9 @@ use tokio::{net::TcpListener, sync::Mutex};
 enum Cli {
     /// Serve synthetic GitHub and Azure Repos fixtures
     Serve {
+        /// TOML repository list; replaces the four samples
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long, default_value_t = 10070)]
         port: u16,
         #[arg(long, default_value_t = 10071)]
@@ -76,7 +81,8 @@ fn cli() -> Cli {
                 continue;
             }
             let identity = (key.starts_with("AZFORGE_AZURE_") && key != "AZFORGE_AZURE_PUBLIC_URL")
-                || key.starts_with("AZFORGE_GITHUB_APP_");
+                || key.starts_with("AZFORGE_GITHUB_APP_")
+                || key == "AZFORGE_CONFIG";
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
             {
@@ -247,7 +253,8 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         token_ttl_seconds,
         github_app_public_key,
         github_app_issuer,
-        azure,
+        mut azure,
+        config,
         ..
     } = cli;
     let app_key = match (github_app_public_key, github_app_issuer) {
@@ -256,9 +263,15 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         _ => return Err(io::Error::other("configure both App key and issuer")),
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
+    let definitions =
+        azuniverse_runtime::exec::spawn_blocking(move || config::load(config.as_deref()))
+            .await
+            .map_err(io::Error::other)??;
+    let directory = directory::Directory::index(&definitions)?;
+    azure.resolve(&directory)?;
     let identity = azure.load(clock.clone()).await?;
     tokio::fs::create_dir_all(&root).await?;
-    let repos = git::seed(&root).await?;
+    let repos = git::seed(&root, definitions, directory).await?;
     let listener = TcpListener::bind((bind, port)).await?;
     let admin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, admin_port)).await?;
     let port = listener.local_addr()?.port();

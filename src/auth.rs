@@ -40,10 +40,10 @@ pub fn credential(headers: &HeaderMap, installation_route: bool) -> Result<Strin
 }
 
 pub async fn authorize(app: &Forge, repo: &Repo, token: &str, write: bool) -> Result<(), S> {
-    if let Some(project) = repo.project.as_deref() {
+    if repo.project.is_some() {
         return crate::identity::access(app, token)
             .await?
-            .allows(project, write)
+            .allows(repo, write)
             .then_some(())
             .ok_or(S::FORBIDDEN);
     }
@@ -102,24 +102,23 @@ enum Access {
     Write,
 }
 
-pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
+pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
     let body = match body.trim_ascii() {
         b"" | b"null" => b"{}".as_slice(),
         other => other,
     };
     let req: Request = serde_json::from_slice(body).map_err(|_| S::UNPROCESSABLE_ENTITY)?;
-    let installed = app.repos.rows().iter().filter(|r| r.project.is_none());
+    let installed = app
+        .repos
+        .directory
+        .installations
+        .get(&installation)
+        .ok_or(S::NOT_FOUND)?;
     let repos = match (req.repositories, req.repository_ids) {
-        (None, None) => installed.map(|r| r.number).collect(),
+        (None, None) => installed.numbers.clone(),
         (Some(names), None) if !names.is_empty() => names
             .iter()
-            .map(|name| {
-                installed
-                    .clone()
-                    .find(|r| r.name == *name)
-                    .map(|r| r.number)
-                    .ok_or(S::FORBIDDEN)
-            })
+            .map(|name| installed.names.get(name).copied().ok_or(S::FORBIDDEN))
             .collect::<Result<_, _>>()?,
         (None, Some(ids)) if !ids.is_empty() => ids
             .into_iter()
@@ -132,9 +131,9 @@ pub async fn issue(app: &Forge, body: &[u8]) -> Reply {
                     _ => return Err(S::UNPROCESSABLE_ENTITY),
                 };
                 installed
-                    .clone()
-                    .find(|r| r.number == n)
-                    .map(|r| r.number)
+                    .numbers
+                    .contains(&n)
+                    .then_some(n)
                     .ok_or(S::FORBIDDEN)
             })
             .collect::<Result<_, _>>()?,
@@ -198,10 +197,18 @@ mod tests {
             git: "http://127.0.0.1".into(),
             github_public_url: "http://127.0.0.1".into(),
             azure_public_url: "http://127.0.0.1".into(),
-            repos: crate::git::seed(root.path()).await.unwrap(),
+            repos: crate::git::seed(
+                root.path(),
+                crate::catalog::samples(),
+                crate::directory::Directory::index(&crate::catalog::samples()).unwrap(),
+            )
+            .await
+            .unwrap(),
             tokens: Default::default(),
         });
-        let grant = issue(&app, br#"{"repositories":["docs"]}"#).await.unwrap();
+        let grant = issue(&app, 42, br#"{"repositories":["docs"]}"#)
+            .await
+            .unwrap();
         let bytes = to_bytes(grant.into_body(), 1024).await.unwrap();
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let request = |path: &str| {

@@ -84,7 +84,11 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub async fn seed(root: &Path) -> io::Result<crate::catalog::Catalog> {
+pub async fn seed(
+    root: &Path,
+    definitions: Vec<crate::catalog::Definition>,
+    directory: crate::directory::Directory,
+) -> io::Result<crate::catalog::Catalog> {
     use futures_util::{StreamExt, TryStreamExt};
     let path = root.to_owned();
     let store_lock = Arc::new(
@@ -93,12 +97,12 @@ pub async fn seed(root: &Path) -> io::Result<crate::catalog::Catalog> {
             .map_err(io::Error::other)??,
     );
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let rows = futures_util::stream::iter(crate::catalog::samples())
+    let rows = futures_util::stream::iter(definitions)
         .map(|definition| open(root, definition, store_lock.clone()))
         .buffered(workers)
         .try_collect()
         .await?;
-    crate::catalog::Catalog::new(rows)
+    crate::catalog::Catalog::new(rows, directory)
 }
 
 async fn open(
@@ -117,11 +121,18 @@ async fn open(
         .map_err(io::Error::other)??;
         run(
             staging.path(),
-            &["init", "--bare", "--initial-branch=main", "--template="],
+            &[
+                "init",
+                "--bare",
+                &format!("--initial-branch={}", definition.default_branch),
+                "--template=",
+            ],
             &[],
         )
         .await?;
-        run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
+        if definition.sample {
+            run(staging.path(), &["fast-import", "--quiet"], IMPORT).await?;
+        }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
         fs::rename(staging.path(), &dir).await?;
         let _ = staging.keep();
@@ -135,7 +146,16 @@ async fn open(
         return Err(io::Error::other("not an Azforge fixture"));
     }
     recover(&dir, true).await?;
-    run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    if definition.sample {
+        run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
+    } else if fs::read_to_string(dir.join("HEAD")).await?.trim_end()
+        != format!("ref: refs/heads/{}", definition.default_branch)
+    {
+        return Err(io::Error::other(format!(
+            "default branch changed for {}",
+            definition.route
+        )));
+    }
     let path = dir.clone();
     let objects = exec::spawn_blocking(move || {
         gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())

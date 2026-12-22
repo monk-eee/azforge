@@ -30,6 +30,27 @@ point it at existing Git data or let other users modify the directory.
 every three seconds, including after host restart. Discovery contains no
 credentials. Graceful shutdown requests deregistration.
 
+## Use your own repository names
+
+Save this as `azforge.toml`, then run `azforge serve --config azforge.toml --data-dir ./demo`.
+
+```toml
+[[github]]
+owner = "fern"
+installation = 17
+repositories = [{ name = "guide" }]
+
+[[azure]]
+organization = "garden"
+project = "web"
+repositories = [{ name = "guide" }]
+```
+
+You now have two empty repositories: `/fern/guide.git` and
+`/garden/web/_git/guide`. Push `main` to either one. They don't share
+history. A typo won't create a repository. Leave out `--config` to use
+the four samples. See [access and restarts](docs/clients.md#your-own-repositories).
+
 ## Boundaries
 
 Only use synthetic data on an isolated machine or network. The fixtures
