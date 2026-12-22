@@ -127,7 +127,8 @@ origin in GitHub `clone_url` and Azure `remoteUrl` (no credentials, path,
 query or fragment). Override just one provider or both with
 `--github-public-url` and `--azure-public-url`. Each falls back to
 `--public-url`, then the local Git endpoint. Startup, discovery and
-explorer URLs remain local. Set `--github-api-public-url` (or
+explorer URLs remain local. Both providers still accept requests at the
+listener's own address if you override just one provider. Set `--github-api-public-url` (or
 `AZFORGE_GITHUB_API_PUBLIC_URL`) for a separate REST origin. It defaults
 to the GitHub clone origin and is used for REST links, not `clone_url`
 or `html_url`.
@@ -160,9 +161,9 @@ exact `last` link. Other pages share that count for the same commit SHA,
 path and filters. Each repository retains up to 1,024 counts and small pages
 combined, enough for a 500-file build within a 2 MiB log-text budget.
 Larger pages aren't cached. Plain pages have separate workers from filtered
-walks. On commit lists a TCP close or reset cancels the request even before
-Git writes a row; another waiter can restart an unfinished walk. Keep the
-write side open until the response arrives. Git transfers still support
+walks. On commit lists a TLS `close_notify`, TCP close or reset cancels the
+request even before Git writes a row; another waiter can restart an unfinished
+walk. Keep the write side open until the response arrives. Git transfers still support
 half-close. Unread pipelined requests can delay detection of a disconnect.
 
 ## HTTPS
