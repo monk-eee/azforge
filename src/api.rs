@@ -64,7 +64,10 @@ pub async fn whole_list(
         .next()
         .await
         .ok_or(S::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::FileTooLarge => crate::browse::TOO_LARGE,
+            _ => S::INTERNAL_SERVER_ERROR,
+        })?;
     Ok((
         [("content-type", "application/json")],
         axum::body::Body::from_stream(stream::once(async { Ok(first) }).chain(chunks)),
@@ -252,7 +255,7 @@ fn installation(app: &Forge, owner: &str, headers: &axum::http::HeaderMap, token
     )
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filters {
     pub author: Option<String>,
     pub since: Option<i64>,

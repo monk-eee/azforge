@@ -61,7 +61,10 @@ fn project(repo: &Repo) -> Value {
 fn metadata(app: &Forge, repo: &Repo) -> Value {
     json!({"id":repo.azure_id(),"name":repo.name,"project":project(repo),"defaultBranch":format!("refs/heads/{}",repo.default_branch),"remoteUrl":format!("{}{}",app.azure_public_url,repo.route)})
 }
-fn list(values: Vec<Value>) -> Reply {
+pub fn repository_url(app: &Forge, repo: &Repo) -> String {
+    format!("{}{}", app.azure_public_url, repo.route)
+}
+pub fn list(values: Vec<Value>) -> Reply {
     json_response(json!({"count":values.len(),"value":values}))
 }
 
@@ -420,7 +423,8 @@ pub async fn read(
             )?;
             let commits =
                 browse::filtered(repo, &sha, top, skip, filter("itemPath")?, &filters).await?;
-            list(commits.iter().map(|c| c.azure(app, repo)).collect())
+            let url = repository_url(app, repo);
+            list(commits.iter().map(|c| c.azure(&url)).collect())
         }
         _ => Err(S::NOT_FOUND),
     }

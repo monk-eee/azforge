@@ -202,6 +202,13 @@ async fn data(State(app): State<Shared>, req: Request) -> Response {
     let path = req.uri().path().to_owned();
     match api::handle(&app, req).await {
         Ok(response) => response,
+        Err(browse::TOO_LARGE) => problem(
+            &path,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(
+                "These commits take more than 64 MiB, or one of them is that large. Ask for fewer at a time, with per_page or $top.",
+            ),
+        ),
         Err(status) => problem(&path, status, None),
     }
 }

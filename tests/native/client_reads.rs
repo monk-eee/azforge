@@ -450,3 +450,97 @@ fn listing_finishes_with_a_hundred_thousand_folders_side_by_side() {
     assert_eq!(rows[99_998]["path"], "049999");
     assert_eq!(rows[99_999]["path"], "049999/index.md");
 }
+
+#[test]
+fn large_commit_batches_hold_the_same_commits_as_pages() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let repo = dir.path().join("az-site");
+    let mut data = Vec::new();
+    for i in 0..1200 {
+        let name = ["Val", "Kim"][i % 2];
+        let day = 1_700_000_000 + i * 60;
+        write!(data, "commit refs/heads/long\nauthor {name} <{name}@example.invalid> {day} +0000\ncommitter {name} <{name}@example.invalid> {day} +0000\ndata <<END\nChange {i}\nEND\n").unwrap();
+    }
+    load(&repo, &data);
+    let list = |args: &[&str]| -> Vec<Value> {
+        let ids = git(&repo, "", &[&["rev-list", "long"], args].concat(), true);
+        ids.lines().map(|id| json!(id)).collect()
+    };
+    let ask = |body: &Value| {
+        app.http
+            .post(format!(
+                "{}/acme/site/_apis/git/repositories/docs/commitsBatch?api-version=7.1",
+                app.git
+            ))
+            .bearer_auth("azforge-reader")
+            .json(body)
+            .send()
+            .unwrap()
+    };
+    let rows = |body: &Value| -> Vec<Value> {
+        let batch: Value = ask(body).json().unwrap();
+        let rows = batch["value"].as_array().unwrap().clone();
+        assert_eq!(batch["count"], rows.len());
+        rows
+    };
+    let ids =
+        |rows: &[Value]| -> Vec<Value> { rows.iter().map(|row| row["commitId"].clone()).collect() };
+    let version = json!({"version":"long","versionType":"branch"});
+    let every = rows(&json!({"itemVersion":version,"$top":5000}));
+    assert_eq!(ids(&every), list(&[]));
+    let page = rows(&json!({"itemVersion":version,"$top":1000,"$skip":7}));
+    assert_eq!(page, every[7..1007]);
+    let skipped = rows(&json!({"itemVersion":version,"$top":1100,"$skip":50}));
+    assert_eq!(skipped, every[50..1150]);
+    let own = rows(&json!({"itemVersion":version,"$top":5000,"$skip":10,"author":"Kim"}));
+    assert_eq!(ids(&own), list(&["--author=Kim", "--skip=10"]));
+
+    let mut wanted = list(&["--reverse", "--max-count=1100"]);
+    assert_eq!(ids(&rows(&json!({"ids":wanted}))), wanted);
+    wanted.push(json!("1".repeat(40)));
+    assert_eq!(ask(&json!({"ids":wanted})).status(), 404);
+}
+
+#[test]
+fn a_history_page_that_takes_too_much_memory_says_what_to_do() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let message = format!("Wordy\n\n{}", "x".repeat(33 * 1024 * 1024));
+    let mut data = Vec::new();
+    for day in [1_700_000_000, 1_700_000_060] {
+        write!(data, "commit refs/heads/wordy\ncommitter Val <val@example.invalid> {day} +0000\ndata {}\n{message}\n", message.len()).unwrap();
+    }
+    load(&dir.path().join("gh-docs"), &data);
+    let token = app.token(json!({}));
+    let get = |query: &str| {
+        app.http
+            .get(format!(
+                "{}/repos/octo/docs/commits?sha=wordy&{query}",
+                app.git
+            ))
+            .bearer_auth(&token)
+            .send()
+            .unwrap()
+    };
+    for query in ["per_page=2", "per_page=2&author=val@example.invalid"] {
+        let response = get(query);
+        assert_eq!(response.status(), 422, "{query}");
+        let error: Value = response.json().unwrap();
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("per_page"), "{message}");
+    }
+    assert_eq!(get("per_page=1").status(), 200);
+    let tip = git(
+        &dir.path().join("gh-docs"),
+        "",
+        &["rev-parse", "wordy"],
+        true,
+    );
+    let page = format!(
+        "{}/explorer/repos/gh-docs/commits?sha={}",
+        app.admin,
+        tip.trim()
+    );
+    assert_eq!(app.http.get(page).send().unwrap().status(), 422);
+}

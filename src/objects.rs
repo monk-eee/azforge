@@ -645,6 +645,24 @@ pub async fn entry(repo: &Repo, sha: &str, path: &str) -> Result<(String, &'stat
     .await
 }
 
+/// Fails with 404 unless every one of them is a commit.
+pub async fn all_commits(repo: &Repo, ids: Vec<String>) -> Result<(), S> {
+    let ids = ids
+        .iter()
+        .map(|hex| id(hex))
+        .collect::<Result<Vec<_>, _>>()?;
+    repo.read(move |db| {
+        for oid in &ids {
+            let header = db.try_find_header(*oid)?.ok_or(ReadError::ObjectMissing)?;
+            if header.kind() != Kind::Commit {
+                return Err(S::NOT_FOUND.into());
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[derive(serde::Serialize)]
 struct Entry<'a> {
     kind: &'a str,

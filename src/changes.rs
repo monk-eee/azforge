@@ -6,7 +6,7 @@ use crate::{
     git::Repo,
 };
 use axum::{body::Body, http::StatusCode as S, response::IntoResponse};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -181,7 +181,7 @@ async fn raw(
 pub async fn commit(app: &crate::Forge, repo: &Repo, id: &str, q: &Params) -> Reply {
     let count = number(q, "changeCount", 0)?;
     let c = one(repo, id).await?;
-    let result = c.azure(app, repo);
+    let result = c.azure(&azure::repository_url(app, repo));
     if count == 0 {
         return json_response(result);
     }
@@ -418,6 +418,9 @@ pub async fn batch(app: &crate::Forge, repo: &Repo, q: &Params, b: Batch) -> Rep
             .skip(skip as usize)
             .take(top as usize)
             .collect::<Vec<_>>();
+        if ids.len() > browse::PAGE as usize {
+            return whole(app, repo, browse::whole_by_ids(repo, ids).await?).await;
+        }
         browse::by_ids(repo, &ids).await?
     } else {
         let mut sha = match b.item_version {
@@ -429,11 +432,23 @@ pub async fn batch(app: &crate::Forge, repo: &Repo, q: &Params, b: Batch) -> Rep
             // Azure walks from compareVersion and excludes itemVersion.
             sha = format!("{sha}..{}", other.resolve(repo).await?);
         }
-        browse::filtered(repo, &sha, top, skip, b.item_path.as_ref(), &filters).await?
+        let path = b.item_path.as_ref();
+        if top > browse::PAGE {
+            let rows = browse::whole_walk(repo, &sha, top, skip, path, &filters).await?;
+            return whole(app, repo, rows).await;
+        }
+        browse::filtered(repo, &sha, top, skip, path, &filters).await?
     };
-    let rows = commits
-        .iter()
-        .map(|c| c.azure(app, repo))
-        .collect::<Vec<_>>();
-    json_response(json!({"count":rows.len(),"value":rows}))
+    let url = azure::repository_url(app, repo);
+    azure::list(commits.iter().map(|c| c.azure(&url)).collect())
+}
+
+async fn whole(
+    app: &crate::Forge,
+    repo: &Repo,
+    commits: impl Stream<Item = std::io::Result<Commit>> + Send + 'static,
+) -> Reply {
+    let url = azure::repository_url(app, repo);
+    let rows = commits.map_ok(move |c| c.azure(&url));
+    crate::api::whole_list(rows, crate::api::List::Items).await
 }
