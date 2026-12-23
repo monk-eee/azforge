@@ -666,6 +666,104 @@ struct Level {
     read: usize,
 }
 
+/// Takes an object's data to keep. If it was stored as a delta, gix returns a
+/// buffer with more than twice the room of the largest object it was made from,
+/// so a small one could hold on to a lot of memory.
+pub(crate) fn keep(object: impl Into<gix::ObjectDetached>) -> Vec<u8> {
+    let mut data = object.into().data;
+    data.shrink_to_fit();
+    data
+}
+
+/// Directories that a listing has read. Many can be identical, and reading each
+/// of them from disk again is slow, most of all outside a pack.
+#[derive(Default)]
+struct Seen {
+    trees: gix::hashtable::HashMap<ObjectId, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl Seen {
+    // Room for a few thousand small directories. More would slow down a listing
+    // in which every directory is different. When it is full, start again.
+    const LIMIT: usize = 256 * 1024;
+
+    fn read(&mut self, db: &Repository, oid: ObjectId) -> Result<Arc<Vec<u8>>, ReadError> {
+        if let Some(data) = self.trees.get(&oid) {
+            return Ok(data.clone());
+        }
+        let tree = db
+            .try_find_object(oid)?
+            .ok_or(ReadError::ObjectMissing)?
+            .peel_to_tree()?;
+        let data = Arc::new(keep(tree));
+        let cost = data.capacity() + size_of::<(ObjectId, Vec<u8>)>();
+        if cost <= Self::LIMIT {
+            if self.bytes + cost > Self::LIMIT {
+                *self = Self::default();
+            }
+            self.bytes += cost;
+            self.trees.insert(oid, data.clone());
+        }
+        Ok(data)
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn kept_objects_do_not_hold_the_memory_of_what_they_were_made_from() {
+    use std::{io::Write, process};
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let git = |args: &[&str], input: &str| {
+        let mut child = process::Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet", "--bare", "."], "");
+    // The small ones are the start of the large ones, so Git stores a delta. It
+    // wouldn't if they were more than 32 times smaller.
+    let lines = |count: usize| -> String {
+        let lines = (0..count).map(|i| format!("{:x}\n", i * i * 7919));
+        lines.collect()
+    };
+    let blob = |count| git(&["hash-object", "-w", "--stdin"], &lines(count));
+    let (large_blob, small_blob) = (blob(60_000), blob(3_000));
+    let tree = |count: usize| {
+        let rows = (0..count).map(|i| format!("100644 blob {small_blob}\t{i:06}\n"));
+        git(&["mktree"], &rows.collect::<String>())
+    };
+    let (large_tree, small_tree) = (tree(18_000), tree(600));
+    let ids = format!("{large_blob} a\n{small_blob} a\n{large_tree} b\n{small_tree} b\n");
+    git(&["pack-objects", "--quiet", "objects/pack/pack"], &ids);
+    git(&["prune-packed", "--quiet"], "");
+    for small in [&small_blob, &small_tree] {
+        let base = git(&["cat-file", "--batch-check=%(deltabase)"], small);
+        assert!(!base.starts_with("0000"), "not a delta");
+    }
+
+    let db = gix::open(temp.path()).unwrap();
+    let (blob, tree) = (id(&small_blob).unwrap(), id(&small_tree).unwrap());
+    let excess = |data: &Vec<u8>| data.capacity() - data.len();
+    assert!(excess(&db.find_object(tree).unwrap().detach().data) > 1_000_000);
+    assert!(excess(&keep(db.find_object(blob).unwrap())) < 1024);
+    let mut seen = Seen::default();
+    for _ in 0..2 {
+        assert!(excess(&seen.read(&db, tree).ok().unwrap()) < 1024);
+    }
+    let held: usize = seen.trees.values().map(|data| data.capacity()).sum();
+    assert!(seen.trees.len() == 1 && held <= seen.bytes && seen.bytes < 32 * 1024);
+}
+
 /// Lists entries in Git's order, which GitHub also uses: what a directory
 /// contains comes straight after it. It remembers only the directories it is
 /// inside, so a copy stays small however many entries are left.
@@ -679,6 +777,7 @@ struct Walk {
     taken: usize,
     enter: Option<(Arc<str>, ObjectId, bool)>,
     levels: Vec<Level>,
+    seen: Arc<Mutex<Seen>>,
 }
 
 impl Walk {
@@ -692,6 +791,7 @@ impl Walk {
             taken: 0,
             enter: Some(("".into(), root, false)),
             levels: Vec::new(),
+            seen: Arc::default(),
         }
     }
 
@@ -702,14 +802,12 @@ impl Walk {
         mut row: impl FnMut(&Entry<'_>) -> serde_json::Result<()>,
     ) -> Result<bool, ReadError> {
         if let Some((prefix, oid, lossy)) = self.enter.take() {
-            let tree = db
-                .try_find_object(oid)?
-                .ok_or(ReadError::ObjectMissing)?
-                .peel_to_tree()?;
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let data = seen.read(db, oid)?;
             self.levels.push(Level {
                 prefix,
                 lossy,
-                data: Arc::new(tree.detach().data),
+                data,
                 read: 0,
             });
         }

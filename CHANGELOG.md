@@ -12,6 +12,9 @@
 - If `--tls-replace` stops halfway, Azforge no longer says that nothing has
   changed when it has already replaced the trust file. Trying again with a
   mistake in the options no longer brings the old certificate back.
+- Listing every file of a GitHub repository is much faster when many of its
+  folders are identical and not packed yet.
+- Reading files and listing folders can use much less memory.
 
 ## 0.1.1
 
