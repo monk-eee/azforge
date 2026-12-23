@@ -14,6 +14,7 @@
   mistake in the options no longer brings the old certificate back.
 - Listing every file of a GitHub repository is much faster when many of its
   folders are identical and not packed yet.
+- Reading files and listing folders can use much less memory.
 
 ## 0.1.1
 
