@@ -58,19 +58,17 @@ fn a_full_pipe_stops_neither_a_start_nor_the_exit_of_a_failed_one() {
             .join(", ");
         format!("[[github]]\nowner = \"fern\"\ninstallation = 17\nrepositories = [{rows}]\n")
     };
-    for (last, starts) in [("three", true), ("missing", false)] {
+    // A start, an import that fails after the others, and a rejected option.
+    for (last, port, code) in [("three", "0", 0), ("missing", "0", 1), ("three", "x", 2)] {
+        let store = root.join(format!("store-{code}"));
         fs::write(root.join("azforge.toml"), config(last)).unwrap();
         let (log, output) = full_pipe();
         let mut cmd = Server::command();
         cmd.current_dir(root)
-            .args(["--config", "azforge.toml", "--data-dir", last])
-            .args([
-                "--port",
-                "0",
-                "--admin-port",
-                "0",
-                "--shutdown-on-stdin-eof",
-            ])
+            .args(["--config", "azforge.toml", "--data-dir"])
+            .arg(&store)
+            .args(["--port", port, "--admin-port", "0"])
+            .arg("--shutdown-on-stdin-eof")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(output);
@@ -78,7 +76,7 @@ fn a_full_pipe_stops_neither_a_start_nor_the_exit_of_a_failed_one() {
         // Let go of our copy of the pipe.
         drop(cmd);
         let mut stdout = child.stdout.take().unwrap();
-        if starts {
+        if code == 0 {
             let (done, ready) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut first = [0];
@@ -95,11 +93,17 @@ fn a_full_pipe_stops_neither_a_start_nor_the_exit_of_a_failed_one() {
             }
             if started.elapsed() > Duration::from_secs(15) {
                 child.kill().unwrap();
-                panic!("still running with a full stderr, starts: {starts}");
+                panic!("still running with a full stderr, expected exit code {code}");
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(status.success(), starts);
+        assert_eq!(status.code(), Some(code));
+        let imported = fs::read_dir(&store).map_or(0, |entries| {
+            entries
+                .filter(|entry| entry.as_ref().unwrap().path().join("HEAD").exists())
+                .count()
+        });
+        assert_eq!(imported, [3, 2, 0][code as usize]);
         drop(log);
     }
 }

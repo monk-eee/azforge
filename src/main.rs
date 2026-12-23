@@ -1,3 +1,9 @@
+#![deny(
+    clippy::print_stderr,
+    clippy::dbg_macro,
+    reason = "a full stderr pipe would block the caller; use log::line"
+)]
+
 mod api;
 mod app_jwt;
 mod auth;

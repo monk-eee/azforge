@@ -227,6 +227,36 @@ mod tests {
         assert_eq!(lines[kept + 1..], ["later"], "{text}");
     }
 
+    /// Runs itself again, because the panic hook belongs to the whole process.
+    #[test]
+    fn a_panic_nobody_reads_does_not_block() {
+        const CHILD: &str = "LOG_TEST_PANICS";
+        if std::env::var_os(CHILD).is_some() {
+            catch_panics();
+            // More than a pipe holds.
+            let thread = std::thread::spawn(|| panic!("{}", "x".repeat(1 << 18)));
+            assert!(thread.join().is_err());
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "log::tests::a_panic_nobody_reads_does_not_block"])
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(30) {
+                child.kill().unwrap();
+                panic!("the panic waited for its pipe");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(child.wait().unwrap().success());
+    }
+
     #[test]
     fn a_flush_finishes_a_full_queue_for_a_slow_reader() {
         let (log, read) = start(|| std::thread::sleep(Duration::from_millis(2)), 20);

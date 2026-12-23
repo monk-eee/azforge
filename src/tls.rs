@@ -136,10 +136,10 @@ impl Options {
                     #[cfg(unix)]
                     fs::File::open(&root)?.sync_all()?;
                     fs::remove_dir_all(&pending)?;
-                    eprintln!(
+                    crate::log::line(format!(
                         "Made a new HTTPS certificate. Running clients need the new trust file: {}",
                         path.display()
-                    );
+                    ));
                 }
             }
             prepared.config.alpn_protocols = vec![b"http/1.1".to_vec()];
