@@ -35,6 +35,8 @@ Your data and configuration files work as they are.
   contents follow the folder itself. The entries are the same, but if a listing
   has several pages, each page can hold different ones than on 0.1.0.
 
+The FSTOP pack hasn't been tested with 0.1.1 yet.
+
 ### Access
 
 - The Git and REST port now answers only to names it knows. IP addresses,
