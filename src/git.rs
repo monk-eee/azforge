@@ -110,15 +110,20 @@ pub async fn seed(
 ) -> io::Result<crate::catalog::Catalog> {
     use futures_util::StreamExt;
     let path = root.to_owned();
-    let bare = definitions
-        .iter()
-        .filter(|d| matches!(d.source, Some(crate::import::Source::Bare(_))))
-        .map(|d| d.id.clone())
-        .collect::<Vec<_>>();
-    let (store_lock, imports) = exec::spawn_blocking(move || {
+    let ids = |wanted: fn(&crate::import::Source) -> bool| -> Vec<String> {
+        definitions
+            .iter()
+            .filter(|d| d.source.as_ref().is_some_and(wanted))
+            .map(|d| d.id.clone())
+            .collect()
+    };
+    let every = ids(|_| true);
+    let bare = ids(|source| matches!(source, crate::import::Source::Bare(_)));
+    let (store_lock, new, imports) = exec::spawn_blocking(move || {
         // Locking also clears away imports that never finished.
         let lock = lock_store(&path)?;
-        Ok::<_, io::Error>((lock, not_imported(&path, &bare)))
+        let new = not_imported(&path, &every);
+        Ok::<_, io::Error>((lock, new, not_imported(&path, &bare)))
     })
     .await
     .map_err(io::Error::other)??;
@@ -140,11 +145,19 @@ pub async fn seed(
         .collect::<Vec<_>>()
         .await;
     rows.sort_unstable_by_key(|(index, _)| *index);
-    Ok(catalog.attach(
-        rows.into_iter()
-            .map(|(_, row)| row)
-            .collect::<io::Result<_>>()?,
-    ))
+    let repos = rows
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect::<io::Result<_>>()?;
+    if new > 0 {
+        let noun = if new == 1 {
+            "repository"
+        } else {
+            "repositories"
+        };
+        crate::log::line(format!("Imported {new} {noun}"));
+    }
+    Ok(catalog.attach(repos))
 }
 
 async fn open(
@@ -424,10 +437,10 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     let folders = incoming.iter().map(|path| (path, fs::remove_dir_all(path)));
     for (path, result) in files.chain(folders) {
         if let Err(e) = result {
-            eprintln!(
+            crate::log::line(format!(
                 "could not remove {}, left by an interrupted Git ({e}); trying again at the next start",
                 path.display()
-            );
+            ));
         }
     }
     Ok(())
@@ -792,7 +805,7 @@ impl Repo {
             }
             .await;
             if result.is_err() {
-                eprintln!("Git maintenance failed for {}", repo.id);
+                crate::log::line(format!("Git maintenance failed for {}", repo.id));
             }
             // A push that couldn't schedule its own index did so because of
             // this guard. Release it first, so that push is seen here.
@@ -821,7 +834,7 @@ impl Repo {
                 };
                 if repo.history.take_needs_graph() && repo.write_index().await.is_err() {
                     repo.history.changed();
-                    eprintln!("Git path indexing failed for {}", repo.id);
+                    crate::log::line(format!("Git path indexing failed for {}", repo.id));
                     return;
                 }
             }

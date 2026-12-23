@@ -26,6 +26,8 @@
   start. Your repositories are not affected. Don't start Azforge while you run
   your own Git command on its data directory: it could remove that command's
   unfinished files too.
+- Azforge no longer stops answering when nothing reads its stderr. Imports log
+  one line in total instead of two for each repository.
 
 ### Upgrading from 0.1.0
 

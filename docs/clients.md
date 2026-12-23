@@ -116,7 +116,10 @@ GitHub contents show `submodule`, while Git trees and Azure items show
 Invalid UTF-8 in commit authors, messages and filenames is displayed
 as U+FFFD (`�`). These names aren't reversible; use Git to access the
 original bytes. Binary file content still needs a raw or base64 read.
-Progress goes to stderr.
+Azforge logs to stderr: progress for long imports, one line when they are done,
+and errors. It never waits for a program that doesn't read them. Lines that
+don't fit are dropped, and the log says how many. The start-up JSON line goes to
+stdout and is never dropped.
 If you stop it, start again with the same arguments. After a successful
 import, you can remove the source. Later pushes change only the managed copy.
 
