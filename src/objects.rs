@@ -506,6 +506,59 @@ struct Entry<'a> {
     r#type: &'a str,
 }
 
+/// Takes an object's data to keep. gix may return it with more room than the
+/// data needs, so give that back.
+pub(crate) fn keep(object: impl Into<gix::ObjectDetached>) -> Vec<u8> {
+    let mut data = object.into().data;
+    data.shrink_to_fit();
+    data
+}
+
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn kept_objects_use_only_the_memory_they_need() {
+    use std::{io::Write, process};
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let git = |args: &[&str], input: &str| {
+        let mut child = process::Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet", "--bare", "."], "");
+    let lines = |count: usize| -> String {
+        let lines = (0..count).map(|i| format!("{:x}\n", i * i * 7919));
+        lines.collect()
+    };
+    let blob = |count| git(&["hash-object", "-w", "--stdin"], &lines(count));
+    let (large_blob, small_blob) = (blob(60_000), blob(3_000));
+    let tree = |count: usize| {
+        let rows = (0..count).map(|i| format!("100644 blob {small_blob}\t{i:06}\n"));
+        git(&["mktree"], &rows.collect::<String>())
+    };
+    let (large_tree, small_tree) = (tree(18_000), tree(600));
+    let ids = format!("{large_blob} a\n{small_blob} a\n{large_tree} b\n{small_tree} b\n");
+    git(&["pack-objects", "--quiet", "objects/pack/pack"], &ids);
+    git(&["prune-packed", "--quiet"], "");
+
+    let db = gix::open(temp.path()).unwrap();
+    for small in [&small_blob, &small_tree] {
+        let object = || db.find_object(id(small).unwrap()).unwrap();
+        let room = |data: &Vec<u8>| data.capacity() - data.len();
+        assert!(room(&object().detach().data) > 1_000_000);
+        assert!(room(&keep(object())) < 1024);
+    }
+}
+
 /// A directory being read, and how far.
 #[derive(Clone)]
 struct Level {
@@ -558,7 +611,7 @@ impl Walk {
             self.levels.push(Level {
                 prefix,
                 lossy,
-                data: Arc::new(tree.detach().data),
+                data: Arc::new(keep(tree)),
                 read: 0,
             });
         }

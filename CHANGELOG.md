@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2
+
+Listing deeply nested folders used far more memory than needed. This release
+fixes that and changes nothing else in the server.
+
+**Upgrading from 0.1.1:** stop Azforge, replace the binary or image and start it
+with the same options. Your data and configuration files work as they are. If
+you still use 0.1.0, read the notes for 0.1.1 as well.
+
+The FSTOP pack hasn't been tested with 0.1.2 yet.
+
 ## 0.1.1
 
 This release limits who can talk to Azforge, lets you replace an HTTPS
