@@ -331,9 +331,13 @@ readable repository without the necessary permission returns 403.
 Only one GitHub App installation per owner is supported. A second
 `[[github]]` for the same owner prevents startup.
 With `--data-dir`, `.azforge-grants` preserves grant fingerprints,
-scope and absolute expiry, not bearer values. If another program holds the
-file open, `.azforge-grants.next` contains the latest committed snapshot
-and takes precedence on restart. Keep both files together. A failed write
+scope and absolute expiry, not bearer values. While Azforge runs, or after
+it was killed, `.azforge-grants.next` can hold newer changes, which are read
+as well on restart. Keep both files together. To go back to version 0.1.0,
+stop Azforge normally first. That folds the changes into `.azforge-grants`,
+which 0.1.0 can read. If Azforge was killed, 0.1.0 may say that it can't read
+`.azforge-grants.next` and refuse to start, so that revoked tokens stay revoked.
+Start the newer version once more and stop it normally. A failed write
 returns 500; a failed revocation still blocks the token in memory but
 may not survive restart. Protect the data directory against modification.
 If the grant file is damaged, restore both files from a consistent backup
