@@ -5,6 +5,10 @@
 - On Windows, a clone or fetch no longer fails, or misses a branch or tag, while
   Git is packing refs. If the list still isn't complete after a few retries, the
   client gets `503` and can try again.
+- Issuing or revoking a GitHub installation token no longer slows down when
+  thousands are live. To go back to an older version afterwards, stop Azforge
+  normally first. If it was killed, an older version may refuse to start; start
+  this version once more and stop it normally.
 
 ## 0.1.1
 

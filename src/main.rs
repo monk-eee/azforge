@@ -491,6 +491,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         transport::serve(listener, service, stop.clone(), tls.map(|t| t.acceptor)),
         transport::serve(admin_listener, admin_router, stop.clone(), None)
     )?;
+    auth::close(&app).await;
     for repo in app.repos.rows() {
         repo.stop_background();
     }
