@@ -385,12 +385,20 @@ fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> St
         .args(args)
         .output()
         .unwrap();
-    assert_eq!(
-        result.status.success(),
-        success,
-        "{args:?} {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    if result.status.success() != success {
+        for line in String::from_utf8_lossy(&result.stderr).lines() {
+            if line.contains("packet:")
+                && (line.contains(" HEAD")
+                    || line.contains("refs/heads/")
+                    || line.contains("want ")
+                    || line.contains("not our ref")
+                    || line.contains("command="))
+            {
+                eprintln!("{line}");
+            }
+        }
+        panic!("synthetic Git operation failed: {}", args[0]);
+    }
     String::from_utf8(if success {
         result.stdout
     } else {

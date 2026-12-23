@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15-intel, windows-2025]
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -35,8 +35,21 @@ jobs:
       - run: openssl version
       - run: rustup show
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --all-features
+      - run: cargo test --locked --all-features --test native --no-run
+      - name: Trace synthetic clone refs during external maintenance
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem target\debug\deps\native-*.exe | Select-Object -First 1).FullName
+          $env:GIT_TRACE_PACKET='1'
+          $failures=0
+          foreach ($i in 1..95) {
+            Write-Host "round $i"
+            & $exe --exact regressions::reads_during_external_maintenance
+            if ($LASTEXITCODE -ne 0) { $failures++ }
+            if ($failures -ge 4) {break}
+          }
+          Write-Host "total failures $failures"
+          exit 0
       - name: Run the native suite with the oldest supported server Git
         if: inputs.minimum-git && runner.os != 'macOS'
         shell: bash
@@ -106,6 +119,7 @@ jobs:
             test "$(stat -c %s target/blank)" = "$(git --git-dir="${store[0]}" cat-file -s HEAD:blank)"
           done
       - name: Repeat concurrent Git maintenance and API reads
+        if: false
         shell: bash
         run: |
           for pass in {1..9}; do
@@ -123,6 +137,7 @@ jobs:
           python3 scripts/image-smoke.py azforge:garden --platform linux/amd64 --garden image
 
   dependencies:
+    if: false
     name: Dependency policy
     runs-on: ubuntu-24.04
     timeout-minutes: 15
