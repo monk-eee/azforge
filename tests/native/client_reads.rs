@@ -421,17 +421,34 @@ fn whole_trees_match_git_in_order_and_across_pages() {
 fn listing_finishes_with_a_hundred_thousand_folders_side_by_side() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
-    let mut data = b"blob\nmark :1\ndata 1\nx\ncommit refs/heads/wide\ncommitter Val <val@example.invalid> 1700000000 +0000\ndata 1\nx\n".to_vec();
-    for i in 0..100_000 {
-        data.extend(format!("M 100644 :1 {i:06}/a\n").as_bytes());
-    }
-    load(&dir.path().join("gh-docs"), &data);
+    let repo = dir.path().join("gh-docs");
+    // All the same folder, outside a pack. That is one file to read, not
+    // 100,000. fast-import would take minutes to list this many side by side.
+    let folder = git(&repo, "", &["rev-parse", "HEAD:docs"], true);
+    let rows: String = (0..100_000)
+        .map(|i| format!("040000 tree {folder}\t{i:06}\n"))
+        .collect();
+    let mut child = Command::new("git")
+        .current_dir(&repo)
+        .arg("mktree")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(rows.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let root = String::from_utf8(output.stdout).unwrap();
+    let commit = git(&repo, "", &["commit-tree", root.trim(), "-m", "wide"], true);
+    git(&repo, "", &["update-ref", "refs/heads/wide", &commit], true);
     let token = app.token(json!({}));
     let tree = app.get("/repos/octo/docs/git/trees/wide?recursive=1", &token, 200);
     let rows = tree["tree"].as_array().unwrap();
     assert_eq!((rows.len(), &tree["truncated"]), (100_000, &json!(true)));
     assert_eq!(rows[99_998]["path"], "049999");
-    assert_eq!(rows[99_999]["path"], "049999/a");
+    assert_eq!(rows[99_999]["path"], "049999/index.md");
 }
 
 #[test]

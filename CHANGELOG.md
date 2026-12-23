@@ -15,6 +15,9 @@
 - Azure commit batches of more than 1,000 commits are sent as Git finds them,
   so they use little memory. A history page can take up to 64 MiB, far more
   than 1,000 ordinary commits; above that, the error suggests a smaller page.
+- Listing every file of a GitHub repository is much faster when many of its
+  folders are identical and not packed yet.
+- Reading files and listing folders can use much less memory.
 
 ## 0.1.1
 
