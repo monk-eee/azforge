@@ -324,7 +324,7 @@ async fn open(
     let path = dir.clone();
     let (objects, indexed) = exec::spawn_blocking(move || {
         let indexed = has_path_index(&path);
-        gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+        gix::ThreadSafeRepository::open_opts(path, crate::objects::options())
             .map(|objects| (objects, indexed))
     })
     .await

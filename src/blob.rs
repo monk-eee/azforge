@@ -30,7 +30,11 @@ pub async fn open(repo: &Repo, sha: &str) -> Result<(u64, Body), S> {
             // GitHub's ordinary contents tier ends at 1 MiB. Above it avoid
             // gix's whole-object allocation; cat-file streams the same immutable id.
             let data = if h.size() <= INLINE as u64 {
-                Some(crate::objects::keep(db.find_object(oid)?))
+                match db.find_object(oid) {
+                    Ok(object) => Some(crate::objects::keep(object)),
+                    Err(e) if e.is_resource_exhausted() => None,
+                    Err(e) => return Err(e.into()),
+                }
             } else {
                 None
             };

@@ -616,7 +616,14 @@ fn summary(r: &Repo, app: &crate::Forge) -> Value {
     repo
 }
 
-pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
+pub async fn admin(app: State<Shared>, req: Request) -> Reply {
+    explorer(app, req).await.map_err(|status| match status {
+        TOO_LARGE | crate::objects::NEEDS_MEMORY => S::UNPROCESSABLE_ENTITY,
+        status => status,
+    })
+}
+
+async fn explorer(State(app): State<Shared>, req: Request) -> Reply {
     if req.method() != Method::GET {
         return Err(S::METHOD_NOT_ALLOWED);
     }
@@ -715,11 +722,7 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
                 start.try_into().map_err(|_| S::BAD_REQUEST)?,
                 None,
             )
-            .await
-            .map_err(|status| match status {
-                TOO_LARGE => S::UNPROCESSABLE_ENTITY,
-                status => status,
-            })?;
+            .await?;
             let next = (rows.len() > 50).then_some(start + 50);
             rows.truncate(50);
             let rows: Vec<_> = rows

@@ -11,6 +11,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Marks an object that `options` keeps gix from reading. Clients see 422.
+pub(crate) const NEEDS_MEMORY: S = S::NOT_EXTENDED;
+
+/// An object can be stored as a change to a much larger one, which gix then
+/// holds in memory too. This is far more than ordinary folders, commits and the
+/// small files we read this way need, so it stops only what could use up the
+/// server's memory. Git reads those files instead.
+pub(crate) fn options() -> gix::open::Options {
+    gix::open::Options::isolated().config_overrides(["gitoxide.objects.allocLimit=256m"])
+}
+
 fn missing<T>(_: T) -> S {
     S::NOT_FOUND
 }
@@ -72,14 +83,13 @@ impl Repo {
             // a missing object or a failed open (delete-pending on Windows).
             // Confirm misses against an independent ODB before returning 404.
             if result.as_ref().is_err_and(ReadError::needs_fresh_pack_list) {
-                let fresh = gix::open::Options::isolated()
-                    .open(db.git_dir())
-                    .map_err(failure)?;
+                let fresh = options().open(db.git_dir()).map_err(failure)?;
                 result = f(&fresh);
             }
             result.map_err(|error| match error {
                 ReadError::ObjectMissing => S::NOT_FOUND,
                 ReadError::Request(status) => status,
+                ReadError::Git(e) if e.is_resource_exhausted() => NEEDS_MEMORY,
                 ReadError::Git(e) => failure(e),
             })
         })

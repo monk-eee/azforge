@@ -218,6 +218,8 @@ and a hint to ask for fewer. The server needs about twice that size while it
 prepares a page. After several large pages it can keep more than that for a
 while. Azure batches of more than 1,000 commits are sent as Git finds them and
 have no such limit in total.
+A folder that needs more than 256 MiB of memory to read also gets `422`. Ordinary
+ones need far less. You can still clone the repository.
 GitHub `/git/refs/heads` and `/git/matching-refs/{ref}` return the whole
 matching set, not a page. GitHub directory contents default to 1,000 children;
 use Git trees for larger directories. Check `truncated` on recursive trees.
