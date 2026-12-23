@@ -37,7 +37,7 @@ pub struct Options {
     /// Generate a local development certificate for HTTPS
     #[arg(long)]
     tls_generate: bool,
-    /// Additional names on the generated certificate (repeatable, up to 64; wildcards count once)
+    /// Additional names on the generated certificate (repeatable; one wildcard such as *.example.com covers many)
     #[arg(long, requires = "tls_generate", value_delimiter = ',')]
     tls_host: Vec<String>,
     /// Generate a directly trusted certificate instead of a local CA
@@ -143,11 +143,6 @@ impl Options {
                         {
                             io::Error::other(format!("generated certificate: {e}; {REPLACE}"))
                         }
-                        TlsError::TooManySans => io::Error::other(format!(
-                            "a generated certificate takes at most 64 --tls-host names, not {}; \
-                         one wildcard such as *.example.com covers many",
-                            hosts.len()
-                        )),
                         e => io::Error::other(e),
                     })?;
                 #[cfg(unix)]

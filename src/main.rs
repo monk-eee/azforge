@@ -301,6 +301,7 @@ static CPUS: std::sync::LazyLock<usize> =
 
 fn main() -> std::process::ExitCode {
     log::catch_panics();
+    log::catch_accept_errors();
     let result = run();
     if let Err(error) = &result {
         log::line(format!("Azforge could not start: {error}"));
