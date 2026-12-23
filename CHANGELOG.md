@@ -2,8 +2,7 @@
 
 ## 0.1.3
 
-<!-- RELEASE BLOCKER: replace DATE and remove this line. -->
-Released on DATE.
+Released on RELEASE BLOCKER: DATE.
 
 Clones and fetches on Windows no longer fail, or miss a branch, while Git is
 packing refs. Large requests need far less memory, and GitHub tokens stay quick
@@ -16,16 +15,18 @@ Most setups need no change. Check these if they apply to you:
 - **Pages with huge commit messages.** If the commits on one page have more than
   64 MiB of text, you now get `422`. Ask for fewer at a time. 1,000 commits of the
   Linux kernel have under 2 MiB.
-- **Azure batches of more than 1,000 commits.** `count` now comes after `value`.
-  If Git fails halfway, the connection closes early and the JSON is incomplete.
+- **Azure batches that ask for more than 1,000 commits.** `count` now comes after
+  `value`. If Git fails halfway, the connection closes early and the JSON is
+  incomplete.
 - **Many slow HTTPS clients.** At most 128 can be connecting at once. When that
   many are waiting, the oldest makes room for a new one.
 - **Clones on Windows can get `503`** if the list of branches still isn't
   complete after a few retries. Run the command again. Before, the clone could
   fail or miss a branch without saying so.
 - **Going back to an older version.** Stop Azforge normally first. After a kill,
-  an older version can refuse to start, with an error about a GitHub
-  installation. Then start 0.1.3 once more, stop it normally and try again.
+  an older version can refuse to start and say that it cannot read
+  `.azforge-grants.next`. Don't move or delete that file, whatever the message
+  says. Start 0.1.3 once more, stop it normally and try again.
 
 ### Upgrading from 0.1.1 or 0.1.2
 
@@ -37,9 +38,9 @@ The FSTOP pack hasn't been tested with 0.1.3 yet.
 
 ### Less memory
 
-- Azure batches of more than 1,000 commits are sent as Git finds them. 50,000
-  commits of the Linux kernel took 2 GB before and take 16 MB now, in half the
-  time.
+- Azure batches that ask for more than 1,000 commits are sent as Git finds them.
+  50,000 commits of the Linux kernel took 2 GB before and take 16 MB now, in half
+  the time.
 - A page of 1,000 commits needs about half as much memory as before.
 
 ### Faster
@@ -58,6 +59,11 @@ The FSTOP pack hasn't been tested with 0.1.3 yet.
 - If `--tls-replace` stops halfway, Azforge no longer says that nothing has
   changed when it has already replaced the trust file. Trying again with a
   mistake in the options no longer brings the old certificate back.
+
+### Log
+
+- If the log can't be written, for example because the disk is full, it later
+  says how many lines are missing.
 
 ## 0.1.2
 
