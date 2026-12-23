@@ -6,6 +6,12 @@
   `localhost`, container names and your configured names still work. Add
   others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
 - Both ports refuse requests sent by web pages from other sites.
+- `--tls-replace` makes a new generated certificate and trust file and keeps
+  your repositories and tokens. Use it to change the names on a directly
+  trusted certificate or replace an expired one. Running clients need the new
+  trust file. On 0.1.0, [delete two files instead](https://github.com/monk-eee/azforge/blob/main/docs/clients.md#replace-a-generated-certificate).
+- `--tls-self-signed` accepts wildcard names such as
+  `--tls-host '*.example.com'`.
 - Azforge says when the public sample logins work on your own repositories. Set
   `sample_logins` for either provider, or `--sample-logins` with `--import`, to
   keep them without the message or turn them off.
