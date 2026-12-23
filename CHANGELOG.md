@@ -9,15 +9,30 @@
   thousands are live. To go back to an older version afterwards, stop Azforge
   normally first. If it was killed, an older version may refuse to start; start
   this version once more and stop it normally.
+- A generated certificate is no longer limited to 64 `--tls-host` names. It can
+  now be up to 32 KiB, which is about 800 names of 35 characters.
 - If `--tls-replace` stops halfway, Azforge no longer says that nothing has
   changed when it has already replaced the trust file. Trying again with a
   mistake in the options no longer brings the old certificate back.
 - Azure commit batches of more than 1,000 commits are sent as Git finds them,
   so they use little memory. A history page can take up to 64 MiB, far more
   than 1,000 ordinary commits; above that, the error suggests a smaller page.
+- With HTTPS, at most 128 clients can be connecting at once. When that many are
+  waiting, the oldest makes room for a new one, so clients that connect and send
+  nothing can't use up all of the server's connections.
 - Listing every file of a GitHub repository is much faster when many of its
   folders are identical and not packed yet.
-- Reading files and listing folders can use much less memory.
+
+## 0.1.2
+
+Listing deeply nested folders used far more memory than needed. This release
+fixes that and changes nothing else in the server.
+
+**Upgrading from 0.1.1:** stop Azforge, replace the binary or image and start it
+with the same options. Your data and configuration files work as they are. If
+you still use 0.1.0, read the notes for 0.1.1 as well.
+
+The FSTOP pack hasn't been tested with 0.1.2 yet.
 
 ## 0.1.1
 

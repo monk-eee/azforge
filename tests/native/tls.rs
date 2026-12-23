@@ -653,7 +653,7 @@ fn an_expired_certificate_is_replaced_only_on_request_and_never_over_a_key() {
 }
 
 #[test]
-fn a_wildcard_works_with_either_certificate_and_names_are_limited_to_64() {
+fn a_wildcard_works_with_either_certificate_and_names_are_limited_by_size() {
     for (mode, trust) in [
         (Some("--tls-self-signed"), "azforge-leaf.pem"),
         (None, "azforge-ca.pem"),
@@ -682,14 +682,20 @@ fn a_wildcard_works_with_either_certificate_and_names_are_limited_to_64() {
         let mut flags = vec!["--tls-generate"];
         flags.extend(mode);
         flags.push("--tls-host");
-        let (most, over) = (names(64), names(65));
+        let many = names(100);
+        // Over 32 KiB in the certificate, but short enough for Windows' limit
+        // on a command line.
+        let over = (0..5000)
+            .map(|n| format!("h{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
         let store = tmp.path().join("many");
         let error = refused(&[&flags[..], &[&over]].concat(), &store);
         assert!(
-            error.contains("64") && error.contains("wildcard"),
+            error.contains("32 KiB") && error.contains("wildcard"),
             "{error}"
         );
-        Server::with_args(&store, None, None, &[&flags[..], &[&most]].concat());
+        Server::with_args(&store, None, None, &[&flags[..], &[&many]].concat());
     }
 }
 
@@ -755,4 +761,68 @@ fn a_supplied_key_may_be_linked_and_a_readable_one_gets_a_warning() {
         let error = String::from_utf8(result.stderr).unwrap();
         assert!(error.contains("must not overlap"), "{error}");
     }
+}
+
+#[test]
+fn a_silent_connection_does_not_hold_up_another_client() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let mut server = Server::with_args(tmp.path(), None, None, &["--tls-generate"]);
+    let mut silent = std::net::TcpStream::connect(&server.git["https://".len()..]).unwrap();
+    let trust = fs::read(tmp.path().join("azforge-ca.pem")).unwrap();
+    trusting(&mut server, &trust, &[]);
+    let ready = format!("{}/readyz", server.git);
+    assert_eq!(server.http.get(ready).send().unwrap().status(), 200);
+    // It was open and waiting all that time.
+    silent
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let error = silent.read(&mut [0]).unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_client_that_cannot_be_accepted_is_logged_and_retried() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let (store, log) = (tmp.path().join("store"), tmp.path().join("log"));
+    let serve = Server::command();
+    // Not enough open files for the 128 clients that may be connecting at once.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -n 128 && exec \"$@\"", "sh"])
+        .arg(serve.get_program())
+        .args(serve.get_args())
+        .args(["--tls-generate", "--port", "0", "--admin-port", "0"])
+        .args(["--shutdown-on-stdin-eof", "--data-dir"])
+        .arg(&store)
+        .stderr(fs::File::create(&log).unwrap());
+    for (name, _) in serve.get_envs() {
+        cmd.env_remove(name);
+    }
+    let mut server = Server::launch(cmd);
+    let address = server.git["https://".len()..].to_owned();
+    let silent: Vec<_> = (0..140)
+        .map(|_| std::net::TcpStream::connect(&address).unwrap())
+        .collect();
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&log).unwrap().contains("; retrying") {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(silent);
+    let trust = fs::read(store.join("azforge-ca.pem")).unwrap();
+    trusting(&mut server, &trust, &[]);
+    let ready = format!("{}/readyz", server.git);
+    assert_eq!(server.http.get(ready).send().unwrap().status(), 200);
+    drop(server);
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("listener accept failed ("), "{text}");
+    // The silent clients never finished connecting, which isn't logged.
+    assert!(!text.contains("handshake"), "{text}");
 }

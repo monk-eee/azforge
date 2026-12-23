@@ -14,7 +14,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use azuniverse_runtime::{Shutdown, exec};
+use azuniverse_runtime::{Shutdown, TlsConnection, TlsListener, exec};
 use futures_util::{StreamExt, TryStreamExt};
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -29,7 +29,7 @@ use tokio::{
 };
 use tokio_util::io::StreamReader;
 
-type TlsReader = BufReader<ReadHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>>;
+type TlsReader = BufReader<ReadHalf<TlsConnection>>;
 
 // Hyper deliberately stops polling for EOF with half_close enabled. Keep
 // that behaviour for Git but let history reads observe a disconnected peer.
@@ -146,6 +146,31 @@ async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut(
     }
 }
 
+enum Listener {
+    Plain(TcpListener),
+    Tls(TlsListener),
+}
+
+enum Incoming {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<TlsConnection>),
+}
+
+impl Listener {
+    async fn next(&mut self) -> Incoming {
+        match self {
+            Self::Plain(listener) => {
+                let (stream, _) = accept(|| listener.accept()).await;
+                if let Err(e) = stream.set_nodelay(true) {
+                    crate::log::line(format!("TCP_NODELAY unavailable ({:?})", e.kind()));
+                }
+                Incoming::Plain(stream)
+            }
+            Self::Tls(listener) => Incoming::Tls(Box::new(listener.next().await.0)),
+        }
+    }
+}
+
 pub async fn serve(
     listener: TcpListener,
     router: Router,
@@ -154,39 +179,36 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let router = router.layer(axum::middleware::from_fn(history));
     let (drain, open) = watch::channel(());
+    let mut listener = match tls {
+        Some(tls) => Listener::Tls(TlsListener::new(listener, tls)),
+        None => Listener::Plain(listener),
+    };
     loop {
         tokio::select! {
             () = stop.wait() => break,
-            (stream, _) = accept(|| listener.accept()) => {
-                if let Err(e) = stream.set_nodelay(true) {
-                    crate::log::line(format!("TCP_NODELAY unavailable ({:?})", e.kind()));
-                }
-                let tls = tls.clone();
+            incoming = listener.next() => {
                 let router = router.clone();
                 let stopping = stop.clone();
                 let guard = open.clone();
                 drop(exec::spawn_balanced(async move {
                     let _guard = guard;
-                    if let Some(tls) = tls {
-                        let handshake = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream));
-                        let result = tokio::select! {
-                            () = stopping.wait() => return,
-                            result = handshake => result,
-                        };
-                        if let Ok(Ok(stream)) = result {
-                            let name = TlsName(stream.get_ref().1.server_name().map(Into::into));
-                            let (read, write) = tokio::io::split(stream);
+                    match incoming {
+                        Incoming::Plain(stream) => {
+                            let (read, write) = stream.into_split();
+                            connection(Peer::Tcp(Arc::new(read)), write, router, stopping).await;
+                        }
+                        Incoming::Tls(stream) => {
+                            let name = TlsName(stream.get_ref().get_ref().1.server_name().map(Into::into));
+                            let (read, write) = tokio::io::split(*stream);
                             let peer = Peer::Tls(Arc::new(Mutex::new(BufReader::with_capacity(1, read))));
                             connection(peer, write, router.layer(axum::Extension(name)), stopping).await;
                         }
-                    } else {
-                        let (read, write) = stream.into_split();
-                        connection(Peer::Tcp(Arc::new(read)), write, router, stopping).await;
                     }
                 }));
             }
         }
     }
+    // This also ends the handshakes that are still waiting.
     drop(listener);
     drop(open);
     drain.closed().await;
