@@ -62,7 +62,8 @@ is queued. A preview still needs all checks, six archives and both image tests t
    tag on exactly the previewed commit. It publishes the preview's files in a few
    minutes and needs no Mac. It stops if that commit has no passed preview, if the
    preview's files have expired (after 90 days) or if the version is already
-   released. If a job fails, fix the cause and choose **Re-run failed jobs**.
+   released. The release page links to the preview, because the signed
+   provenance names the tag's run, which only fetched the files. If a job fails, fix the cause and choose **Re-run failed jobs**.
    `latest` never moves back to an older version.
 4. From a clean directory, follow the [README](README.md) as a new user would,
    using the published downloads and image.

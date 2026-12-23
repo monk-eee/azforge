@@ -59,7 +59,7 @@ def passed_previews(api: Api, repository: str, commit: str) -> list[dict]:
             f"no passed preview of {commit}. Run the Release workflow on this commit, "
             "wait for it to pass, then rerun this job"
         )
-    return sorted(runs, key=lambda run: run["id"], reverse=True)
+    return sorted(runs, key=lambda run: run["created_at"], reverse=True)
 
 
 def uploads(api: Api, repository: str, run: dict, name: str) -> list[dict]:
@@ -71,7 +71,8 @@ def download(api: Api, repository: str, run: dict, name: str) -> io.BytesIO:
     items = uploads(api, repository, run, name)
     if not items:
         raise ValueError(f"preview {run['html_url']} has no {name} files")
-    item = max(items, key=lambda item: item["id"])
+    # A rerun keeps the files of earlier attempts. Artifact IDs aren't in time order.
+    item = max(items, key=lambda item: item["created_at"])
     if item["expired"]:
         raise ValueError(
             f"the {name} files of preview {run['html_url']} expired on {item['expires_at']}. "

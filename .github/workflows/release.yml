@@ -311,6 +311,8 @@ jobs:
     needs: metadata
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      by: ${{ steps.fetch.outputs.by }}
     permissions:
       actions: read
       contents: read
@@ -321,10 +323,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - shell: bash
-        run: >-
-          python3 scripts/preview.py --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA"
-          --version "$VERSION" --output dist --image azforge.oci.tar | tee -a "$GITHUB_STEP_SUMMARY"
+      - id: fetch
+        run: |
+          set -euo pipefail
+          by=$(python3 scripts/preview.py --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --version "$VERSION" --output dist --image azforge.oci.tar)
+          echo "$by" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "by=$by" >> "$GITHUB_OUTPUT"
       - name: Check the version inside the binary
         run: |
           tar -xzf "dist/azforge-$VERSION-x86_64-unknown-linux-gnu.tar.gz" azforge
@@ -402,10 +407,12 @@ jobs:
       - name: Publish verified assets with curated notes
         env:
           GH_TOKEN: ${{ github.token }}
+          TESTED_BY: ${{ needs.tested.outputs.by }}
         run: |
           set -euo pipefail
           awk -v heading="## $VERSION" '/^## / {show = $0 == heading; next} show' CHANGELOG.md > notes.md
           test -s notes.md
+          printf '\n%s\n' "$TESTED_BY" >> notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Azforge $VERSION" --notes-file notes.md dist/*
 
   # Its own job, so a failure here can be rerun. The publish job can't: the release already exists.

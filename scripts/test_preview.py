@@ -37,8 +37,10 @@ class PreviewTests(unittest.TestCase):
             "conclusion": "success",
             "head_sha": COMMIT,
             "head_repository": {"full_name": REPO},
+            "created_at": "2026-01-02T00:00:00Z",
         }
         self.partial = []
+        self.earlier = []
         # What GitHub says about each upload beyond its real digest.
         self.changes = {preview.BUNDLE: {}, preview.IMAGE: {}}
 
@@ -52,13 +54,15 @@ class PreviewTests(unittest.TestCase):
             packed[name] = data.getvalue()
 
         def api(path):
+            self.assertNotIn("/artifacts/99/", path, "took a file of an earlier attempt")
             for number, (name, data) in enumerate(packed.items()):
                 if path.endswith(f"/artifacts/{number}/zip"):
                     return data
                 if f"/runs/7/artifacts?name={name}&" in path:
                     digest = "sha256:" + hashlib.sha256(data).hexdigest()
                     item = {"id": number, "name": name, "digest": digest, "expired": False}
-                    return json.dumps({"artifacts": [{**item, **self.changes[name]}]}).encode()
+                    item |= {"created_at": "2026-01-02T03:00:00Z", **self.changes[name]}
+                    return json.dumps({"artifacts": [item, *self.earlier]}).encode()
             if "/artifacts?name=" in path:
                 return b'{"artifacts": []}'
             self.assertIn(f"head_sha={COMMIT}", path)
@@ -77,11 +81,19 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(self.image.read_bytes(), b"image")
 
     def test_skips_a_newer_preview_without_release_files(self):
-        self.partial = [{**self.preview, "id": 8, "html_url": "https://example.invalid/runs/8"}]
+        newer = {"id": 8, "html_url": "https://example.invalid/runs/8", "created_at": "2026-01-03T00:00:00Z"}
+        self.partial = [{**self.preview, **newer}]
         self.assertEqual(self.fetch(), self.preview["html_url"])
         self.preview = {**self.preview, "conclusion": "failure"}
         self.output, self.image = self.output.with_name("two"), self.image.with_name("two.tar")
         self.refuse("runs/8 has no release-preview files")
+
+    def test_takes_the_newest_file_after_a_rerun_even_if_its_id_is_lower(self):
+        for name in self.changes:
+            old = {"id": 99, "name": name, "digest": "", "expired": False, "created_at": "2026-01-02T02:00:00Z"}
+            self.earlier.append(old)
+        self.assertEqual(self.fetch(), self.preview["html_url"])
+        self.assertEqual(self.image.read_bytes(), b"image")
 
     def test_refuses_every_other_run(self):
         good = self.preview
