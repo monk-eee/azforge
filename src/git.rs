@@ -103,11 +103,18 @@ pub async fn seed(
 ) -> io::Result<crate::catalog::Catalog> {
     use futures_util::StreamExt;
     let path = root.to_owned();
-    let store_lock = Arc::new(
-        exec::spawn_blocking(move || lock_store(&path))
-            .await
-            .map_err(io::Error::other)??,
-    );
+    let imported: Vec<_> = definitions
+        .iter()
+        .filter(|d| d.source.is_some())
+        .map(|d| root.join(&d.id))
+        .collect();
+    let (store_lock, new) = exec::spawn_blocking(move || {
+        let lock = lock_store(&path)?;
+        let new = imported.iter().filter(|dir| !dir.exists()).count();
+        io::Result::Ok((Arc::new(lock), new))
+    })
+    .await
+    .map_err(io::Error::other)??;
     let imports = definitions
         .iter()
         .filter(|d| matches!(d.source, Some(crate::import::Source::Bare(_))))
@@ -129,11 +136,19 @@ pub async fn seed(
         .collect::<Vec<_>>()
         .await;
     rows.sort_unstable_by_key(|(index, _)| *index);
-    Ok(catalog.attach(
-        rows.into_iter()
-            .map(|(_, row)| row)
-            .collect::<io::Result<_>>()?,
-    ))
+    let repos = rows
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect::<io::Result<_>>()?;
+    if new > 0 {
+        let noun = if new == 1 {
+            "repository"
+        } else {
+            "repositories"
+        };
+        crate::log::line(format!("Imported {new} {noun}"));
+    }
+    Ok(catalog.attach(repos))
 }
 
 async fn open(
@@ -413,10 +428,10 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     let folders = incoming.iter().map(|path| (path, fs::remove_dir_all(path)));
     for (path, result) in files.chain(folders) {
         if let Err(e) = result {
-            eprintln!(
+            crate::log::line(format!(
                 "could not remove {}, left by an interrupted Git ({e}); trying again at the next start",
                 path.display()
-            );
+            ));
         }
     }
     Ok(())
@@ -781,7 +796,7 @@ impl Repo {
             }
             .await;
             if result.is_err() {
-                eprintln!("Git maintenance failed for {}", repo.id);
+                crate::log::line(format!("Git maintenance failed for {}", repo.id));
             }
             // A push that couldn't schedule its own index did so because of
             // this guard. Release it first, so that push is seen here.
@@ -810,7 +825,7 @@ impl Repo {
                 };
                 if repo.history.take_needs_graph() && repo.write_index().await.is_err() {
                     repo.history.changed();
-                    eprintln!("Git path indexing failed for {}", repo.id);
+                    crate::log::line(format!("Git path indexing failed for {}", repo.id));
                     return;
                 }
             }

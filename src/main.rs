@@ -13,6 +13,7 @@ mod git;
 mod hosts;
 mod identity;
 mod import;
+mod log;
 mod objects;
 mod pages;
 mod tls;
@@ -86,6 +87,13 @@ enum Cli {
     },
 }
 
+/// Like clap's own exit, but through the log so that it can't hang.
+fn refuse(error: clap::Error) -> ! {
+    log::line(error.to_string().trim_end());
+    log::flush();
+    std::process::exit(error.exit_code())
+}
+
 fn cli() -> Cli {
     let command = Cli::command().mut_subcommand("serve", |serve| {
         let known = serve
@@ -113,14 +121,13 @@ fn cli() -> Cli {
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
             {
-                clap::Error::raw(
+                refuse(clap::Error::raw(
                     clap::error::ErrorKind::InvalidValue,
                     format!(
                         "unknown or blank environment setting: {}\n",
                         key.escape_default()
                     ),
-                )
-                .exit();
+                ));
             }
         }
         serve.mut_args(|arg| {
@@ -153,11 +160,10 @@ fn cli() -> Cli {
         Err(error) if !error.use_stderr() => error.exit(),
         // hide_env_values only affects help. Clap's normal diagnostics can
         // also quote rejected values or reprint them in generated usage.
-        Err(error) => clap::Error::raw(
+        Err(error) => refuse(clap::Error::raw(
             error.kind(),
             "invalid or incomplete configuration; see azforge serve --help\n",
-        )
-        .exit(),
+        )),
     }
 }
 
@@ -286,12 +292,15 @@ static CPUS: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    log::catch_panics();
+    let result = run();
+    if let Err(error) = &result {
+        log::line(format!("Azforge could not start: {error}"));
+    }
+    log::flush();
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("Azforge could not start: {error}");
-            std::process::ExitCode::FAILURE
-        }
+        Err(_) => std::process::ExitCode::FAILURE,
     }
 }
 
@@ -366,7 +375,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         !app_keys.is_empty(),
         identity.is_some(),
     )? {
-        eprintln!("{warning}");
+        log::line(warning);
     }
     #[cfg(windows)]
     git::require_supported().await?;
