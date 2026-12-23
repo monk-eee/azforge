@@ -63,22 +63,28 @@ pub(super) async fn checked(
                 drop(stdin);
                 Ok(())
             },
-            inspect(stdout, prefix.clone(), matches(&filters, b"HEAD"))
+            inspect(stdout, prefix.clone())
         )
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         let status = child.0.wait().await.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         if !status.success() {
             return Err(S::BAD_REQUEST);
         }
-        let Some((body, names)) = listing else {
+        let Some((body, names, has_head)) = listing else {
             return Ok(None);
         };
+        let wants_head = matches(&filters, b"HEAD");
         let filters = filters.clone();
-        let expected = crate::objects::advertised_names(repo, move |name| {
+        let (expected, born) = crate::objects::advertised_names(repo, move |name| {
             tracked(name) && matches(&filters, name)
         })
-        .await?;
-        Ok((names.as_ref() == expected.as_ref()).then_some(body))
+        .await
+        .map_err(|_| S::SERVICE_UNAVAILABLE)?;
+        // Empty configured repositories have an unborn default branch.
+        Ok(
+            (has_head == (born && wants_head) && names.as_ref() == expected.as_ref())
+                .then_some(body),
+        )
     };
     if let Some(body) = attempt().await? {
         return Ok(body);
@@ -94,12 +100,12 @@ pub(super) async fn checked(
 async fn inspect(
     stdout: impl tokio::io::AsyncRead + Unpin,
     mut bytes: Vec<u8>,
-    mut needs_head: bool,
-) -> io::Result<Option<(Body, ring::digest::Digest)>> {
+) -> io::Result<Option<(Body, ring::digest::Digest, bool)>> {
     let mut input = BufReader::with_capacity(65536, stdout);
     let mut names = Context::new(&SHA256);
     let mut file = None;
     let mut valid = true;
+    let mut has_head = false;
     loop {
         let mut header = [0; 4];
         input.read_exact(&mut header).await?;
@@ -115,6 +121,9 @@ async fn inspect(
         );
         input.read_exact(&mut bytes[start..]).await?;
         let packet = &bytes[start..];
+        if packet.starts_with(b"unborn HEAD ") {
+            continue;
+        }
         if packet.get(40) != Some(&b' ') || packet[..40] == [b'0'; 40] {
             valid = false;
         } else {
@@ -123,7 +132,7 @@ async fn inspect(
                 .next()
                 .unwrap_or_default();
             if name == b"HEAD" {
-                needs_head = false;
+                has_head = true;
             } else if tracked(name) && !name.ends_with(b"^{}") {
                 names.update(name);
                 names.update(&[0]);
@@ -132,7 +141,9 @@ async fn inspect(
         if bytes.len() >= 256 * 1024 {
             if file.is_none() {
                 file = Some(File::from_std(
-                    tokio::task::spawn_blocking(tempfile::tempfile).await??,
+                    azuniverse_runtime::exec::spawn_blocking(tempfile::tempfile)
+                        .await
+                        .map_err(io::Error::other)??,
                 ));
             }
             if let Some(file) = &mut file {
@@ -141,7 +152,7 @@ async fn inspect(
             }
         }
     }
-    if !valid || needs_head {
+    if !valid {
         return Ok(None);
     }
     let body = if let Some(mut file) = file {
@@ -151,5 +162,5 @@ async fn inspect(
     } else {
         Body::from(bytes)
     };
-    Ok(Some((body, names.finish())))
+    Ok(Some((body, names.finish(), has_head)))
 }

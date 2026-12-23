@@ -938,12 +938,29 @@ fn unreadable_refs_never_reach_clone_or_prune() {
             .open(bare.join(name))
             .unwrap();
         assert_eq!(list(prefix).status(), 503, "{name}");
+        if name == "refs/heads/preview" {
+            for path in ["branches", "git/ref/heads/preview"] {
+                let response = app
+                    .http
+                    .get(format!("{}/repos/octo/docs/{path}", app.git))
+                    .bearer_auth(&token)
+                    .send()
+                    .unwrap();
+                assert!(response.status().is_server_error(), "{path}: {response:?}");
+            }
+        }
         drop(denied);
         let ok = list(prefix);
         assert_eq!(ok.status(), 200);
         assert!(ok.text().unwrap().contains(&format!("{value} {prefix}")));
     }
     git(dir.path(), &token, &["clone", &url, "client"], true);
+    git(
+        dir.path(),
+        &token,
+        &["-c", "protocol.version=0", "ls-remote", &url],
+        true,
+    );
     // Simulate a successful listing silently omitting a branch, with no
     // zero ID to detect. Never let --prune accept that incomplete answer.
     git(

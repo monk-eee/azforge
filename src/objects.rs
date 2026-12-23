@@ -150,6 +150,26 @@ fn changed() -> gix::Error {
 }
 
 impl PackedRefs {
+    fn stable_walk<T>(
+        &self,
+        db: &Repository,
+        walk: impl Fn(Option<&Buffer>) -> gix::Result<T>,
+    ) -> Result<T, ReadError> {
+        retry(|| {
+            let before = self.current(db)?;
+            let result = walk(before.as_deref())?;
+            // Loose files may have been packed and pruned during the walk.
+            // Discard the entire result, including any cursor hash.
+            let after = self.current(db)?;
+            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+            {
+                return Err(changed());
+            }
+            Ok(result)
+        })
+    }
+
     // File IDs can be reused, and some drives don't have stable ones, so two
     // files written within one timestamp tick can share a stamp. Read the file
     // each time until its stamp has outlived a tick; any later file then differs.
@@ -413,33 +433,29 @@ pub struct RefPage {
 pub(crate) async fn advertised_names(
     repo: &Repo,
     include: impl Fn(&[u8]) -> bool + Send + 'static,
-) -> Result<ring::digest::Digest, S> {
+) -> Result<(ring::digest::Digest, bool), S> {
     use gix::prelude::ReferenceExt;
     use ring::digest::{Context, SHA256};
     let cache = repo.packed_refs.clone();
+    let default = format!("refs/heads/{}", repo.default_branch);
     repo.read(move |db| {
-        retry(|| {
-            let before = cache.current(db)?;
+        cache.stable_walk(db, |packed| {
             let mut hash = Context::new(&SHA256);
+            let mut born = false;
             for row in db
                 .refs
-                .iter_packed(before.as_deref())
+                .iter_packed(packed)
                 .map_err(gix::Error::from_error)?
             {
                 let row = row?.attach(db);
                 let name = row.name().as_bstr();
+                born |= name == default.as_bytes();
                 if include(name) {
                     hash.update(name);
                     hash.update(&[0]);
                 }
             }
-            let after = cache.current(db)?;
-            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
-                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
-            {
-                return Err(changed());
-            }
-            Ok(hash.finish())
+            Ok((hash.finish(), born))
         })
     })
     .await
@@ -454,10 +470,8 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
         let _guard = &guard;
-        retry(|| {
+        cache.stable_walk(db, |packed| {
             use gix::prelude::ReferenceExt;
-            let before = cache.current(db)?;
-            let packed = before.as_deref();
             let mut rows = Vec::new();
             let mut index = 0;
             let mut hash = Context::new(&SHA256);
@@ -489,14 +503,6 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
                     rows.push((name, sha.to_string()));
                 }
                 index += 1;
-            }
-            // Loose files may have been packed and pruned during the walk.
-            // Discard the page, including its cursor hash.
-            let after = cache.current(db)?;
-            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
-                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
-            {
-                return Err(changed());
             }
             Ok(RefPage {
                 rows,
