@@ -612,6 +612,13 @@ pub(crate) fn git_command(dir: &Path) -> Command {
             "receive.denyDeleteCurrent=true",
             "-c",
             "receive.fsckObjects=true",
+            // Each of Git's threads compares a file with ten others, all in
+            // memory. With large text files that took 2 GB and three times as
+            // long, for a pack of the same size. Don't lower
+            // core.bigFileThreshold as well: it stops Git from storing or
+            // sending just the changes to such files.
+            "-c",
+            "pack.windowMemory=64m",
         ]);
     cmd
 }
