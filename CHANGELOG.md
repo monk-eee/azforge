@@ -17,7 +17,8 @@
 - Azure commit batches of more than 1,000 commits are sent as Git finds them,
   so they use little memory and arrive sooner. Smaller requests can hold up to
   64 MiB of commit text, far more than 1,000 ordinary commits need. Above that,
-  the error suggests asking for fewer.
+  the error suggests asking for fewer. A page of 1,000 commits needs about half
+  as much memory as before.
 - With HTTPS, at most 128 clients can be connecting at once. When that many are
   waiting, the oldest makes room for a new one, so clients that connect and send
   nothing can't use up all of the server's connections.

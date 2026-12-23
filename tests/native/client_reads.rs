@@ -544,3 +544,28 @@ fn a_history_page_that_takes_too_much_memory_says_what_to_do() {
     );
     assert_eq!(app.http.get(page).send().unwrap().status(), 422);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_history_page_needs_only_a_few_times_its_size() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let message = format!("Wordy\n\n{}", "x".repeat(1024 * 1024));
+    let mut data = Vec::new();
+    for i in 0..48 {
+        write!(data, "commit refs/heads/wordy\ncommitter Val <val@example.invalid> {} +0000\ndata {}\n{message}\n", 1_700_000_000 + i, message.len()).unwrap();
+    }
+    load(&dir.path().join("az-site"), &data);
+    let memory = |name: &str| -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", app.child.id())).unwrap();
+        let line = status.lines().find(|line| line.starts_with(name)).unwrap();
+        let kib = line.split_ascii_whitespace().nth(1).unwrap();
+        kib.parse::<usize>().unwrap() / 1024
+    };
+    let before = memory("VmRSS:");
+    let path = "/acme/site/_apis/git/repositories/docs/commits?searchCriteria.itemVersion.version=wordy&api-version=7.1";
+    assert_eq!(app.get(path, "azforge-reader", 200)["count"], 48);
+    let used = memory("VmHWM:") - before;
+    // The page has 48 MiB of text, which is held at most twice.
+    assert!(used < 48 * 3, "{used} MiB");
+}

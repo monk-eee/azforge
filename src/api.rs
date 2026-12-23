@@ -14,6 +14,20 @@ pub fn json_response(value: Value) -> Reply {
     Ok(Json(value).into_response())
 }
 
+/// Writes each row as soon as it is made, so that a long list isn't held once as
+/// values and again as text.
+pub fn json_rows(start: &str, rows: impl Iterator<Item = Value>, end: &str) -> Reply {
+    let mut out = start.as_bytes().to_vec();
+    for (i, row) in rows.enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, &row).map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    }
+    out.extend_from_slice(end.as_bytes());
+    Ok(([("content-type", "application/json")], out).into_response())
+}
+
 pub enum List {
     Refs,
     Items,
@@ -313,12 +327,8 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
         let filters = history_filters(param("author"), param("since"), param("until"))?;
         let path = q.get("path");
         let (commits, total) = browse::github_page(repo, &sha, &page, path, &filters).await?;
-        return page.reply(
-            &url,
-            q,
-            Value::Array(github_commits(app, repo, commits)),
-            total,
-        );
+        let rows = commits.into_iter().map(|c| github_commit(app, repo, &c));
+        return page.links(&url, q, json_rows("[", rows, "]")?, total);
     }
     if let Some(range) = op.strip_prefix("compare/") {
         return compare(app, repo, range, q, &url).await;
@@ -483,13 +493,6 @@ fn github_commit(app: &Forge, repo: &Repo, c: &browse::Commit) -> Value {
         "parents":parents,"commit":{"message":c.message,"tree":{"sha":c.tree},"author":c.author_json(),"committer":c.committer}})
 }
 
-fn github_commits(app: &Forge, repo: &Repo, commits: Vec<browse::Commit>) -> Vec<Value> {
-    commits
-        .iter()
-        .map(|c| github_commit(app, repo, c))
-        .collect()
-}
-
 async fn compare(app: &Forge, repo: &Repo, range: &str, q: &Params, url: &str) -> Reply {
     let range = percent_encoding::percent_decode_str(range)
         .decode_utf8()
@@ -524,18 +527,18 @@ async fn compare(app: &Forge, repo: &Repo, range: &str, q: &Params, url: &str) -
     let page = crate::pages::Github::new(q, 250)?;
     let remaining = ahead.saturating_sub(page.skip as usize);
     let count = remaining.min(page.size as usize);
-    let mut commits = github_commits(
-        app,
+    let commits = browse::history(
         repo,
-        browse::history(
-            repo,
-            &format!("{base}..{head}"),
-            count as u32,
-            (remaining - count).try_into().map_err(|_| S::BAD_REQUEST)?,
-            None,
-        )
-        .await?,
-    );
+        &format!("{base}..{head}"),
+        count as u32,
+        (remaining - count).try_into().map_err(|_| S::BAD_REQUEST)?,
+        None,
+    )
+    .await?;
+    let mut commits = commits
+        .into_iter()
+        .map(|c| github_commit(app, repo, &c))
+        .collect::<Vec<_>>();
     commits.reverse();
     // Compare exposes the first 300 changed files on the first page only.
     let files = if page.skip == 0 {
