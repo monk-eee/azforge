@@ -8,15 +8,21 @@ use axum::{
     extract::{Query, Request, State},
     http::{Method, StatusCode as S},
 };
+use futures_util::{Stream, TryStreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    io,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::{Mutex, OnceCell, Semaphore};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt},
+    sync::{Mutex, OnceCell, Semaphore},
+};
 
 type Walk = Arc<OnceCell<(Arc<str>, usize)>>;
 // Hold both the counts and the latest small pages for a 500-file build
@@ -24,10 +30,20 @@ type Walk = Arc<OnceCell<(Arc<str>, usize)>>;
 const CACHE_CELLS: usize = 1024;
 const MAX_CACHED_LOG: usize = 2 * 1024 * 1024 / CACHE_CELLS;
 
+/// The most commits that are held in memory at once. Only Azure's batch request
+/// can ask for more, and those are sent as Git finds them.
+pub const PAGE: u32 = 1000;
+/// What such a page may take. 1,000 commits of Linux take under 2 MiB, so this
+/// stops only pages with enormous commit messages.
+pub const PAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Marks a page above that. Clients see 422, so that they don't just retry.
+pub const TOO_LARGE: S = S::INSUFFICIENT_STORAGE;
+
 pub(crate) struct History {
     walks: Mutex<HashMap<String, Walk>>,
     slots: Semaphore,
     plain: Semaphore,
+    whole: Arc<Semaphore>,
     needs_graph: AtomicBool,
 }
 
@@ -37,6 +53,8 @@ impl History {
             walks: Mutex::default(),
             // An unfiltered page must not queue behind unrelated path searches.
             plain: Semaphore::new(4),
+            // These last as long as their client reads, so keep them apart.
+            whole: Arc::new(Semaphore::new(4)),
             // Native walks spend part of their lifetime starting Git and
             // waiting on pipes. Allow overlap without unbounded processes.
             slots: Semaphore::new((2 * *crate::CPUS).clamp(4, 16)),
@@ -98,7 +116,10 @@ impl History {
                         .acquire()
                         .await
                         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-                    (String::from_utf8_lossy(&repo.bytes(args).await?).into(), 0)
+                    (
+                        String::from_utf8_lossy(&repo.page(args, &[]).await?).into(),
+                        0,
+                    )
                 };
                 // Normally idle: this retries an index that failed to build.
                 if self.needs_graph() {
@@ -205,6 +226,42 @@ impl Selection<'_> {
     }
 }
 
+/// Reads commits in `LOG_FORMAT` one at a time.
+struct Records(Pin<Box<dyn AsyncBufRead + Send>>);
+
+impl Records {
+    fn new(body: axum::body::Body) -> Self {
+        let stream = body.into_data_stream().map_err(io::Error::other);
+        Self(Box::pin(tokio_util::io::StreamReader::new(stream)))
+    }
+
+    /// Returns false at the end.
+    async fn next(&mut self, record: &mut Vec<u8>) -> io::Result<bool> {
+        record.clear();
+        for i in 0..FIELDS {
+            let room = PAGE_BYTES - record.len() as u64;
+            let read = (&mut self.0).take(room).read_until(0, record).await?;
+            if record.last() != Some(&0) || read == 0 {
+                return if record.len() as u64 == PAGE_BYTES {
+                    Err(io::ErrorKind::FileTooLarge.into())
+                } else if i == 0 && read == 0 {
+                    Ok(false)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn failure(error: io::Error) -> S {
+    match error.kind() {
+        io::ErrorKind::FileTooLarge => TOO_LARGE,
+        _ => S::INTERNAL_SERVER_ERROR,
+    }
+}
+
 // Git 2.34 has no --since-as-filter. Plain --since prunes older tips,
 // missing newer ancestors. Filter before paging, retaining only this page.
 async fn collect_page(
@@ -212,37 +269,73 @@ async fn collect_page(
     query: &Selection<'_>,
     count: bool,
 ) -> Result<(Arc<str>, usize), S> {
-    use futures_util::TryStreamExt;
-    use tokio::io::AsyncBufReadExt;
-    let mut stream =
-        tokio_util::io::StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
+    let mut records = Records::new(body);
     let mut record = Vec::new();
     let mut page = String::new();
     let mut matches = 0;
     let end = query.skip as usize + query.size as usize;
-    while count || matches < end {
-        record.clear();
-        for i in 0..FIELDS {
-            if stream
-                .read_until(0, &mut record)
-                .await
-                .map_err(|_| S::INTERNAL_SERVER_ERROR)?
-                == 0
-            {
-                if i == 0 {
-                    return Ok((page.into(), matches));
-                }
-                return Err(S::INTERNAL_SERVER_ERROR);
-            }
-        }
+    while (count || matches < end) && records.next(&mut record).await.map_err(failure)? {
         if query.matches(&record)? {
             if (query.skip as usize..end).contains(&matches) {
+                if (page.len() + record.len()) as u64 > PAGE_BYTES {
+                    return Err(TOO_LARGE);
+                }
                 page.push_str(&String::from_utf8_lossy(&record));
             }
             matches += 1;
         }
     }
     Ok((page.into(), matches))
+}
+
+/// Commits as Git finds them, for requests above `PAGE`. Without a filter, Git
+/// itself has already skipped and counted.
+async fn whole(
+    repo: &Repo,
+    args: &[&str],
+    input: Vec<u8>,
+    filter: Option<(Filters, u32, u32)>,
+) -> Result<impl Stream<Item = io::Result<Commit>> + Send + use<>, S> {
+    let slot = repo.history.whole.clone().acquire_owned().await;
+    let slot = slot.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    let records = Records::new(repo.stream_from(args, input).await?);
+    Ok(futures_util::stream::try_unfold(
+        (records, 0, filter, slot),
+        |(mut records, mut matches, filter, slot)| async move {
+            let mut record = Vec::new();
+            loop {
+                if let Some((_, skip, size)) = &filter
+                    && matches >= *skip as usize + *size as usize
+                {
+                    return Ok(None);
+                }
+                if !records.next(&mut record).await? {
+                    return Ok(None);
+                }
+                if let Some((filters, skip, size)) = &filter {
+                    let query = Selection {
+                        filters,
+                        skip: *skip,
+                        size: *size,
+                        github: false,
+                    };
+                    let invalid = |_| io::Error::other("invalid commit");
+                    if !query.matches(&record).map_err(invalid)? {
+                        continue;
+                    }
+                    matches += 1;
+                    if matches <= *skip as usize {
+                        continue;
+                    }
+                }
+                let commit = parse_log(&String::from_utf8_lossy(&record))
+                    .ok()
+                    .and_then(|mut rows| rows.pop())
+                    .ok_or_else(|| io::Error::other("invalid commit"))?;
+                return Ok(Some((commit, (records, matches, filter, slot))));
+            }
+        },
+    ))
 }
 
 pub fn is_sha(s: &str) -> bool {
@@ -269,9 +362,10 @@ impl Commit {
     pub fn author_json(&self) -> Value {
         json!({"name":self.author,"email":self.email,"date":self.date})
     }
-    pub fn azure(&self, app: &crate::Forge, repo: &Repo) -> Value {
+    /// `url` is the repository's address.
+    pub fn azure(&self, url: &str) -> Value {
         json!({"commitId":self.sha,"comment":self.message,"treeId":self.tree,
-            "remoteUrl":format!("{}{}/commit/{}",app.azure_public_url,repo.route,self.sha),
+            "remoteUrl":format!("{url}/commit/{}",self.sha),
             "parents":self.parents,"author":self.author_json(),"committer":self.committer})
     }
 }
@@ -336,8 +430,16 @@ const FIELDS: usize = 12;
 const LOG_FORMAT: &str =
     "--format=%ct%x00%H%x00%s%x00%an%x00%aI%x00%T%x00%P%x00%ae%x00%cn%x00%ce%x00%cI%x00%B";
 
+const BY_ID: [&str; 5] = ["log", "--no-walk=unsorted", "--stdin", "-z", LOG_FORMAT];
+
 pub async fn by_ids(repo: &Repo, ids: &[String]) -> Result<Vec<Commit>, S> {
-    let rows = parse_log(&repo.log_ids(ids, LOG_FORMAT).await?)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot = repo.history.slots.acquire().await;
+    let _slot = slot.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+    let log = repo.page(&BY_ID, ids.join("\n").as_bytes()).await?;
+    let rows = parse_log(&String::from_utf8_lossy(&log))?;
     if !rows
         .iter()
         .map(|c| c.sha.as_str())
@@ -348,6 +450,16 @@ pub async fn by_ids(repo: &Repo, ids: &[String]) -> Result<Vec<Commit>, S> {
     Ok(rows)
 }
 
+pub async fn whole_by_ids(
+    repo: &Repo,
+    ids: Vec<String>,
+) -> Result<impl Stream<Item = io::Result<Commit>> + Send + use<>, S> {
+    let input = ids.join("\n").into_bytes();
+    // Once the reply has started, a missing commit can't become a 404.
+    crate::objects::all_commits(repo, ids).await?;
+    whole(repo, &BY_ID, input, None).await
+}
+
 pub async fn filtered(
     repo: &Repo,
     sha: &str,
@@ -356,28 +468,56 @@ pub async fn filtered(
     path: Option<&String>,
     filters: &Filters,
 ) -> Result<Vec<Commit>, S> {
-    if skip > i32::MAX as u32 {
-        return Err(S::BAD_REQUEST);
-    }
-    let count = format!("--max-count={max}");
-    let offset = format!("--skip={skip}");
+    let args = walk(sha, max, skip, path, filters)?;
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let query = (filters != &Filters::default()).then_some(Selection {
         filters,
         skip,
         size: max,
         github: false,
     });
-    let mut args = vec!["--literal-pathspecs", "log", "-z", LOG_FORMAT];
-    if query.is_none() {
-        args.extend([count.as_str(), offset.as_str()])
-    }
-    args.extend([sha, "--"]);
-    if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
-        check_path(path)?;
-        args.push(path);
-    }
     let log = repo.history.log(repo, &args, query.as_ref()).await?.0;
     parse_log(&log)
+}
+
+pub async fn whole_walk(
+    repo: &Repo,
+    sha: &str,
+    max: u32,
+    skip: u32,
+    path: Option<&String>,
+    filters: &Filters,
+) -> Result<impl Stream<Item = io::Result<Commit>> + Send + use<>, S> {
+    let args = walk(sha, max, skip, path, filters)?;
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let filter = (filters != &Filters::default()).then(|| (filters.clone(), skip, max));
+    whole(repo, &args, Vec::new(), filter).await
+}
+
+// Filters apply after Git, so then it must not skip or count.
+fn walk(
+    sha: &str,
+    max: u32,
+    skip: u32,
+    path: Option<&String>,
+    filters: &Filters,
+) -> Result<Vec<String>, S> {
+    if skip > i32::MAX as u32 {
+        return Err(S::BAD_REQUEST);
+    }
+    let mut args = ["--literal-pathspecs", "log", "-z", LOG_FORMAT]
+        .map(String::from)
+        .to_vec();
+    if filters == &Filters::default() {
+        args.push(format!("--max-count={max}"));
+        args.push(format!("--skip={skip}"));
+    }
+    args.extend([sha.to_owned(), "--".to_owned()]);
+    if let Some(path) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
+        check_path(path)?;
+        args.push(path.to_owned());
+    }
+    Ok(args)
 }
 
 fn parse_log(log: &str) -> Result<Vec<Commit>, S> {

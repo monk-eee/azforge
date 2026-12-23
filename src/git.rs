@@ -653,7 +653,13 @@ async fn spawn(
 }
 
 async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut child, mut stdin, mut stdout) = spawn(dir, args, None, false).await?;
+    run_up_to(u64::MAX, dir, args, input).await
+}
+
+/// Fails with `FileTooLarge` instead of holding more than `limit` bytes.
+async fn run_up_to(limit: u64, dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
+    let (mut child, mut stdin, stdout) = spawn(dir, args, None, false).await?;
+    let mut stdout = stdout.take(limit.saturating_add(1));
     let mut result = Vec::new();
     tokio::try_join!(
         async {
@@ -661,7 +667,13 @@ async fn run(dir: &Path, args: &[&str], input: &[u8]) -> io::Result<Vec<u8>> {
             drop(stdin);
             Ok(())
         },
-        stdout.read_to_end(&mut result)
+        async {
+            let read = stdout.read_to_end(&mut result).await?;
+            if read as u64 > limit {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            Ok(())
+        }
     )?;
     let status = child.0.wait().await?;
     if !status.success() {
@@ -948,15 +960,28 @@ impl Repo {
     }
 
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
-        let (mut child, stdin, stdout) = spawn(&self.dir, args, None, false)
+        self.stream_from(args, Vec::new()).await
+    }
+
+    pub async fn stream_from(&self, args: &[&str], input: Vec<u8>) -> Result<Body, S> {
+        let (mut child, mut stdin, stdout) = spawn(&self.dir, args, None, false)
             .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-        drop(stdin);
         let (tx, rx) = mpsc::channel(1);
         let task = exec::spawn(async move {
+            let io = async {
+                tokio::try_join!(
+                    async {
+                        stdin.write_all(&input).await?;
+                        drop(stdin);
+                        Ok(())
+                    },
+                    pump(stdout, &tx, false)
+                )
+            };
             tokio::select! {
                 () = tx.closed()=>return Err(S::BAD_REQUEST),
-                res = pump(stdout,&tx,false)=>res.map_err(|_| S::INTERNAL_SERVER_ERROR)?,
+                res = io=>res.map_err(|_| S::INTERNAL_SERVER_ERROR)?,
             };
             child
                 .0
@@ -985,22 +1010,16 @@ impl Repo {
     pub async fn text(&self, args: &[&str]) -> Result<String, S> {
         String::from_utf8(self.bytes(args).await?).map_err(|_| S::UNSUPPORTED_MEDIA_TYPE)
     }
-    pub async fn log_ids(&self, ids: &[String], format: &str) -> Result<String, S> {
-        if ids.is_empty() {
-            return Ok(String::new());
-        }
-        if ids.iter().any(|s| !crate::browse::is_sha(s)) {
-            return Err(S::BAD_REQUEST);
-        }
-        let bytes = run(
-            &self.dir,
-            &["log", "--no-walk=unsorted", "--stdin", "-z", format],
-            ids.join("\n").as_bytes(),
-        )
-        .await
-        .map_err(|_| S::NOT_FOUND)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    /// A page of commit history, which is held in memory.
+    pub async fn page(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, S> {
+        run_up_to(crate::browse::PAGE_BYTES, &self.dir, args, input)
+            .await
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::FileTooLarge => crate::browse::TOO_LARGE,
+                _ => S::NOT_FOUND,
+            })
     }
+
     pub async fn rpc(
         &self,
         write: bool,
