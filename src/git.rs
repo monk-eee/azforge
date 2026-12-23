@@ -69,6 +69,39 @@ data 10
 done
 ";
 
+// A kill leaves Git finishing its current push or maintenance, usually for a
+// few seconds.
+const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn wait_for_store(file: &std::fs::File, root: &Path, limit: std::time::Duration) -> io::Result<()> {
+    use std::{fs::TryLockError, time::Instant};
+    const HOLDER: &str = "another Azforge, or Git finishing its work after one was killed";
+    let deadline = Instant::now() + limit;
+    let mut told = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                return Err(io::Error::other(format!(
+                    "still in use by {HOLDER}, after waiting {} seconds. If another Azforge is running, stop it or choose a different directory. Otherwise try again shortly",
+                    limit.as_secs()
+                )));
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if !told {
+            eprintln!(
+                "data directory {} is in use by {HOLDER}; waiting up to {} seconds",
+                root.display(),
+                limit.as_secs()
+            );
+            told = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     use std::fs;
     if !fs::symlink_metadata(root)?.is_dir() {
@@ -84,7 +117,7 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
         return Err(io::Error::other("invalid data lock"));
     }
     let file = fs::File::open(path)?;
-    file.try_lock()?;
+    wait_for_store(&file, root, STORE_WAIT)?;
     crate::import::recover(root)?;
     Ok(file)
 }
@@ -1016,6 +1049,25 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    #[test]
+    fn a_store_that_stays_locked_says_what_may_hold_it() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lock");
+        let held = std::fs::File::create(&path)?;
+        held.try_lock()?;
+        let file = std::fs::File::open(&path)?;
+        let error = wait_for_store(&file, dir.path(), Duration::ZERO)
+            .err()
+            .ok_or_else(|| io::Error::other("took a held lock"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("still in use by another Azforge, or Git")
+        );
+        drop(held);
+        wait_for_store(&file, dir.path(), Duration::ZERO)
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_reader_keeps_streaming_but_a_full_channel_times_out() -> io::Result<()> {

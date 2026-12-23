@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Starting again right after Azforge is killed now works on Linux and macOS. Git
+  may still be finishing a push, so Azforge waits up to 30 seconds and says why.
+  If the data directory is still in use, the error explains what may hold it.
 - On Windows, killing Azforge while Git starts no longer leaves a suspended
   `git.exe` holding the server's output pipes open.
 - The Git and REST port now answers only to names it knows. IP addresses,

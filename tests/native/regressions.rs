@@ -231,7 +231,7 @@ fn stalled(base: &str, request: &str) -> TcpStream {
 
 #[test]
 #[cfg(unix)]
-fn orphaned_writer_holds_store_until_exit() {
+fn restart_waits_for_a_writer_that_outlived_a_kill() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir_in(".").unwrap();
     let store = dir.path().join("store");
@@ -292,28 +292,39 @@ exec "{}" "$@"
     }
     server.kill().unwrap();
     server.wait().unwrap();
-    let restart = Server::command()
-        .args([
-            "--port",
-            "0",
-            "--admin-port",
-            "0",
-            "--shutdown-on-stdin-eof",
-            "--data-dir",
-        ])
+    let mut restart = Server::command()
+        .args(["--port", "0", "--admin-port", "0"])
+        .args(["--shutdown-on-stdin-eof", "--data-dir"])
         .arg(&store)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let mut log = BufReader::new(restart.stderr.take().unwrap()).lines();
+    let waiting = log.next().unwrap().unwrap();
+    assert!(
+        waiting.contains("Git finishing its work") && waiting.contains("waiting up to"),
+        "{waiting}"
+    );
+    let output = BufReader::new(restart.stdout.take().unwrap());
+    let (ready, started) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in output.lines() {
+            let _ = ready.send(line.unwrap());
+        }
+    });
+    // Neither serve nor clean up while Git may still be writing.
+    let early = started.recv_timeout(Duration::from_millis(500));
+    assert!(early.is_err() && lock.is_file());
+    assert!(restart.try_wait().unwrap().is_none());
     std::fs::write(repo.join("resume"), b"").unwrap();
-    assert!(!restart.status.success() && restart.stdout.is_empty() && lock.is_file());
-    let file = std::fs::File::open(store.join(".azforge-lock")).unwrap();
-    while file.try_lock().is_err() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    drop(file);
-    drop(Server::start(&store, None));
-    assert!(!lock.exists());
+    let line = started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let urls: Value = serde_json::from_str(&line).unwrap();
+    assert!(urls["git"].is_string() && !lock.exists());
+    drop(restart.stdin.take());
+    assert!(restart.wait().unwrap().success());
+    reader.join().unwrap();
 }
 
 #[test]
