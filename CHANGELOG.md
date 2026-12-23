@@ -11,6 +11,9 @@
   this version once more and stop it normally.
 - A generated certificate is no longer limited to 64 `--tls-host` names. It can
   now be up to 32 KiB, which is about 800 names of 35 characters.
+- If `--tls-replace` stops halfway, Azforge no longer says that nothing has
+  changed when it has already replaced the trust file. Trying again with a
+  mistake in the options no longer brings the old certificate back.
 
 ## 0.1.1
 
