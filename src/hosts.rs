@@ -86,6 +86,9 @@ impl Names {
         is_name(host)
             && (!host.contains('.')
                 || self.configured.contains(host)
+                || host
+                    .split_once('.')
+                    .is_some_and(|(_, rest)| self.configured.contains(&format!("*.{rest}")))
                 || self.explicit.contains(host)
                 || PRIVATE.iter().any(|suffix| host.ends_with(suffix))
                 || self

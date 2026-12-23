@@ -226,7 +226,13 @@ Use private DNS on an isolated network only. `localhost`, `127.0.0.1`
 and `::1` are included. Admin stays on plain HTTP loopback. The advertised
 addresses use HTTPS unless you override them. To supply a PEM chain and
 key instead, replace the TLS flags with `--tls-cert chain.pem --tls-key key.pem`
-(private key mode `0600` on Unix). Keep keys outside all import sources.
+(private key mode `0600` on Unix). Azforge warns at startup if other users can
+read the key. Either path can go through a link, such as a mounted secret.
+Keep keys outside all import sources.
+
+A generated certificate takes up to 64 `--tls-host` names. If you need more, use
+a wildcard: `--tls-host '*.example.com'` covers every name one level below
+`example.com` and counts once.
 
 Mount **only** `trust.pem` read-only in clients, e.g. set `GIT_SSL_CAINFO`
 to its mounted path. The export parent must exist. An existing file with
@@ -270,7 +276,8 @@ azforge serve --data-dir data --tls-generate --tls-self-signed \
 
 Azforge makes a new certificate and replaces `trust.pem`. Repositories, tokens
 and settings stay as they are. If it stops halfway, the next start finishes the
-job, with or without the option.
+job, with or without the option. If it can't, the error names the file in the way
+and says whether you can still cancel.
 
 **Running clients need the new trust file.** Until they load it, they refuse the
 new certificate. A container that mounts `trust.pem` as a single file keeps
@@ -279,6 +286,10 @@ seeing the old one until you restart it.
 Remove `--tls-replace` (or `AZFORGE_TLS_REPLACE`) afterwards. Each start with it
 makes another certificate. It won't overwrite a file that holds anything
 other than one certificate.
+
+You can also use it to switch between a local CA and `--tls-self-signed`. It
+deletes the private key of the old one. If you switch without it, by exporting
+to a new file, delete the old key yourself: `local-ca.pem` or `local-leaf.pem`.
 
 Version 0.1.0 doesn't have this option. Stop it and delete two files: the trust
 file, and `local-leaf.pem` in the data directory (`local-ca.pem` without
