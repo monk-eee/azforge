@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Windows Git clients no longer receive a zero or incomplete branch or tag
+  listing if a loose ref is temporarily unreadable during packing.
+
 - The Git and REST port now answers only to names it knows. IP addresses,
   `localhost`, container names and your configured names still work. Add
   others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.

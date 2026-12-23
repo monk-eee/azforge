@@ -22,6 +22,9 @@ use tokio::{
     sync::{RwLock, mpsc},
 };
 
+#[cfg(windows)]
+mod advertisement;
+
 #[derive(Clone)]
 pub struct Repo {
     definition: crate::catalog::Definition,
@@ -890,6 +893,23 @@ impl Repo {
             ("cache-control", "no-store".into()),
         ];
         let writer = write && !advertise;
+        #[cfg(windows)]
+        let mut input = input;
+        #[cfg(windows)]
+        if !write && advertise != v2 {
+            let request = if advertise {
+                Some(Vec::new())
+            } else {
+                tokio::time::timeout(IDLE, input.take_listing())
+                    .await
+                    .map_err(|_| S::REQUEST_TIMEOUT)??
+            };
+            if let Some(request) = request {
+                crate::auth::authorize(&app, self, &token, false).await?;
+                let body = advertisement::checked(self, &args, request, output).await?;
+                return Ok((headers, body).into_response());
+            }
+        }
         // This guard tracks detached tasks only for shutdown, never recovery.
         let transfer = self.transfers.clone().read_owned().await;
         let upload = if writer {

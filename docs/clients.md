@@ -43,6 +43,14 @@ the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
 
+On Windows, Azforge checks read-only Git ref listings against a separate
+walk of the requested branch and tag names. It checks for a requested
+`HEAD` and rejects zero IDs. If the listing is inconsistent it gives Git
+one more attempt (up to two seconds), then returns `503` rather than
+letting a client prune a branch based on an incomplete answer. Git v2
+`ls-refs` requests are limited to 1 MiB after decompression; fetch and
+push data still stream. This is not an atomic snapshot across concurrent pushes.
+
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that
 differ only in case are duplicates and prevent startup.

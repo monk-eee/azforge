@@ -902,6 +902,68 @@ fn packed_refs_can_be_replaced_after_a_read() {
 }
 
 #[test]
+#[cfg(windows)]
+fn unreadable_refs_never_reach_clone_or_prune() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let url = format!("{}/octo/docs.git", app.git);
+    let list = |prefix: &str| {
+        let line = format!("ref-prefix {prefix}\n");
+        app.http
+            .post(format!("{url}/git-upload-pack"))
+            .basic_auth("x-access-token", Some(&token))
+            .header("Git-Protocol", "version=2")
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .body(format!(
+                "0014command=ls-refs\n0001000csymrefs\n{:04x}{line}0000",
+                line.len() + 4
+            ))
+            .send()
+            .unwrap()
+    };
+    for (name, prefix) in [
+        ("refs/heads/preview", "refs/heads/"),
+        ("refs/tags/sample", "refs/tags/"),
+        ("refs/heads/main", "HEAD"),
+    ] {
+        let value = git(&bare, "", &["rev-parse", "HEAD"], true);
+        std::fs::create_dir_all(bare.join("refs/tags")).unwrap();
+        std::fs::write(bare.join(name), format!("{value}\n")).unwrap();
+        let denied = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(bare.join(name))
+            .unwrap();
+        assert_eq!(list(prefix).status(), 503, "{name}");
+        drop(denied);
+        let ok = list(prefix);
+        assert_eq!(ok.status(), 200);
+        assert!(ok.text().unwrap().contains(&format!("{value} {prefix}")));
+    }
+    git(dir.path(), &token, &["clone", &url, "client"], true);
+    // Simulate a successful listing silently omitting a branch, with no
+    // zero ID to detect. Never let --prune accept that incomplete answer.
+    git(
+        &bare,
+        "",
+        &["config", "uploadpack.hideRefs", "refs/heads/preview"],
+        true,
+    );
+    assert_eq!(list("refs/heads/").status(), 503);
+    let client = dir.path().join("client");
+    git(&client, &token, &["fetch", "--prune"], false);
+    git(
+        &client,
+        "",
+        &["rev-parse", "--verify", "origin/preview"],
+        true,
+    );
+}
+
+#[test]
 fn reads_during_external_maintenance() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir_in(".").unwrap();

@@ -409,6 +409,42 @@ pub struct RefPage {
     pub total: usize,
 }
 
+#[cfg(windows)]
+pub(crate) async fn advertised_names(
+    repo: &Repo,
+    include: impl Fn(&[u8]) -> bool + Send + 'static,
+) -> Result<ring::digest::Digest, S> {
+    use gix::prelude::ReferenceExt;
+    use ring::digest::{Context, SHA256};
+    let cache = repo.packed_refs.clone();
+    repo.read(move |db| {
+        retry(|| {
+            let before = cache.current(db)?;
+            let mut hash = Context::new(&SHA256);
+            for row in db
+                .refs
+                .iter_packed(before.as_deref())
+                .map_err(gix::Error::from_error)?
+            {
+                let row = row?.attach(db);
+                let name = row.name().as_bstr();
+                if include(name) {
+                    hash.update(name);
+                    hash.update(&[0]);
+                }
+            }
+            let after = cache.current(db)?;
+            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+            {
+                return Err(changed());
+            }
+            Ok(hash.finish())
+        })
+    })
+    .await
+}
+
 pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Result<RefPage, S> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use ring::digest::{Context, SHA256};

@@ -315,6 +315,59 @@ pub fn git_body(headers: &HeaderMap, body: Body, publication: Publication) -> Re
 pub const IDLE: Duration = Duration::from_secs(300);
 
 impl Input {
+    // Inspect just the first v2 command packet. Fetches keep their original
+    // byte stream, including gzip framing, and never enter the replay path.
+    #[cfg(windows)]
+    pub async fn take_listing(&mut self) -> Result<Option<Vec<u8>>, S> {
+        const LIMIT: usize = 1024 * 1024;
+        async fn listing(mut input: impl AsyncRead + Unpin) -> Result<Option<Vec<u8>>, S> {
+            let mut bytes = Vec::new();
+            (&mut input)
+                .take(19)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| S::BAD_REQUEST)?;
+            if !matches!(&bytes[..], b"0014command=ls-refs" | b"0013command=ls-refs") {
+                return Ok(None);
+            }
+            input
+                .take((LIMIT + 1 - bytes.len()) as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| S::BAD_REQUEST)?;
+            if bytes.len() > LIMIT {
+                return Err(S::PAYLOAD_TOO_LARGE);
+            }
+            Ok(Some(bytes))
+        }
+        let mut chunks = std::mem::take(&mut self.body).into_data_stream();
+        let mut saved = Vec::new();
+        let mut size = 0;
+        let reader = StreamReader::new(chunks.by_ref().map(|chunk| {
+            let chunk = chunk.map_err(io::Error::other)?;
+            size += chunk.len();
+            if size > LIMIT * 2 {
+                return Err(io::Error::other("Git request prefix too large"));
+            }
+            saved.push(Ok::<_, axum::Error>(chunk.clone()));
+            Ok(chunk)
+        }));
+        let request = if self.gzip {
+            let mut decoder = GzipDecoder::new(reader);
+            let result = listing(&mut decoder).await?;
+            if result.is_some() && read(&mut decoder.into_inner(), &mut [0]).await? != 0 {
+                return Err(S::BAD_REQUEST);
+            }
+            result
+        } else {
+            listing(reader).await?
+        };
+        if request.is_none() {
+            self.body = Body::from_stream(futures_util::stream::iter(saved).chain(chunks));
+        }
+        Ok(request)
+    }
+
     pub async fn prefix(self, stdin: &mut tokio::process::ChildStdin) -> Result<Vec<u8>, S> {
         let reader = StreamReader::new(self.body.into_data_stream().map_err(io::Error::other));
         let tail = if self.gzip {
