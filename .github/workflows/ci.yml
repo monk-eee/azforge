@@ -35,12 +35,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 033c591bd260c52cf54cb09f9b78b69150072cd9
+          ref: 537050480e48d3018ae9a3441e17dff65620f381
           path: baseline
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: fix/git-ref-advertisement
+          ref: investigation/packing-folders
           path: candidate
       - name: Compare concurrent ref packing and Git fetch
         shell: pwsh
@@ -55,6 +55,8 @@ jobs:
             Copy-Item target\debug\azforge.exe "$side.exe"
           }
           Get-FileHash baseline.exe,candidate.exe
+          cargo test --locked --manifest-path candidate\Cargo.toml --bin azforge -- a_stalled_listing a_large_walk
+          if ($LASTEXITCODE -ne 0) {exit 1}
           python -u scripts\bench\packing.py
       - name: Hold an ordinary reader through Git packing a loose ref
         if: false

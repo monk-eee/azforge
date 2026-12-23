@@ -33,12 +33,12 @@ def scenario(side, count, mode, rounds):
         token = json.load(urlopen(req,timeout=20))['token']
         remote = url+'/octo/docs.git'
         def git(*args, cwd=client, check=True, **env):
-            return sp.run(['git',*args],cwd=cwd,env=client_env(token,**env),capture_output=True,timeout=30,check=check)
+            return sp.run(['git',*args],cwd=cwd,env=client_env(token,**env),capture_output=True,timeout=120,check=check)
         git('clone',remote,'client',cwd=root)
         readers = [root/f'reader{i}' for i in range(2)]
         for r in readers: git('clone',remote,r.name,cwd=root)
         tip=git('rev-parse','HEAD').stdout.strip()
-        names = [f'batch-{i:04}' for i in range(count)]
+        names = [f'team-{i:04}/topic' if mode=='folders' else f'batch-{i:04}' for i in range(count)]
         paths = [repo/'refs'/'heads'/name for name in names]
         expected = {tip+b' refs/heads/'+n.encode() for n in names}
         def listing():
@@ -46,7 +46,7 @@ def scenario(side, count, mode, rounds):
                         headers={'Authorization':'Bearer '+token,'Git-Protocol':'version=2',
                                  'Content-Type':'application/x-git-upload-pack-request'})
             try:
-                with urlopen(req,timeout=20) as response:
+                with urlopen(req,timeout=120) as response:
                     data=response.read()
             except HTTPError as error:
                 return str(error.code)
@@ -59,16 +59,18 @@ def scenario(side, count, mode, rounds):
             result = git('fetch','--prune',cwd=r,check=False)
             if result.returncode:
                 return 'fetch-503' if b'503' in result.stderr else 'fetch-zero' if b'0'*40 in result.stderr else 'fetch-other'
-            got=git('for-each-ref','--format=%(objectname) %(refname)','refs/remotes/origin/batch-*',cwd=r).stdout
+            pattern='refs/remotes/origin/team-*/topic' if mode=='folders' else 'refs/remotes/origin/batch-*'
+            got=git('for-each-ref','--format=%(objectname) %(refname)',pattern,cwd=r).stdout
             if {line.replace(b'refs/remotes/origin/',b'refs/heads/') for line in got.splitlines()} != expected:
                 return 'fetch-incomplete'
             return 'fetch-ok'
         with ThreadPoolExecutor(10) as pool:
             for i in range(rounds):
                 for path in paths:
+                    if mode=='folders': path.parent.mkdir(exist_ok=True)
                     path.write_bytes(tip+b'\n')
                 begin = monotonic()
-                if mode == 'external':
+                if mode != 'internal':
                     pack = pool.submit(git,'pack-refs','--all',cwd=repo)
                 fetches=[pool.submit(fetch,r) for r in readers]
                 sleep(.12)
@@ -90,7 +92,7 @@ def scenario(side, count, mode, rounds):
                     for task in load: stats.update(task.result())
                 else:
                     pack.result()
-                    print('PACK',side,count,round(monotonic()-begin,2))
+                    print('PACK',side,mode,count,round(monotonic()-begin,2))
                 for task in fetches: stats[task.result()]+=1
                 for task in pending: stats['listing-'+task.result()]+=1
                 if paths[0].exists(): stats['skipped-packing']+=1
@@ -101,6 +103,6 @@ def scenario(side, count, mode, rounds):
         p.wait(30)
 
 for side in ['baseline','candidate']:
-    scenario(side,1000,'internal',5)
     for count in [3000,10000]:
-        scenario(side,count,'external',4)
+        scenario(side,count,'folders',3)
+        if side=='candidate': scenario(side,count,'external',2)
