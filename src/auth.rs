@@ -75,7 +75,7 @@ pub async fn load(
                 && entry.file_type()?.is_file()
                 && std::fs::remove_file(entry.path()).is_err()
             {
-                eprintln!("could not remove staged grant file");
+                crate::log::line("could not remove staged grant file");
             }
         }
         let pending = store.with_extension("next");
@@ -124,7 +124,7 @@ pub async fn load(
                 Ok(published) => tokens.journal = published.then_some(0),
                 Err(e) => {
                     tokens.dirty = true;
-                    eprintln!("could not compact installation grant store: {e}");
+                    crate::log::line(format!("could not compact installation grant store: {e}"));
                 }
             }
             Ok(tokens)
@@ -231,7 +231,9 @@ fn save(path: &std::path::Path, grants: &Grants) -> std::io::Result<bool> {
     let pending = path.with_extension("next");
     tmp.persist(&pending)?;
     if let Err(e) = crate::git::publish_blocking(&pending, path) {
-        eprintln!("installation grants committed to pending snapshot: {e}");
+        crate::log::line(format!(
+            "installation grants committed to pending snapshot: {e}"
+        ));
         return Ok(false);
     }
     Ok(true)
@@ -254,7 +256,7 @@ pub async fn reap(app: &Forge, stop: azuniverse_runtime::Shutdown) -> std::io::R
             tokens.dirty |= tokens.grants.len() != before;
         }
         if persist(app, None).await.is_err() {
-            eprintln!("failed to persist installation grants; will retry");
+            crate::log::line("failed to persist installation grants; will retry");
         }
     }
 }
@@ -266,7 +268,7 @@ pub async fn close(app: &Forge) {
         tokens.dirty |= tokens.journal.is_some_and(|changes| changes > 0);
     }
     if persist(app, None).await.is_err() {
-        eprintln!("could not fold the grant journal into its snapshot");
+        crate::log::line("could not fold the grant journal into its snapshot");
     }
 }
 
@@ -319,7 +321,7 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
                 if let Some(key) = issued {
                     state.grants.remove(&key);
                 }
-                eprintln!("could not save installation grants; revocations may not survive restart until retry: {e}");
+                crate::log::line(format!("could not save installation grants; revocations may not survive restart until retry: {e}"));
                 Err(S::INTERNAL_SERVER_ERROR)
             }
         }

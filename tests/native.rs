@@ -25,6 +25,8 @@ mod hosts;
 mod identity;
 #[path = "native/import.rs"]
 mod import;
+#[path = "native/log.rs"]
+mod log;
 #[path = "native/logins.rs"]
 mod logins;
 #[path = "native/providers.rs"]
