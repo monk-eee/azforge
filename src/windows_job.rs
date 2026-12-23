@@ -1,7 +1,18 @@
 use std::io;
+use win32job::{ExtendedLimitInfo, Job};
 
 pub(super) fn run(server: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    server()
+    // Git inherits this private job at creation, before process-wrap can
+    // assign its per-command job for cancellation. Never modify a launcher's job.
+    let job = Job::create_with_limit_info(ExtendedLimitInfo::new().limit_kill_on_job_close())?;
+    job.assign_current_process()?;
+    // Closing the last handle would kill us too. Let Windows close the
+    // non-inheritable handle at process exit, including on a hard kill.
+    std::mem::forget(job);
+
+    // Standard handle flags are process-wide. Set them once before workers
+    // start, not around individual, potentially concurrent Git launches.
+    kaanal_winhandle::without_inheritable_stdio(server)
 }
 
 #[cfg(test)]
@@ -14,7 +25,6 @@ mod tests {
         process::Command,
         time::timeout,
     };
-    use win32job::{ExtendedLimitInfo, Job};
 
     #[tokio::test]
     #[allow(clippy::unwrap_used, reason = "test-owned child handles and pipes")]
