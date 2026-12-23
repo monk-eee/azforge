@@ -12,9 +12,6 @@ permissions:
   checks: read
   issues: write
 
-concurrency:
-  group: mac-alert
-
 jobs:
   report:
     if: github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
