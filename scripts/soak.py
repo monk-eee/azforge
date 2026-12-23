@@ -732,7 +732,27 @@ def large_reads(server):
     """Alternate provider history, streamed batches and repeated subtrees."""
     if time.monotonic() < getattr(server, "next_large", 0):
         return
-    server.next_large = time.monotonic() + 30
+    server.next_large = time.monotonic() + 90
+    stop = threading.Event()
+    peak = Counter()
+    def monitor():
+        while not stop.is_set():
+            info = server.process.memory_info()
+            private = info.private if os.name == "nt" else info.rss - info.shared
+            peak["private"] = max(peak["private"], private)
+            peak["rss"] = max(peak["rss"], info.rss)
+            stop.wait(0.1)
+    watcher = threading.Thread(target=monitor, daemon=True)
+    watcher.start()
+    try:
+        pages_and_trees(server)
+    finally:
+        stop.set()
+        watcher.join()
+        note("page-peak", server.scheme, load_s=round(time.monotonic() - LOAD[0]), **peak)
+
+
+def pages_and_trees(server):
     for repo in (server.repos[1], server.repos[2]):
         token = server.token(repo)
         def get(path):
@@ -742,11 +762,20 @@ def large_reads(server):
             tree = get("/git/trees/warm?recursive=1")["tree"]
         else:
             rows = get("/commits?version=pages&versionType=branch&$top=1000&api-version=7.1")["value"]
+            if sum(len(row["comment"]) for row in rows) < 56 * 2**20:
+                fail(f"{repo} unexpectedly short history text", stop=True)
             tree = get("/items?recursionLevel=Full&version=warm&versionType=branch&api-version=7.1")["value"]
             batch = server.ask(repo.api + "/commitsBatch?api-version=7.1", token, method="POST",
                 body={"itemVersion": {"version": "pages", "versionType": "branch"}, "$top": 1200})[1]["value"]
             if len(batch) != 1200 or batch[0]["commitId"] != rows[0]["commitId"]:
                 fail(f"{repo} streamed batch differs", stop=True)
+            ids = [row["commitId"] for row in batch]
+            del batch
+            by_id = server.ask(repo.api + "/commitsBatch?api-version=7.1", token, method="POST",
+                                body={"ids": ids})[1]["value"]
+            if [row["commitId"] for row in by_id] != ids:
+                fail(f"{repo} batch by ID differs", stop=True)
+            COUNTS["batches by ID"] += 1
             COUNTS["streamed batches"] += 1
         if len(rows) != (100 if repo.github else 1000):
             fail(f"{repo} incomplete large history", stop=True)
@@ -946,7 +975,9 @@ def sources(root):
                 for item in range(12):
                     stream += f"M 100644 inline copies/{folder}/item-{item}.txt\ndata 4\nsame\n".encode()
     for i in range(1200):
-        message = f"Page {i:04d}\n" + "synthetic text.\n" * 640
+        # Separate the short subject from the body: Git's %s and %B are both
+        # present in the log. A thousand bodies total about 57 MiB.
+        message = f"Page {i:04d}\n\n" + "synthetic text.\n" * 3740
         stream += (f"commit refs/heads/pages\ncommitter Soak <soak@example.invalid> {1700100000 + i} +0000\n"
                    f"data {len(message)}\n{message}\n").encode()
     git("fast-import", "--quiet", cwd=bare, data=bytes(stream))
