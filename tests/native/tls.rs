@@ -762,3 +762,27 @@ fn a_supplied_key_may_be_linked_and_a_readable_one_gets_a_warning() {
         assert!(error.contains("must not overlap"), "{error}");
     }
 }
+
+#[test]
+fn a_silent_connection_does_not_hold_up_another_client() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let mut server = Server::with_args(tmp.path(), None, None, &["--tls-generate"]);
+    let mut silent = std::net::TcpStream::connect(&server.git["https://".len()..]).unwrap();
+    let trust = fs::read(tmp.path().join("azforge-ca.pem")).unwrap();
+    trusting(&mut server, &trust, &[]);
+    let ready = format!("{}/readyz", server.git);
+    assert_eq!(server.http.get(ready).send().unwrap().status(), 200);
+    // It was open and waiting all that time.
+    silent
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let error = silent.read(&mut [0]).unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{error}"
+    );
+}
