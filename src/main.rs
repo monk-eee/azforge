@@ -24,6 +24,8 @@ mod objects;
 mod pages;
 mod tls;
 mod transport;
+#[cfg(windows)]
+mod windows_job;
 
 use axum::{
     Json, Router,
@@ -324,8 +326,14 @@ fn run() -> io::Result<()> {
         .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
         .ok_or_else(|| io::Error::other("missing data directory"))?;
     boot::disable_seismograph_recording();
-    boot::block_on_with(&BootOptions::new("azforge"), |_| serve(cli, root))
-        .map_err(|e| io::Error::other(e.to_string()))?
+    let start = || {
+        boot::block_on_with(&BootOptions::new("azforge"), |_| serve(cli, root))
+            .map_err(|e| io::Error::other(e.to_string()))?
+    };
+    #[cfg(windows)]
+    return windows_job::run(start);
+    #[cfg(not(windows))]
+    start()
 }
 
 async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {

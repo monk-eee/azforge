@@ -96,6 +96,13 @@ fn import_threads(cores: usize, imports: usize) -> usize {
     cores.div_ceil(imports.clamp(1, cores))
 }
 
+// Repositories imported on an earlier start need no cores now.
+fn not_imported(root: &Path, ids: &[String]) -> usize {
+    ids.iter()
+        .filter(|id| !root.join(id).try_exists().unwrap_or(false))
+        .count()
+}
+
 pub async fn seed(
     root: &Path,
     definitions: Vec<crate::catalog::Definition>,
@@ -103,22 +110,24 @@ pub async fn seed(
 ) -> io::Result<crate::catalog::Catalog> {
     use futures_util::StreamExt;
     let path = root.to_owned();
-    let imported: Vec<_> = definitions
-        .iter()
-        .filter(|d| d.source.is_some())
-        .map(|d| root.join(&d.id))
-        .collect();
-    let (store_lock, new) = exec::spawn_blocking(move || {
+    let ids = |wanted: fn(&crate::import::Source) -> bool| -> Vec<String> {
+        definitions
+            .iter()
+            .filter(|d| d.source.as_ref().is_some_and(wanted))
+            .map(|d| d.id.clone())
+            .collect()
+    };
+    let every = ids(|_| true);
+    let bare = ids(|source| matches!(source, crate::import::Source::Bare(_)));
+    let (store_lock, new, imports) = exec::spawn_blocking(move || {
+        // Locking also clears away imports that never finished.
         let lock = lock_store(&path)?;
-        let new = imported.iter().filter(|dir| !dir.exists()).count();
-        io::Result::Ok((Arc::new(lock), new))
+        let new = not_imported(&path, &every);
+        Ok::<_, io::Error>((lock, new, not_imported(&path, &bare)))
     })
     .await
     .map_err(io::Error::other)??;
-    let imports = definitions
-        .iter()
-        .filter(|d| matches!(d.source, Some(crate::import::Source::Bare(_))))
-        .count();
+    let store_lock = Arc::new(store_lock);
     let threads = import_threads(*crate::CPUS, imports);
     // Finish independent imports even when another repository cannot publish.
     let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
@@ -1077,6 +1086,18 @@ mod tests {
         let threads = [(16, 0), (16, 1), (16, 3), (16, 16), (16, 40), (1, 5)]
             .map(|(cores, imports)| import_threads(cores, imports));
         assert_eq!(threads, [16, 16, 6, 1, 1, 1]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    fn only_repositories_still_to_import_share_the_cores() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let ids = ["a", "b", "c"].map(str::to_owned);
+        assert_eq!(not_imported(root.path(), &ids), 3);
+        for id in &ids[..2] {
+            std::fs::create_dir(root.path().join(id)).unwrap();
+        }
+        assert_eq!(not_imported(root.path(), &ids), 1);
     }
 
     #[cfg(target_os = "linux")]
