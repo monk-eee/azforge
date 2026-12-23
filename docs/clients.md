@@ -35,6 +35,10 @@ even when the filesystem isn't, and a different Unicode form or a trailing
 dot is a different name. If Git replaces refs during a read, Azforge tries
 up to four times, then returns `503` rather than an older value.
 
+Only one Azforge can use a data directory at a time. If you kill Azforge on
+Linux or macOS during a push, Git keeps the directory until it finishes. The
+next start waits up to 30 seconds for it, then stops with an explanation.
+
 On Windows, Azforge needs Git for Windows 2.48.1 or newer on its `PATH` and
 won't start with an older one. Older versions can't tidy up a repository
 while Azforge has it open. This applies only to the Git that Azforge runs,
