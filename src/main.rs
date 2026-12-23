@@ -17,6 +17,8 @@ mod objects;
 mod pages;
 mod tls;
 mod transport;
+#[cfg(windows)]
+mod windows_job;
 
 use axum::{
     Json, Router,
@@ -282,6 +284,8 @@ static CPUS: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    let run = || windows_job::run(run);
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

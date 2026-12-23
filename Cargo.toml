@@ -41,6 +41,8 @@ rustix = { version = "1", features = ["thread"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+win32job = "2.1"
+kaanal-winhandle = "0.1.1"
 
 [dev-dependencies]
 flate2 = "1"
