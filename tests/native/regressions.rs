@@ -134,14 +134,20 @@ fn fetch_while_branches_change() {
                 // disappears mid-listing. Require evidence from this fetch.
                 let error = String::from_utf8(result.stderr).unwrap();
                 let zero = "0".repeat(40);
-                // The server also closes the stream after Git rejects the ID.
+                // Git and curl can report the rejected ID and closed stream
+                // in either order. The curl text varies by client version.
                 let fatal = format!("fatal: remote error: upload-pack: not our ref {zero}");
-                let closed = "error: RPC failed; curl 18 transfer closed with outstanding read data remaining";
+                let closed = "error: RPC failed; curl ";
                 let lines: Vec<_> = error.lines().collect();
-                assert!(
-                    cfg!(unix) && (lines == [fatal.as_str()] || lines == [fatal.as_str(), closed]),
-                    "{error}"
-                );
+                let known = match lines.as_slice() {
+                    [line] => *line == fatal,
+                    [first, second] => {
+                        (*first == fatal && second.starts_with(closed))
+                            || (*second == fatal && first.starts_with(closed))
+                    }
+                    _ => false,
+                };
+                assert!(cfg!(unix) && known, "{error}");
                 let packets = std::fs::read_to_string(trace).unwrap();
                 let marker = format!("< {zero} ");
                 let mut refs = packets
