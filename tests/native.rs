@@ -347,16 +347,14 @@ fn invalid_or_partial_app_configuration_rejected_before_serving() {
     }
 }
 
-fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
-    git_auth(
-        dir,
-        &format!(
-            "Basic {}",
-            STANDARD.encode(format!("x-access-token:{token}"))
-        ),
-        args,
-        success,
+fn git_login(token: &str) -> String {
+    format!(
+        "Basic {}",
+        STANDARD.encode(format!("x-access-token:{token}"))
     )
+}
+fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
+    git_auth(dir, &git_login(token), args, success)
 }
 fn git_command(dir: &Path, authorization: &str) -> Command {
     let mut command = Command::new("git");
