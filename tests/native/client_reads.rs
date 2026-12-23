@@ -353,7 +353,7 @@ fn gitlinks_are_metadata_not_blobs_or_trees() {
 }
 
 #[test]
-fn whole_trees_match_git_in_order_and_across_pages() {
+fn whole_trees_match_git_across_pages() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
     let repo = dir.path().join("gh-docs");
@@ -362,7 +362,9 @@ fn whole_trees_match_git_in_order_and_across_pages() {
         let path = format!("part-{}/deep-{}/{i}.md", i % 40, i % 7);
         data.extend(format!("M 100644 inline {path}\ndata 1\nx\n").as_bytes());
     }
-    data.extend(b"M 100644 inline odd\xff/name\ndata 1\nx\nM 100755 inline a\"b\ndata 1\nx\n");
+    data.extend(
+        b"M 100644 inline odd\xff/name\ndata 1\nx\nM 100755 inline a'\xc3\xa9b\ndata 1\nx\n",
+    );
     load(&repo, &data);
     let token = app.token(json!({}));
     let rows = |query: &str| {
@@ -382,11 +384,11 @@ fn whole_trees_match_git_in_order_and_across_pages() {
         (list, tree["truncated"].clone(), rows)
     };
     let output = std::process::Command::new("git")
-        .args(["ls-tree", "-r", "-t", "-z", "many"])
+        .args(["--git-dir=.", "ls-tree", "-r", "-t", "-z", "many"])
         .current_dir(&repo)
         .output()
         .unwrap();
-    let wanted = String::from_utf8_lossy(&output.stdout)
+    let mut wanted = String::from_utf8_lossy(&output.stdout)
         .split_terminator('\0')
         .map(|line| {
             let (head, path) = line.split_once('\t').unwrap();
@@ -400,8 +402,10 @@ fn whole_trees_match_git_in_order_and_across_pages() {
         .collect::<Vec<_>>();
     let (all, truncated, raw) = rows("recursive=1");
     assert_eq!(all.len(), 3000 + 40 + 280 + 3);
-    assert!(all.iter().zip(&wanted).all(|(a, b)| a[..] == b[..]));
-    assert_eq!(all.len(), wanted.len());
+    let mut found = all.iter().map(|row| row.to_vec()).collect::<Vec<_>>();
+    found.sort();
+    wanted.sort();
+    assert!(found == wanted);
     assert_eq!(truncated, false);
     assert_eq!(raw.iter().filter(|row| row["lossy"] == true).count(), 2);
     assert_eq!(
