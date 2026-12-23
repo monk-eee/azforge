@@ -724,6 +724,15 @@ async fn response_body(
     Ok(Body::from_stream(stream))
 }
 
+// A queued writer blocks later readers. If a listing stalls, let the next
+// push try maintenance instead of holding every new listing behind it.
+#[cfg(windows)]
+async fn packing_turn(lock: &RwLock<()>) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), lock.write())
+        .await
+        .ok()
+}
+
 impl Repo {
     async fn clean_abandoned(&self) -> io::Result<()> {
         use std::sync::atomic::Ordering;
@@ -793,7 +802,7 @@ impl Repo {
                 #[cfg(windows)]
                 let turn = tokio::select! {
                     () = repo.background_stop.wait() => return Ok(()),
-                    guard = repo.ref_files.write() => Some(guard),
+                    guard = packing_turn(&repo.ref_files) => guard,
                 };
                 #[cfg(not(windows))]
                 let turn = repo.ref_files.try_write().ok();
@@ -1072,6 +1081,17 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_listing_does_not_block_later_readers_behind_packing() {
+        let lock = RwLock::new(());
+        let _stalled = lock.read().await;
+        let start = tokio::time::Instant::now();
+        let (turn, _later) = tokio::join!(biased; packing_turn(&lock), lock.read());
+        assert!(turn.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_reader_keeps_streaming_but_a_full_channel_times_out() -> io::Result<()> {

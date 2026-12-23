@@ -201,6 +201,35 @@ impl PackedRefs {
     }
 }
 
+// Git can prune a file or its entire directory between discovery and open.
+#[cfg(windows)]
+fn loose_count(mut dirs: Vec<PathBuf>) -> Option<usize> {
+    let mut remaining = 0;
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let (path, meta) = match entry.and_then(|e| Ok((e.path(), e.metadata()?))) {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if !crate::import::plain(&meta) {
+                return None;
+            }
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_none_or(|ext| ext != "lock") {
+                remaining += 1;
+            }
+        }
+    }
+    Some(remaining)
+}
+
 // An external pack-refs prunes loose files one at a time. Only extend the
 // backoff if fewer files remain; never use this count to validate a listing.
 #[cfg(windows)]
@@ -210,22 +239,7 @@ fn walk_pauses(db: &Repository) -> impl Iterator<Item = u64> {
     [1, 10, 50, 100, 200, 400]
         .into_iter()
         .chain(std::iter::from_fn(move || {
-            let mut dirs = vec![db.git_dir().join("refs")];
-            let mut remaining = 0;
-            while let Some(dir) = dirs.pop() {
-                for entry in std::fs::read_dir(dir).ok()? {
-                    let entry = entry.ok()?;
-                    let meta = entry.metadata().ok()?;
-                    if !crate::import::plain(&meta) {
-                        return None;
-                    }
-                    if meta.is_dir() {
-                        dirs.push(entry.path());
-                    } else if entry.path().extension().is_none_or(|ext| ext != "lock") {
-                        remaining += 1;
-                    }
-                }
-            }
+            let remaining = loose_count(vec![db.git_dir().join("refs")])?;
             // Leave room for slow disks (~4x a 10k pack on hosted NTFS),
             // without letting unrelated branch churn renew the wait forever.
             if remaining >= previous
@@ -341,11 +355,14 @@ fn a_large_walk_extends_its_backoff_only_while_files_disappear() {
     let db = gix::init_bare(temp.path()).unwrap();
     let path = temp.path().join("refs/heads/topic");
     std::fs::create_dir_all(&path).unwrap();
-    std::fs::write(path.join("first"), "1".repeat(40)).unwrap();
+    let team = temp.path().join("refs/heads/team-1");
+    std::fs::create_dir_all(&team).unwrap();
+    std::fs::write(team.join("first"), "1".repeat(40)).unwrap();
     std::fs::write(path.join("second"), "2".repeat(40)).unwrap();
     let mut retries = walk_pauses(&db);
     assert!(retries.nth(6).is_some());
-    std::fs::remove_file(path.join("first")).unwrap();
+    std::fs::remove_dir_all(&team).unwrap();
+    assert_eq!(loose_count(vec![path, team]), Some(1));
     assert!(retries.next().is_some());
     assert!(retries.next().is_none());
 }

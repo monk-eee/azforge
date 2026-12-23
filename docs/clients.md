@@ -46,7 +46,8 @@ which refuses to open repositories there.
 On Windows, Azforge walks the requested branches and tags before asking
 Git to list them. It rechecks missing names afterwards, so concurrent
 creations and deletions are allowed. Azforge queues its own ref packing
-behind active listings and ahead of new ones. New bare imports pack refs
+behind active listings and ahead of new ones. If it cannot start within
+three seconds, it skips packing until the next push. New bare imports pack refs
 on the staged copy before serving it. If external Git is removing loose
 refs, Azforge extends retries while the loose file count falls, with a
 15-second retry budget per walk.
