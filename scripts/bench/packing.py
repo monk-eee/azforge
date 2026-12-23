@@ -35,6 +35,8 @@ def scenario(side, count, mode, rounds):
         def git(*args, cwd=client, check=True, **env):
             return sp.run(['git',*args],cwd=cwd,env=client_env(token,**env),capture_output=True,timeout=30,check=check)
         git('clone',remote,'client',cwd=root)
+        readers = [root/f'reader{i}' for i in range(4)]
+        for r in readers: git('clone',remote,r.name,cwd=root)
         tip=git('rev-parse','HEAD').stdout.strip()
         names = [f'batch-{i:04}' for i in range(count)]
         paths = [repo/'refs'/'heads'/name for name in names]
@@ -53,10 +55,20 @@ def scenario(side, count, mode, rounds):
             if not expected.issubset({line[4:] for line in data.splitlines()}):
                 return 'omitted'
             return 'ok'
-        with ThreadPoolExecutor(5) as pool:
+        def fetch(r):
+            result = git('fetch','--prune',cwd=r,check=False)
+            if result.returncode:
+                return 'fetch-503' if b'503' in result.stderr else 'fetch-zero' if b'0'*40 in result.stderr else 'fetch-other'
+            got=git('for-each-ref','--format=%(objectname) %(refname)','refs/remotes/origin/batch-*',cwd=r).stdout
+            if {line.replace(b'refs/remotes/origin/',b'refs/heads/') for line in got.splitlines()} != expected:
+                return 'fetch-incomplete'
+            return 'fetch-ok'
+        with ThreadPoolExecutor(10) as pool:
             for i in range(rounds):
                 for path in paths:
                     path.write_bytes(tip+b'\n')
+                push=pool.submit(git,'push','origin',f'HEAD:refs/heads/push-{i}',check=False)
+                fetches=[pool.submit(fetch,r) for r in readers]
                 if mode == 'held':
                     close = reader(paths[0])
                     git('pack-refs','--all',cwd=repo,GIT_TEST_LEGACY_DELETE='1')
@@ -69,14 +81,8 @@ def scenario(side, count, mode, rounds):
                 else:
                     pack = pool.submit(git,'pack-refs','--all',cwd=repo)
                 pending = [pool.submit(listing) for _ in range(3)]
-                fetch=git('fetch','--prune',check=False)
-                if fetch.returncode:
-                    stats['fetch-failure']+=1
-                else:
-                    got=git('for-each-ref','--format=%(objectname) %(refname)','refs/remotes/origin/batch-*').stdout
-                    if {r.replace(b'refs/remotes/origin/',b'refs/heads/') for r in got.splitlines()} != expected:
-                        stats['fetch-incomplete']+=1
-                    else: stats['fetch-ok']+=1
+                stats['push-failed' if push.result().returncode else 'push-ok']+=1
+                for task in fetches: stats[task.result()]+=1
                 for task in pending: stats['listing-'+task.result()]+=1
                 if mode=='held': t.join()
                 elif mode=='external': pack.result()
@@ -89,7 +95,6 @@ def scenario(side, count, mode, rounds):
         p.stdin.close()
         p.wait(30)
 
-for mode in ['held','internal','external']:
-    for count in [20,1000]:
-        for side in ['baseline','unlocked','candidate']:
-            scenario(side,count,mode,10)
+for count in [20,1000]:
+    for side in ['baseline','candidate']:
+        scenario(side,count,'external',50)
