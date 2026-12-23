@@ -506,7 +506,7 @@ fn large_commit_batches_hold_the_same_commits_as_pages() {
 fn a_history_page_that_takes_too_much_memory_says_what_to_do() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
-    let message = "x".repeat(33 * 1024 * 1024);
+    let message = format!("Wordy\n\n{}", "x".repeat(33 * 1024 * 1024));
     let mut data = Vec::new();
     for day in [1_700_000_000, 1_700_000_060] {
         write!(data, "commit refs/heads/wordy\ncommitter Val <val@example.invalid> {day} +0000\ndata {}\n{message}\n", message.len()).unwrap();
