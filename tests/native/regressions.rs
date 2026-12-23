@@ -230,8 +230,29 @@ fn stalled(base: &str, request: &str) -> TcpStream {
 }
 
 #[test]
+fn a_second_server_on_the_same_directory_stops_quickly() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    let first = Server::start(&store, None);
+    let started = std::time::Instant::now();
+    let second = Server::command()
+        .args(["--port", "0", "--admin-port", "0", "--data-dir"])
+        .arg(&store)
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(!second.status.success() && second.stdout.is_empty());
+    let log = String::from_utf8(second.stderr).unwrap();
+    assert!(
+        log.contains("another Azforge is using it") && !log.contains("waiting up to"),
+        "{log}"
+    );
+    assert_eq!(first.admin("/health")["status"], "ok");
+}
+
+#[test]
 #[cfg(unix)]
-fn orphaned_writer_holds_store_until_exit() {
+fn restart_waits_for_a_writer_that_outlived_a_kill() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir_in(".").unwrap();
     let store = dir.path().join("store");
@@ -292,28 +313,39 @@ exec "{}" "$@"
     }
     server.kill().unwrap();
     server.wait().unwrap();
-    let restart = Server::command()
-        .args([
-            "--port",
-            "0",
-            "--admin-port",
-            "0",
-            "--shutdown-on-stdin-eof",
-            "--data-dir",
-        ])
+    let mut restart = Server::command()
+        .args(["--port", "0", "--admin-port", "0"])
+        .args(["--shutdown-on-stdin-eof", "--data-dir"])
         .arg(&store)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let mut log = BufReader::new(restart.stderr.take().unwrap()).lines();
+    let waiting = log.next().unwrap().unwrap();
+    assert!(
+        waiting.contains("Git finishing its work") && waiting.contains("waiting up to"),
+        "{waiting}"
+    );
+    let output = BufReader::new(restart.stdout.take().unwrap());
+    let (ready, started) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in output.lines() {
+            let _ = ready.send(line.unwrap());
+        }
+    });
+    // Neither serve nor clean up while Git may still be writing.
+    let early = started.recv_timeout(Duration::from_millis(500));
+    assert!(early.is_err() && lock.is_file());
+    assert!(restart.try_wait().unwrap().is_none());
     std::fs::write(repo.join("resume"), b"").unwrap();
-    assert!(!restart.status.success() && restart.stdout.is_empty() && lock.is_file());
-    let file = std::fs::File::open(store.join(".azforge-lock")).unwrap();
-    while file.try_lock().is_err() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    drop(file);
-    drop(Server::start(&store, None));
-    assert!(!lock.exists());
+    let line = started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let urls: Value = serde_json::from_str(&line).unwrap();
+    assert!(urls["git"].is_string() && !lock.exists());
+    drop(restart.stdin.take());
+    assert!(restart.wait().unwrap().success());
+    reader.join().unwrap();
 }
 
 #[test]
@@ -639,6 +671,128 @@ fn restart_cleans_real_abandoned_receive_pack_quarantine() {
     std::fs::create_dir(&legacy).unwrap();
     drop(Server::start(&store, None));
     assert!(!abandoned.exists() && !legacy.exists());
+}
+
+#[test]
+fn restart_cleans_an_index_cut_off_by_a_kill() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    drop(Server::start(&store, None));
+    let repo = store.join("az-site");
+    let main = git(&repo, "", &["rev-parse", "main"], true);
+    import(&repo, false, 20_000, &main);
+    let graphs = repo.join("objects/info/commit-graphs");
+    let partial = || {
+        std::fs::read_dir(&graphs)
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap())
+            .find(|e| e.file_name().to_string_lossy().starts_with("tmp_graph_"))
+            .map(|e| e.path())
+    };
+    // Kill Git itself, not Git for Windows' cmd\git.exe launcher.
+    #[cfg(windows)]
+    let executable = Path::new(&git(&repo, "", &["--exec-path"], true)).join("../../bin/git.exe");
+    #[cfg(not(windows))]
+    let executable = std::path::PathBuf::from("git");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    // The file exists only briefly, so try until a kill lands in time.
+    let left = loop {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = std::fs::remove_dir_all(&graphs);
+        let mut git = Command::new(&executable)
+            .current_dir(&repo)
+            .args(["commit-graph", "write", "--reachable", "--split"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while partial().is_none() && git.try_wait().unwrap().is_none() {}
+        let _ = git.kill();
+        git.wait().unwrap();
+        if let Some(path) = partial() {
+            break path;
+        }
+    };
+    // Other names Git uses for unfinished files among its objects.
+    let others = [
+        "objects/pack/tmp_bitmap_cut",
+        "objects/pack/tmp_mtimes_cut",
+        "objects/pack/multi-pack-index.d/tmp_midx_cut",
+        "objects/ab/tmp_obj_cut",
+        "objects/info/packs_cut",
+    ]
+    .map(|name| repo.join(name));
+    for path in &others {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"interrupted").unwrap();
+    }
+    drop(Server::start(&store, None));
+    for path in others.iter().chain([&left]) {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    git(&repo, "", &["fsck", "--full"], true);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_leftover_that_is_open_elsewhere_does_not_stop_the_start_but_a_lock_does() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    drop(Server::start(&store, None));
+    let repo = store.join("az-site");
+    let graph = repo.join("objects/info/commit-graphs/tmp_graph_held");
+    let incoming = repo.join("objects/tmp_objdir-incoming-held");
+    let object = incoming.join("tmp_obj_held");
+    let lock = repo.join("refs/heads/held.lock");
+    // Like a scanner that reads the file and doesn't let anyone delete it.
+    let hold = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"interrupted").unwrap();
+        std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .unwrap()
+    };
+    let start = || {
+        Server::command()
+            .args(["--port", "0", "--admin-port", "0"])
+            .args(["--shutdown-on-stdin-eof", "--data-dir"])
+            .arg(&store)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let held = [hold(&graph), hold(&object)];
+    let result = start();
+    let log = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        result.status.success() && !result.stdout.is_empty(),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 2, "{log}");
+    for name in ["tmp_graph_held", "tmp_objdir-incoming-held"] {
+        let lines = log.lines().filter(|line| {
+            line.starts_with("could not remove") && line.contains(&format!("{name},"))
+        });
+        assert_eq!(lines.count(), 1, "{name}: {log}");
+    }
+    assert!(graph.exists() && object.exists());
+    drop(held);
+    assert!(start().status.success());
+    assert!(!graph.exists() && !incoming.exists());
+
+    let held = hold(&lock);
+    let result = start();
+    let log = String::from_utf8(result.stderr).unwrap();
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(
+        log.contains("held.lock") && log.contains("Close the program"),
+        "{log}"
+    );
+    drop(held);
+    assert!(start().status.success() && !lock.exists());
 }
 
 fn quarantine(repo: &Path) -> Option<std::path::PathBuf> {

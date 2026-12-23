@@ -2,10 +2,62 @@
 
 ## Unreleased
 
+- Starting again right after Azforge is killed now works on Linux and macOS. Git
+  may still be finishing a push, so Azforge waits up to 30 seconds and says why.
+  Starting a second Azforge on the same data directory still fails, now with a
+  clear message.
+- On Windows, killing Azforge while Git starts no longer leaves a suspended
+  `git.exe` holding the server's output pipes open.
 - The Git and REST port now answers only to names it knows. IP addresses,
   `localhost`, container names and your configured names still work. Add
   others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
 - Both ports refuse requests sent by web pages from other sites.
+- `--tls-replace` makes a new generated certificate and trust file and keeps
+  your repositories and tokens. Use it to change the names on a directly
+  trusted certificate or replace an expired one. Running clients need the new
+  trust file. On 0.1.0, [delete two files instead](https://github.com/monk-eee/azforge/blob/main/docs/clients.md#replace-a-generated-certificate).
+- `--tls-self-signed` accepts wildcard names such as
+  `--tls-host '*.example.com'`. If you pass more than 64 `--tls-host` names,
+  the error suggests a wildcard.
+- `--tls-cert` and `--tls-key` can be links or sit in a linked folder, such as
+  `/tmp` on macOS.
+- On Linux and macOS, Azforge warns at startup if other users can read the
+  HTTPS key you supply.
+- Azforge says when the public sample logins work on your own repositories. Set
+  `sample_logins` for either provider, or `--sample-logins` with `--import`, to
+  keep them without the message or turn them off.
+- Files that Git leaves unfinished when it is killed are removed at the next
+  start. Your repositories are not affected. Don't start Azforge while you run
+  your own Git command on its data directory: it could remove that command's
+  unfinished files too.
+- Azforge no longer stops answering when nothing reads its stderr. Imports log
+  one line in total instead of two for each repository.
+
+### Upgrading from 0.1.0
+
+Your data and configuration files work as they are.
+
+- `github.com`, `api.github.com`, `dev.azure.com` and `<org>.visualstudio.com`
+  for your configured organizations need no new setting. HTTPS still needs them
+  on the certificate, for example with `--tls-host`.
+- Any other name with a dot now gets `403`: for example `git.example.com` from
+  a proxy, DNS or a container alias. Start with `--allowed-host git.example.com`
+  or `AZFORGE_ALLOWED_HOST=git.example.com`. You don't need to if the name is in
+  a public URL, `--tls-host` or your certificate, or ends in `.internal`,
+  `.local`, `.localhost`, `.invalid` or `.test`.
+- If you serve a web page through your own HTTPS proxy in front of Azforge, add
+  the proxy's name the same way: Azforge sees plain HTTP and would refuse the
+  page's requests. This doesn't open Azforge to other sites. It sends no CORS
+  headers, so their pages still can't read its replies.
+- Two rare HTTPS setups also need `--allowed-host`: your own certificate that has
+  only a Common Name, and a saved `--tls-self-signed` certificate if you restart
+  without its `--tls-host` names.
+- Hand-written clients: an HTTP request without `Host` now gets `400`, and a Git
+  `POST` without Git's content type gets `415`. Git and the SDKs send both.
+- With your own repositories, a new line at start-up says what the sample logins
+  can do. If `sample_logins = false` leaves nobody able to log in to anything,
+  Azforge now stops with an explanation. If only GitHub or only Azure Repos is
+  closed, it starts as before and says which.
 
 ## 0.1.0
 

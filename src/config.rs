@@ -27,6 +27,7 @@ struct Github {
     permissions: crate::auth::Permissions,
     app_issuer: Option<String>,
     app_public_key: Option<std::path::PathBuf>,
+    sample_logins: Option<bool>,
     repositories: Vec<Repository>,
 }
 
@@ -36,12 +37,7 @@ struct Azure {
     organization: String,
     project: String,
     repositories: Vec<Repository>,
-    #[serde(default = "enabled")]
-    sample_logins: bool,
-}
-
-fn enabled() -> bool {
-    true
+    sample_logins: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -64,9 +60,107 @@ pub struct Import {
     /// Import all refs and reachable history from a local bare repository
     #[arg(long, requires = "import", group = "source")]
     bare: Option<std::path::PathBuf>,
+    /// Keep the public sample logins for the imported repository, or turn them off
+    #[arg(long, requires = "import", value_name = "true|false")]
+    sample_logins: Option<bool>,
+}
+
+fn list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).into(),
+        [one, two] => format!("{one} and {two}"),
+        [one, rest @ ..] => format!("{one} and {} more", rest.len()),
+    }
+}
+
+/// Refuses a configuration nobody could log in to. Otherwise returns a warning
+/// for a provider that is closed to everybody, and one when the public logins
+/// are on and the user hasn't said that's fine.
+pub fn check_logins(
+    defs: &[Definition],
+    imported: bool,
+    github_signed: bool,
+    azure_signed: bool,
+) -> io::Result<Vec<String>> {
+    use crate::auth::Access;
+    let setting = if imported {
+        "--sample-logins"
+    } else {
+        "sample_logins"
+    };
+    let (mut closed, mut working) = (Vec::new(), false);
+    let (mut push, mut read) = (Vec::new(), Vec::new());
+    for (github, signed) in [(true, github_signed), (false, azure_signed)] {
+        let mine: Vec<_> = defs
+            .iter()
+            .filter(|def| def.project.is_none() == github)
+            .collect();
+        // Signed logins replace the sample ones for the whole provider.
+        if mine.is_empty() || signed {
+            working |= signed;
+            continue;
+        }
+        if !mine.iter().any(|def| def.has_sample_logins()) {
+            closed.push(match (github, imported) {
+                (true, true) => {
+                    "GitHub has no working login: add --github-app-issuer and --github-app-public-key"
+                }
+                (true, false) => {
+                    "GitHub has no working login: add app_issuer and app_public_key to each [[github]] section"
+                }
+                (false, _) => {
+                    "Azure Repos has no working login: add --azure-issuer, --azure-jwks and --azure-member"
+                }
+            });
+            continue;
+        }
+        working = true;
+        for def in mine {
+            if def.sample || def.sample_logins.is_some() {
+                continue;
+            }
+            let (name, allowed) = if github {
+                (&def.owner, def.permissions.get("contents").copied())
+            } else {
+                (&def.scope, Some(Access::Write))
+            };
+            let names = match allowed {
+                Some(Access::Write) => &mut push,
+                Some(_) => &mut read,
+                None => continue,
+            };
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    let mut warnings: Vec<_> = closed
+        .iter()
+        .map(|reason| format!("{reason}, or set {setting} to true"))
+        .collect();
+    if !working && !closed.is_empty() {
+        return Err(io::Error::other(warnings.join(". ")));
+    }
+    let allowed = [("read and push to", &push), ("read", &read)]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(verb, names)| format!("{verb} {}", list(names)))
+        .collect::<Vec<_>>();
+    if !allowed.is_empty() {
+        warnings.push(format!(
+            "The public sample logins are on: anyone who can reach this port can {}. Set {setting} to true or false to choose and hide this message.",
+            allowed.join(", and ")
+        ));
+    }
+    Ok(warnings)
 }
 
 impl Import {
+    pub fn is_used(&self) -> bool {
+        self.import.is_some()
+    }
+
     pub fn load(
         self,
         path: Option<&Path>,
@@ -99,7 +193,7 @@ impl Import {
                         organization: org.into(),
                         project: project.into(),
                         repositories: vec![repository],
-                        sample_logins: true,
+                        sample_logins: self.sample_logins,
                     }],
                 }
             } else {
@@ -110,6 +204,7 @@ impl Import {
                         permissions: crate::auth::defaults(),
                         app_issuer: None,
                         app_public_key: None,
+                        sample_logins: self.sample_logins,
                         repositories: vec![repository],
                     }],
                     azure: vec![],
@@ -117,7 +212,7 @@ impl Import {
             };
             let mut defs = definitions(cfg, Path::new("."))?;
             if let Some(id) = defs[0].installation {
-                eprintln!("GitHub installation: {id}");
+                crate::log::line(format!("GitHub installation: {id}"));
             }
             defs[0].source = self
                 .folder
@@ -282,7 +377,13 @@ fn definitions(cfg: Config, parent: &Path) -> io::Result<Vec<Definition>> {
         crate::auth::validate(&mut permissions)
             .map_err(|_| io::Error::other("invalid GitHub permissions"))?;
         for repo in group.repositories {
-            let mut def = repo.define(&owner, None, Some(group.installation), true, parent)?;
+            let mut def = repo.define(
+                &owner,
+                None,
+                Some(group.installation),
+                group.sample_logins,
+                parent,
+            )?;
             def.permissions = permissions.clone();
             def.app = app.clone();
             defs.push(def);
@@ -332,7 +433,7 @@ impl Repository {
         owner: &str,
         project: Option<&str>,
         installation: Option<u64>,
-        sample_logins: bool,
+        sample_logins: Option<bool>,
         parent: &Path,
     ) -> io::Result<Definition> {
         name(&self.name, project.is_none())?;

@@ -29,7 +29,7 @@ pub struct Repo {
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     pub(crate) ref_files: Arc<RwLock<()>>,
     pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
-    store_lock: Arc<std::fs::File>,
+    store_lock: Arc<StoreLock>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
     uploads: Arc<RwLock<()>>,
@@ -69,12 +69,54 @@ data 10
 done
 ";
 
-fn lock_store(root: &Path) -> io::Result<std::fs::File> {
-    use std::fs;
-    if !fs::symlink_metadata(root)?.is_dir() {
+// Git writers inherit `writers`, so they keep it after the server is killed.
+// They never get `_server`: if that one is held, an Azforge is running.
+struct StoreLock {
+    writers: std::fs::File,
+    _server: std::fs::File,
+}
+
+// A kill leaves Git finishing its current push or maintenance, usually for a
+// few seconds.
+const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+// Long enough for a server that is already exiting to let go.
+const SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn lock_store(root: &Path, limit: std::time::Duration) -> io::Result<StoreLock> {
+    const HOLDER: &str =
+        "Git finishing its work after Azforge was killed, or by a running Azforge 0.1.0";
+    if !std::fs::symlink_metadata(root)?.is_dir() {
         return Err(io::Error::other("expected a dedicated data directory"));
     }
-    let path = root.join(".azforge-lock");
+    let server = lock_file(root, ".azforge-server-lock")?;
+    if !lock_within(&server, SERVER_WAIT, || ())? {
+        return Err(io::Error::other(
+            "another Azforge is using it. Stop that one or choose a different directory",
+        ));
+    }
+    let writers = lock_file(root, ".azforge-lock")?;
+    let seconds = limit.as_secs();
+    let waiting = || {
+        crate::log::line(format!(
+            "data directory {} is in use by {HOLDER}; waiting up to {seconds} seconds",
+            root.display()
+        ));
+    };
+    if !lock_within(&writers, limit, waiting)? {
+        return Err(io::Error::other(format!(
+            "still in use by {HOLDER}, after waiting {seconds} seconds. Stop that Azforge, or try again shortly"
+        )));
+    }
+    crate::import::recover(root)?;
+    Ok(StoreLock {
+        writers,
+        _server: server,
+    })
+}
+
+fn lock_file(root: &Path, name: &str) -> io::Result<std::fs::File> {
+    use std::fs;
+    let path = root.join(name);
     if let Err(e) = fs::File::create_new(&path)
         && e.kind() != io::ErrorKind::AlreadyExists
     {
@@ -83,10 +125,29 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     if !fs::symlink_metadata(&path)?.is_file() {
         return Err(io::Error::other("invalid data lock"));
     }
-    let file = fs::File::open(path)?;
-    file.try_lock()?;
-    crate::import::recover(root)?;
-    Ok(file)
+    fs::File::open(path)
+}
+
+fn lock_within(
+    file: &std::fs::File,
+    limit: std::time::Duration,
+    waiting: impl FnOnce(),
+) -> io::Result<bool> {
+    use std::{fs::TryLockError, time::Instant};
+    let deadline = Instant::now() + limit;
+    let mut waiting = Some(waiting);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Ok(false),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if let Some(waiting) = waiting.take() {
+            waiting();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 // Share the cores between imports that run together. One thread each is as
@@ -96,6 +157,13 @@ fn import_threads(cores: usize, imports: usize) -> usize {
     cores.div_ceil(imports.clamp(1, cores))
 }
 
+// Repositories imported on an earlier start need no cores now.
+fn not_imported(root: &Path, ids: &[String]) -> usize {
+    ids.iter()
+        .filter(|id| !root.join(id).try_exists().unwrap_or(false))
+        .count()
+}
+
 pub async fn seed(
     root: &Path,
     definitions: Vec<crate::catalog::Definition>,
@@ -103,15 +171,24 @@ pub async fn seed(
 ) -> io::Result<crate::catalog::Catalog> {
     use futures_util::StreamExt;
     let path = root.to_owned();
-    let store_lock = Arc::new(
-        exec::spawn_blocking(move || lock_store(&path))
-            .await
-            .map_err(io::Error::other)??,
-    );
-    let imports = definitions
-        .iter()
-        .filter(|d| matches!(d.source, Some(crate::import::Source::Bare(_))))
-        .count();
+    let ids = |wanted: fn(&crate::import::Source) -> bool| -> Vec<String> {
+        definitions
+            .iter()
+            .filter(|d| d.source.as_ref().is_some_and(wanted))
+            .map(|d| d.id.clone())
+            .collect()
+    };
+    let every = ids(|_| true);
+    let bare = ids(|source| matches!(source, crate::import::Source::Bare(_)));
+    let (store_lock, new, imports) = exec::spawn_blocking(move || {
+        // Locking also clears away imports that never finished.
+        let lock = lock_store(&path, STORE_WAIT)?;
+        let new = not_imported(&path, &every);
+        Ok::<_, io::Error>((lock, new, not_imported(&path, &bare)))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let store_lock = Arc::new(store_lock);
     let threads = import_threads(*crate::CPUS, imports);
     // Finish independent imports even when another repository cannot publish.
     let mut rows = futures_util::stream::iter(definitions.into_iter().enumerate())
@@ -129,17 +206,25 @@ pub async fn seed(
         .collect::<Vec<_>>()
         .await;
     rows.sort_unstable_by_key(|(index, _)| *index);
-    Ok(catalog.attach(
-        rows.into_iter()
-            .map(|(_, row)| row)
-            .collect::<io::Result<_>>()?,
-    ))
+    let repos = rows
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect::<io::Result<_>>()?;
+    if new > 0 {
+        let noun = if new == 1 {
+            "repository"
+        } else {
+            "repositories"
+        };
+        crate::log::line(format!("Imported {new} {noun}"));
+    }
+    Ok(catalog.attach(repos))
 }
 
 async fn open(
     root: &Path,
     mut definition: crate::catalog::Definition,
-    store_lock: Arc<std::fs::File>,
+    store_lock: Arc<StoreLock>,
     threads: usize,
 ) -> io::Result<Repo> {
     let id = &definition.id;
@@ -176,7 +261,7 @@ async fn open(
                     "--quiet",
                     "--done",
                 ],
-                Some(&store_lock),
+                Some(&store_lock.writers),
                 false,
             )
             .await?;
@@ -193,7 +278,7 @@ async fn open(
             }
         }
         if let Some(crate::import::Source::Bare(path)) = &definition.source {
-            let branch = crate::bare::import(path, staging.path(), &store_lock, threads)
+            let branch = crate::bare::import(path, staging.path(), &store_lock.writers, threads)
                 .await
                 .map_err(crate::import::at(path))?;
             fs::write(
@@ -353,7 +438,9 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     use std::fs;
     let mut pending = vec![dir.to_owned()];
     let mut locks = Vec::new();
+    let mut leftovers = Vec::new();
     let mut incoming = Vec::new();
+    let objects = dir.join("objects");
     while let Some(path) = pending.pop() {
         if !fs::symlink_metadata(&path)?.is_dir() {
             return Err(io::Error::other("not a managed repository directory"));
@@ -369,32 +456,53 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
                 continue;
             }
             let meta = fs::symlink_metadata(entry.path())?;
+            // Git names its unfinished packs, indexes, graphs and objects this
+            // way and leaves them behind when it is killed.
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let unfinished = startup
+                && entry.path().starts_with(&objects)
+                && (name.starts_with("tmp_")
+                    || name.starts_with(".tmp-")
+                    || name.starts_with("packs_")
+                        && entry.path().parent() == Some(objects.join("info").as_path()));
             if meta.is_dir() {
-                if entry.path().parent() == Some(dir.join("objects").as_path())
-                    && quarantine(&entry.file_name())
+                if entry.path().parent() == Some(objects.as_path())
+                    && (unfinished || quarantine(&entry.file_name()))
                 {
                     incoming.push(entry.path());
+                } else {
+                    pending.push(entry.path());
                 }
-                pending.push(entry.path())
             } else if !meta.is_file() {
                 return Err(io::Error::other("unsupported repository entry"));
-            } else if entry.path().extension().is_some_and(|ext| ext == "lock")
-                || (startup
-                    && entry.path().parent() == Some(dir.join("objects/pack").as_path())
-                    && ["tmp_pack_", "tmp_idx_", "tmp_rev_", ".tmp-"]
-                        .iter()
-                        .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix)))
-            {
+            } else if entry.path().extension().is_some_and(|ext| ext == "lock") {
                 locks.push(entry.path());
+            } else if unfinished {
+                leftovers.push(entry.path());
             }
         }
     }
     // Ref updates are excluded. Only startup owns the entire object store.
     for path in locks {
-        fs::remove_file(path)?;
+        fs::remove_file(&path).map_err(|e| {
+            io::Error::other(format!(
+                "cannot remove {}, which stops Git from working: {e}. Close the program that has it open, such as a virus scanner or a backup, and try again",
+                path.display()
+            ))
+        })?;
     }
-    for path in incoming {
-        fs::remove_dir_all(path)?;
+    // These only take up space, so a virus scanner that has one open is no
+    // reason not to start.
+    let files = leftovers.iter().map(|path| (path, fs::remove_file(path)));
+    let folders = incoming.iter().map(|path| (path, fs::remove_dir_all(path)));
+    for (path, result) in files.chain(folders) {
+        if let Err(e) = result {
+            crate::log::line(format!(
+                "could not remove {}, left by an interrupted Git ({e}); trying again at the next start",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -713,7 +821,7 @@ impl Repo {
 
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
         let (mut child, stdin, mut stdout) =
-            spawn(&self.dir, args, Some(&self.store_lock), false).await?;
+            spawn(&self.dir, args, Some(&self.store_lock.writers), false).await?;
         drop(stdin);
         let status = tokio::select! {
             () = self.background_stop.wait() => {
@@ -758,7 +866,7 @@ impl Repo {
             }
             .await;
             if result.is_err() {
-                eprintln!("Git maintenance failed for {}", repo.id);
+                crate::log::line(format!("Git maintenance failed for {}", repo.id));
             }
             // A push that couldn't schedule its own index did so because of
             // this guard. Release it first, so that push is seen here.
@@ -787,7 +895,7 @@ impl Repo {
                 };
                 if repo.history.take_needs_graph() && repo.write_index().await.is_err() {
                     repo.history.changed();
-                    eprintln!("Git path indexing failed for {}", repo.id);
+                    crate::log::line(format!("Git path indexing failed for {}", repo.id));
                     return;
                 }
             }
@@ -907,7 +1015,7 @@ impl Repo {
             let (mut child, stdin, stdout) = spawn(
                 &repo.dir,
                 &args,
-                writer.then_some(repo.store_lock.as_ref()),
+                writer.then_some(&repo.store_lock.writers),
                 v2,
             )
             .await
@@ -1006,6 +1114,23 @@ mod tests {
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
+    #[test]
+    fn a_store_that_stays_locked_says_what_may_hold_it() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let held = std::fs::File::create(dir.path().join(".azforge-lock"))?;
+        held.try_lock()?;
+        let error = lock_store(dir.path(), Duration::ZERO)
+            .err()
+            .ok_or_else(|| io::Error::other("took a held lock"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("still in use by Git finishing its work")
+        );
+        drop(held);
+        lock_store(dir.path(), Duration::ZERO).map(drop)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn slow_reader_keeps_streaming_but_a_full_channel_times_out() -> io::Result<()> {
         let bytes = vec![42; 32 * 1024 * 10];
@@ -1039,6 +1164,18 @@ mod tests {
         let threads = [(16, 0), (16, 1), (16, 3), (16, 16), (16, 40), (1, 5)]
             .map(|(cores, imports)| import_threads(cores, imports));
         assert_eq!(threads, [16, 16, 6, 1, 1, 1]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    fn only_repositories_still_to_import_share_the_cores() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let ids = ["a", "b", "c"].map(str::to_owned);
+        assert_eq!(not_imported(root.path(), &ids), 3);
+        for id in &ids[..2] {
+            std::fs::create_dir(root.path().join(id)).unwrap();
+        }
+        assert_eq!(not_imported(root.path(), &ids), 1);
     }
 
     #[cfg(target_os = "linux")]

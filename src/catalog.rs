@@ -14,13 +14,17 @@ pub struct Definition {
     pub installation: Option<u64>,
     pub permissions: crate::auth::Permissions,
     pub app: Option<(String, std::path::PathBuf)>,
-    pub sample_logins: bool,
+    /// None when the user hasn't chosen; they are on then
+    pub sample_logins: Option<bool>,
     pub sample: bool,
     pub default_branch: String,
     pub source: Option<crate::import::Source>,
 }
 
 impl Definition {
+    pub fn has_sample_logins(&self) -> bool {
+        self.sample_logins.unwrap_or(true)
+    }
     pub fn azure_id(&self) -> String {
         if self.sample {
             format!("00000000-0000-4000-8000-{:012}", self.number)
@@ -60,7 +64,7 @@ pub fn samples() -> Vec<Definition> {
         installation: project.is_none().then_some(42),
         permissions: crate::auth::defaults(),
         app: None,
-        sample_logins: project != Some("private"),
+        sample_logins: Some(project != Some("private")),
         sample: true,
         default_branch: "main".into(),
         source: None,

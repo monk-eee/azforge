@@ -24,10 +24,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15-intel, windows-2025]
+        os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    steps:
+    steps: &rust-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -121,6 +121,15 @@ jobs:
           python3 scripts/image-smoke.py azforge:proof --platform linux/amd64
           python3 scripts/image-smoke.py azforge:proof --platform linux/amd64 --garden mount
           python3 scripts/image-smoke.py azforge:garden --platform linux/amd64 --garden image
+
+  # Macs are scarce. Pull requests skip this unless they have the mac label;
+  # main and releases always run it.
+  mac:
+    name: Rust (macos-15-intel)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac')
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps: *rust-steps
 
   dependencies:
     name: Dependency policy

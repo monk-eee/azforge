@@ -16,13 +16,13 @@ fn missing<T>(_: T) -> S {
 }
 fn failure(error: gix::Error) -> S {
     // Error messages can contain repository paths or object data.
-    eprintln!(
+    crate::log::line(format!(
         "Git repository read failed (io={:?}, corrupt={})",
         error
             .downcast_any_ref::<std::io::Error>()
             .map(std::io::Error::kind),
         error.is_corrupted()
-    );
+    ));
     S::INTERNAL_SERVER_ERROR
 }
 
@@ -193,7 +193,7 @@ fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
             _ => return Err(error.into()),
         }
     }
-    eprintln!("Git references kept changing during a read");
+    crate::log::line("Git references kept changing during a read");
     Err(S::SERVICE_UNAVAILABLE.into())
 }
 

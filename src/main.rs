@@ -1,3 +1,9 @@
+#![deny(
+    clippy::print_stderr,
+    clippy::dbg_macro,
+    reason = "a full stderr pipe would block the caller; use log::line"
+)]
+
 mod api;
 mod app_jwt;
 mod auth;
@@ -13,10 +19,13 @@ mod git;
 mod hosts;
 mod identity;
 mod import;
+mod log;
 mod objects;
 mod pages;
 mod tls;
 mod transport;
+#[cfg(windows)]
+mod windows_job;
 
 use axum::{
     Json, Router,
@@ -86,6 +95,13 @@ enum Cli {
     },
 }
 
+/// Like clap's own exit, but through the log so that it can't hang.
+fn refuse(error: clap::Error) -> ! {
+    log::line(error.to_string().trim_end());
+    log::flush();
+    std::process::exit(error.exit_code())
+}
+
 fn cli() -> Cli {
     let command = Cli::command().mut_subcommand("serve", |serve| {
         let known = serve
@@ -104,19 +120,22 @@ fn cli() -> Cli {
                 || key.starts_with("AZFORGE_TLS_")
                 || matches!(
                     key.as_ref(),
-                    "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER" | "AZFORGE_BARE"
+                    "AZFORGE_CONFIG"
+                        | "AZFORGE_IMPORT"
+                        | "AZFORGE_FOLDER"
+                        | "AZFORGE_BARE"
+                        | "AZFORGE_SAMPLE_LOGINS"
                 );
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
             {
-                clap::Error::raw(
+                refuse(clap::Error::raw(
                     clap::error::ErrorKind::InvalidValue,
                     format!(
                         "unknown or blank environment setting: {}\n",
                         key.escape_default()
                     ),
-                )
-                .exit();
+                ));
             }
         }
         serve.mut_args(|arg| {
@@ -149,11 +168,10 @@ fn cli() -> Cli {
         Err(error) if !error.use_stderr() => error.exit(),
         // hide_env_values only affects help. Clap's normal diagnostics can
         // also quote rejected values or reprint them in generated usage.
-        Err(error) => clap::Error::raw(
+        Err(error) => refuse(clap::Error::raw(
             error.kind(),
             "invalid or incomplete configuration; see azforge serve --help\n",
-        )
-        .exit(),
+        )),
     }
 }
 
@@ -282,12 +300,15 @@ static CPUS: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    log::catch_panics();
+    let result = run();
+    if let Err(error) = &result {
+        log::line(format!("Azforge could not start: {error}"));
+    }
+    log::flush();
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("Azforge could not start: {error}");
-            std::process::ExitCode::FAILURE
-        }
+        Err(_) => std::process::ExitCode::FAILURE,
     }
 }
 
@@ -305,8 +326,14 @@ fn run() -> io::Result<()> {
         .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
         .ok_or_else(|| io::Error::other("missing data directory"))?;
     boot::disable_seismograph_recording();
-    boot::block_on_with(&BootOptions::new("azforge"), |_| serve(cli, root))
-        .map_err(|e| io::Error::other(e.to_string()))?
+    let start = || {
+        boot::block_on_with(&BootOptions::new("azforge"), |_| serve(cli, root))
+            .map_err(|e| io::Error::other(e.to_string()))?
+    };
+    #[cfg(windows)]
+    return windows_job::run(start);
+    #[cfg(not(windows))]
+    start()
 }
 
 async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
@@ -341,6 +368,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
     let store = root.clone();
+    let imported = import.is_used();
     let (definitions, tls) = azuniverse_runtime::exec::spawn_blocking(move || {
         import
             .load(config.as_deref(), &store, &tls)
@@ -355,6 +383,14 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         .load(clock.clone())
         .await
         .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
+    for warning in config::check_logins(
+        &definitions,
+        imported,
+        !app_keys.is_empty(),
+        identity.is_some(),
+    )? {
+        log::line(warning);
+    }
     #[cfg(windows)]
     git::require_supported().await?;
     let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));

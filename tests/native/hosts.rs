@@ -268,6 +268,54 @@ fn allowed_and_configured_hosts_work_with_git() {
 }
 
 #[test]
+fn provider_names_work_without_allowed_host_as_in_v010() {
+    const NAMES: [&str; 4] = [
+        "github.com",
+        "api.github.com",
+        "dev.azure.com",
+        "acme.visualstudio.com",
+    ];
+    for https in [false, true] {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        // Over HTTPS the certificate has to name them, as before.
+        let mut args = vec![];
+        if https {
+            args.push("--tls-generate");
+            args.extend(NAMES.iter().flat_map(|name| ["--tls-host", name]));
+        }
+        let mut app = Server::with_args(dir.path(), None, None, &args);
+        let (scheme, address) = app.git.split_once("://").unwrap();
+        assert_eq!(scheme == "https", https);
+        let address: std::net::SocketAddr = address.parse().unwrap();
+        // Connect by name, so that Host and the TLS name are the real ones.
+        let mut http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(20));
+        for name in NAMES {
+            http = http.resolve(name, address);
+        }
+        if https {
+            let pem = std::fs::read(dir.path().join("azforge-ca.pem")).unwrap();
+            http = http.add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap());
+        }
+        app.http = http.build().unwrap();
+        let token = app.token(json!({}));
+        for (name, path, login) in [
+            ("github.com", GITHUB_GIT, token.as_str()),
+            ("api.github.com", "/repos/octo/docs/branches", &token),
+            ("dev.azure.com", AZURE, "azforge-reader"),
+            ("dev.azure.com", AZURE_GIT, "azforge-reader"),
+            ("acme.visualstudio.com", AZURE, "azforge-reader"),
+            ("acme.visualstudio.com", AZURE_GIT, "azforge-reader"),
+        ] {
+            let url = format!("{scheme}://{name}:{}{path}", address.port());
+            let response = app.http.get(&url).bearer_auth(login).send().unwrap();
+            assert_eq!(response.status(), 200, "{url}");
+        }
+    }
+}
+
+#[test]
 fn https_accepts_the_names_on_a_supplied_certificate() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let root = dir.path();
