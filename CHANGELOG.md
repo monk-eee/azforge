@@ -31,6 +31,9 @@ Your data and configuration files work as they are.
   can do. If `sample_logins = false` leaves nobody able to log in to anything,
   Azforge now stops with an explanation. If only GitHub or only Azure Repos is
   closed, it starts as before and says which.
+- Recursive GitHub tree listings now come back in GitHub's order: a folder's
+  contents follow the folder itself. The entries are the same, but if a listing
+  has several pages, each page can hold different ones than on 0.1.0.
 
 ### Access
 
@@ -60,6 +63,12 @@ Your data and configuration files work as they are.
 
 - Azforge no longer stops answering when nothing reads its stderr. Imports log
   one line in total instead of two for each repository.
+- Starting again right after Azforge is killed now works on Linux and macOS. Git
+  may still be finishing a push, so Azforge waits up to 30 seconds and says why.
+  Starting a second Azforge on the same data directory still fails, now with a
+  clear message.
+- Listing every file in a large GitHub repository no longer holds up other
+  requests.
 - Files that Git leaves unfinished when it is killed are removed at the next
   start. Your repositories are not affected. Don't start Azforge while you run
   your own Git command on its data directory: it could remove that command's
