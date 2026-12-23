@@ -405,7 +405,6 @@ dependencies = [
  "gix",
  "hyper",
  "hyper-util",
- "kaanal-winhandle",
  "percent-encoding",
  "process-wrap",
  "rcgen",
@@ -2668,15 +2667,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "kaanal-winhandle"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cf24d0d6a7d6113426af41cc2148453fdd4665f265f063173377f858e723b4"
-dependencies = [
- "windows-sys 0.61.2",
 ]
 
 [[package]]
