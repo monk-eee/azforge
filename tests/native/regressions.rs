@@ -55,7 +55,6 @@ fn fetch_during_loose_ref_packing() {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn clone_and_fetch_with_unborn_head() {
     let dir = tempfile::tempdir_in(".").unwrap();
@@ -102,7 +101,6 @@ fn clone_and_fetch_with_unborn_head() {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn fetch_while_branches_change() {
     let dir = tempfile::tempdir_in(".").unwrap();

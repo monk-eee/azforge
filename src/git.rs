@@ -788,7 +788,16 @@ impl Repo {
                 // A ref walk opens packed-refs before the loose files. Don't
                 // let pack-refs remove a loose file halfway through that walk.
                 // Normal pushes, blob reads and object repacking stay concurrent.
-                if let Ok(_exclusive) = repo.ref_files.try_write() {
+                // Queue behind existing Windows listings, rather than skipping
+                // packing indefinitely while new fetches keep arriving.
+                #[cfg(windows)]
+                let turn = tokio::select! {
+                    () = repo.background_stop.wait() => return Ok(()),
+                    guard = repo.ref_files.write() => Some(guard),
+                };
+                #[cfg(not(windows))]
+                let turn = repo.ref_files.try_write().ok();
+                if let Some(_exclusive) = turn {
                     repo.maintenance(&["maintenance", "run", "--auto", "--task=pack-refs"])
                         .await?;
                 }

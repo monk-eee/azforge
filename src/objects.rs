@@ -155,12 +155,10 @@ impl PackedRefs {
         db: &Repository,
         walk: impl Fn(Option<&Buffer>) -> gix::Result<T>,
     ) -> Result<T, ReadError> {
-        // An external pack-refs prunes loose files one at a time. A large
-        // walk can hit a different disappearing file on every attempt.
         #[cfg(windows)]
-        let pauses = &[1, 10, 50, 100, 200, 400, 800, 0][..];
+        let pauses = walk_pauses(db);
         #[cfg(not(windows))]
-        let pauses = &[0; 4][..];
+        let pauses = [0; 3].into_iter();
         retry_with_pauses(pauses, || {
             let before = self.current(db)?;
             let result = walk(before.as_deref())?;
@@ -203,12 +201,52 @@ impl PackedRefs {
     }
 }
 
-fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
-    retry_with_pauses(&[1, 10, 50, 0], read)
+// An external pack-refs prunes loose files one at a time. Only extend the
+// backoff if fewer files remain; never use this count to validate a listing.
+#[cfg(windows)]
+fn walk_pauses(db: &Repository) -> impl Iterator<Item = u64> {
+    let start = Instant::now();
+    let mut previous = usize::MAX;
+    [1, 10, 50, 100, 200, 400]
+        .into_iter()
+        .chain(std::iter::from_fn(move || {
+            let mut dirs = vec![db.git_dir().join("refs")];
+            let mut remaining = 0;
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).ok()? {
+                    let entry = entry.ok()?;
+                    let meta = entry.metadata().ok()?;
+                    if !crate::import::plain(&meta) {
+                        return None;
+                    }
+                    if meta.is_dir() {
+                        dirs.push(entry.path());
+                    } else if entry.path().extension().is_none_or(|ext| ext != "lock") {
+                        remaining += 1;
+                    }
+                }
+            }
+            // Leave room for slow disks (~4x a 10k pack on hosted NTFS),
+            // without letting unrelated branch churn renew the wait forever.
+            if remaining >= previous
+                || start.elapsed() + Duration::from_millis(800) > Duration::from_secs(15)
+            {
+                return None;
+            }
+            previous = remaining;
+            Some(800)
+        }))
 }
 
-fn retry_with_pauses<T>(pauses: &[u64], read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
-    for &pause in pauses {
+fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
+    retry_with_pauses([1, 10, 50].into_iter(), read)
+}
+
+fn retry_with_pauses<T>(
+    mut pauses: impl Iterator<Item = u64>,
+    read: impl Fn() -> gix::Result<T>,
+) -> Result<T, ReadError> {
+    loop {
         let error = match read() {
             Ok(value) => return Ok(value),
             Err(error) => error,
@@ -218,7 +256,10 @@ fn retry_with_pauses<T>(pauses: &[u64], read: impl Fn() -> gix::Result<T>) -> Re
             Some(io::ErrorKind::PermissionDenied) if cfg!(windows) => {}
             _ => return Err(error.into()),
         }
-        if cfg!(windows) && pause != 0 {
+        let Some(pause) = pauses.next() else {
+            break;
+        };
+        if cfg!(windows) {
             std::thread::sleep(Duration::from_millis(pause));
         }
     }
@@ -290,6 +331,23 @@ fn packed_ref(db: &Repository, packed: &PackedRefs, exact: &str) -> gix::Result<
         .try_find(exact)?
         .filter(|r| r.name.as_bstr() == exact)
         .map(|r| r.target()))
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn a_large_walk_extends_its_backoff_only_while_files_disappear() {
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let db = gix::init_bare(temp.path()).unwrap();
+    let path = temp.path().join("refs/heads/topic");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("first"), "1".repeat(40)).unwrap();
+    std::fs::write(path.join("second"), "2".repeat(40)).unwrap();
+    let mut retries = walk_pauses(&db);
+    assert!(retries.nth(6).is_some());
+    std::fs::remove_file(path.join("first")).unwrap();
+    assert!(retries.next().is_some());
+    assert!(retries.next().is_none());
 }
 
 #[cfg(windows)]
