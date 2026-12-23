@@ -214,8 +214,10 @@ why it refused.
 
 **On a server that several people share, give the container a memory limit**, for
 example `docker run --memory 4g`. Azforge and Git then can't take the memory that
-other programs on the machine need. Git needs most of it for tidying up and for
-cloning large repositories, so try your largest one before you choose a limit.
+other programs on the machine need. If they reach it, Linux stops Git or Azforge,
+so the request fails or the container stops. Git needs most of it for tidying up
+and for cloning large repositories, so try your largest one before you choose a
+limit.
 
 On GitHub lists, follow the `Link` header with `rel="next"` or `rel="last"`. Branches
 and commits default to 30 entries. Use `per_page` (up to 100) and `page`
