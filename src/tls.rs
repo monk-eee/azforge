@@ -6,41 +6,14 @@ use std::{
     sync::Arc,
     time::SystemTime,
 };
-use tokio_rustls::TlsAcceptor;
-
-pub fn check_host(
-    app: &crate::Forge,
-    name: &crate::transport::TlsName,
-    host: &str,
-    azure: bool,
-) -> Result<(), axum::http::StatusCode> {
-    let matches_origin = |url: &str| {
-        url.split_once("://")
-            .and_then(|(_, address)| address.parse::<axum::http::uri::Authority>().ok())
-            .is_some_and(|s| s.host().trim_end_matches('.').eq_ignore_ascii_case(host))
-    };
-    let wrong_provider = match host {
-        "github.com" | "api.github.com" => azure,
-        "dev.azure.com" => !azure,
-        _ if host.ends_with(".visualstudio.com") => !azure,
-        _ if matches_origin(&app.git) => false,
-        _ => {
-            let gh = matches_origin(&app.github_public_url)
-                || matches_origin(&app.github_api_public_url);
-            let az = matches_origin(&app.azure_public_url);
-            gh != az && az != azure
-        }
-    };
-    if wrong_provider
-        || name
-            .0
-            .as_deref()
-            .is_some_and(|s| !s.trim_end_matches('.').eq_ignore_ascii_case(host))
-    {
-        return Err(axum::http::StatusCode::MISDIRECTED_REQUEST);
-    }
-    Ok(())
-}
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        client::verify_server_name,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+        server::ParsedCertificate,
+    },
+};
 
 #[derive(clap::Args)]
 #[group(id = "tls")]
@@ -68,9 +41,15 @@ pub struct Options {
 pub struct Listener {
     pub acceptor: TlsAcceptor,
     pub public: Option<PathBuf>,
+    /// The server's own certificate when it wasn't generated here
+    pub supplied: Option<CertificateDer<'static>>,
 }
 
 impl Options {
+    pub fn hosts(&self) -> &[String] {
+        &self.tls_host
+    }
+
     pub fn check_source(&self, input: &crate::import::Source) -> io::Result<()> {
         for path in self.tls_key.iter().chain(&self.tls_export) {
             input.check(path)?;
@@ -79,6 +58,7 @@ impl Options {
     }
 
     pub async fn prepare(self, root: PathBuf, now: SystemTime) -> io::Result<Option<Listener>> {
+        let chain = self.tls_cert.clone();
         let Some(settings) = Settings::resolve(
             TlsOptions {
                 cert: self.tls_cert,
@@ -124,9 +104,14 @@ impl Options {
                 None
             };
             prepared.config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let supplied = chain
+                .map(CertificateDer::from_pem_file)
+                .transpose()
+                .map_err(io::Error::other)?;
             Ok(Some(Listener {
                 acceptor: TlsAcceptor::from(Arc::new(prepared.config)),
                 public,
+                supplied,
             }))
         })
         .await
@@ -134,18 +119,17 @@ impl Options {
     }
 }
 
+pub fn covers(cert: &CertificateDer<'_>, host: &str) -> io::Result<()> {
+    let cert = ParsedCertificate::try_from(cert).map_err(io::Error::other)?;
+    let name = ServerName::try_from(host).map_err(io::Error::other)?;
+    verify_server_name(&cert, &name).map_err(io::Error::other)
+}
+
 // A persistent self-signed identity keeps its original SANs on restart.
 fn check_names(pem: &str, hosts: &[&str]) -> io::Result<()> {
-    use tokio_rustls::rustls::{
-        client::verify_server_name,
-        pki_types::{CertificateDer, ServerName, pem::PemObject},
-        server::ParsedCertificate,
-    };
-    let der = CertificateDer::from_pem_slice(pem.as_bytes()).map_err(io::Error::other)?;
-    let cert = ParsedCertificate::try_from(&der).map_err(io::Error::other)?;
+    let cert = CertificateDer::from_pem_slice(pem.as_bytes()).map_err(io::Error::other)?;
     for host in hosts {
-        let name = ServerName::try_from(*host).map_err(io::Error::other)?;
-        verify_server_name(&cert, &name).map_err(|_| {
+        covers(&cert, host).map_err(|_| {
             io::Error::other(
                 "self-signed certificate does not cover the requested host; use a fresh data directory",
             )

@@ -132,9 +132,26 @@ listener's own address if you override just one provider. Set `--github-api-publ
 `AZFORGE_GITHUB_API_PUBLIC_URL`) for a separate REST origin. It defaults
 to the GitHub clone origin and is used for REST links, not `clone_url`
 or `html_url`.
+
+The data port answers to any IP address, `localhost`, names without a dot
+(such as a container name) and names ending in `.internal`, `.local`,
+`.localhost`, `.invalid` or `.test`. It also answers to `github.com`,
+`api.github.com`, `dev.azure.com`, `<org>.visualstudio.com` for your own
+organizations, and the names in your public URLs, `--tls-host` or
+certificate. Add others with `--allowed-host git.example.com` (repeatable)
+or `AZFORGE_ALLOWED_HOST=git.example.com,docs.example.com`. Any other name
+gets `403` and that hint. `GET /readyz` answers to every name.
+
+Browsers add an `Origin` header; Git and the SDKs don't. If there is one, it
+must match the scheme, host and port of the request, be a loopback address
+or `localhost`, or use a name given with `--allowed-host`. The admin port
+accepts only `localhost`, `127.0.0.1` and `::1` in both headers.
+
 Publish container ports only on loopback (`-p 127.0.0.1:10070:10070`):
 the synthetic credentials are public. Never expose the port.
 
+Like Git's own server, a Git `POST` needs the matching
+`application/x-git-*-request` content type, or it gets `415`. Git sends it.
 Smart HTTP accepts identity or single-member gzip (`gzip` or `x-gzip`)
 requests. Multiple members or
 trailing bytes return 400. A successful flush-only upload-pack probe

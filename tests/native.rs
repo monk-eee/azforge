@@ -19,6 +19,8 @@ mod bare;
 mod catalog;
 #[path = "native/client_reads.rs"]
 mod client_reads;
+#[path = "native/hosts.rs"]
+mod hosts;
 #[path = "native/identity.rs"]
 mod identity;
 #[path = "native/import.rs"]

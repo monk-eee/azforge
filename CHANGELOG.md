@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The Git and REST port now answers only to names it knows. IP addresses,
+  `localhost`, container names and your configured names still work. Add
+  others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
+- Both ports refuse requests sent by web pages from other sites.
+
 ## 0.1.0
 
 Azforge lets you test a build that uses GitHub or Azure Repos without a
