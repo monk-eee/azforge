@@ -132,6 +132,10 @@ jobs:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac')
     runs-on: macos-15-intel
     timeout-minutes: 30
+    # Keep debug assertions, but don't generate and link symbols on the Intel runner.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps: *rust-steps
 
   dependencies:
