@@ -1,0 +1,32 @@
+name: Repeated concurrent fetch
+on:
+  push:
+    branches: [scratch/checks-only67]
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Repeat 300 times
+        run: |
+          set -euo pipefail
+          git --version
+          test=$(cargo test --locked --all-features --test native --no-run --message-format=json | jq -r 'select(.target.name=="native" and .executable!=null)|.executable')
+          test -x "$test"
+          for run in {1..300}; do
+            "$test" --exact regressions::fetch_while_branches_change --nocapture >run.log 2>&1 || { cat run.log; exit 1; }
+            grep -q '1 passed' run.log
+            grep 'retrying fetch' run.log || :
+            if (( run % 25 == 0 )); then echo "$run passed"; fi
+          done
+      - name: Check all targets
+        if: always()
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-features
