@@ -1,5 +1,5 @@
-//! On Windows upload-pack can successfully list a delete-pending loose
-//! ref at zero, or omit it. Never release a partial listing to fetch --prune.
+//! A loose ref deleted during upload-pack can be listed at zero. On Windows
+//! packing can also hide a ref, so check for missing names there too.
 use super::{Body, Repo, S, spawn};
 use std::{collections::HashSet, io, time::Duration};
 use tokio::{
@@ -15,6 +15,7 @@ fn length(header: &[u8]) -> Option<usize> {
 
 // Git applies ref-prefix to raw names, not path components. Reduce overlapping
 // prefixes so even a long request needs just one binary search per name.
+#[cfg(windows)]
 fn prefixes(mut request: &[u8]) -> Result<Vec<Vec<u8>>, S> {
     let mut filters = Vec::new();
     while !request.is_empty() {
@@ -34,11 +35,13 @@ fn prefixes(mut request: &[u8]) -> Result<Vec<Vec<u8>>, S> {
     Ok(filters)
 }
 
+#[cfg(windows)]
 fn matches(filters: &[Vec<u8>], name: &[u8]) -> bool {
     let end = filters.partition_point(|p| p.as_slice() <= name);
     end > 0 && name.starts_with(&filters[end - 1])
 }
 
+#[cfg(windows)]
 fn tracked(name: &[u8]) -> bool {
     name.starts_with(b"refs/heads/") || name.starts_with(b"refs/tags/")
 }
@@ -49,16 +52,23 @@ pub(super) async fn checked(
     request: Vec<u8>,
     prefix: Vec<u8>,
 ) -> Result<Body, S> {
+    #[cfg(windows)]
     let filters = prefixes(&request)?;
     // Keep our own pack-refs out of both walks and Git's listing between them.
+    #[cfg(windows)]
     let _guard = repo.ref_files.read().await;
     let attempt = || async {
-        let selection = filters.clone();
-        let mut missing = crate::objects::advertised_names(repo, move |name| {
-            (name == b"HEAD" || tracked(name)) && matches(&selection, name)
-        })
-        .await
-        .map_err(|_| S::SERVICE_UNAVAILABLE)?;
+        #[cfg(windows)]
+        let mut missing = {
+            let selection = filters.clone();
+            crate::objects::advertised_names(repo, move |name| {
+                (name == b"HEAD" || tracked(name)) && matches(&selection, name)
+            })
+            .await
+            .map_err(|_| S::SERVICE_UNAVAILABLE)?
+        };
+        #[cfg(not(windows))]
+        let mut missing = HashSet::new();
         let v2 = !request.is_empty();
         let (mut child, mut stdin, stdout) = spawn(&repo.dir, args, None, v2)
             .await
@@ -78,6 +88,7 @@ pub(super) async fn checked(
         }
         // Only names present both before and after Git ran are mandatory.
         // New names are harmless; a complete answer needs no second walk.
+        #[cfg(windows)]
         if listing.is_some() && !missing.is_empty() {
             let still_missing =
                 crate::objects::advertised_names(repo, move |name| missing.contains(name))
@@ -163,4 +174,20 @@ async fn inspect(
         Body::from(bytes)
     };
     Ok(Some(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zero_is_only_valid_for_the_empty_repository_marker() -> io::Result<()> {
+        for (name, valid) in [("refs/heads/gone", false), ("capabilities^{}", true)] {
+            let line = format!("{} {name}\0multi_ack\n", "0".repeat(40));
+            let packet = format!("{:04x}{line}0000", line.len() + 4);
+            let body = inspect(packet.as_bytes(), Vec::new(), &mut HashSet::new()).await?;
+            assert_eq!(body.is_some(), valid, "{name}");
+        }
+        Ok(())
+    }
 }

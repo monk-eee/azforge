@@ -47,12 +47,12 @@ the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
 
-On Windows, Git can leave a branch or tag out of its list, or list it with an
-all-zero ID, while another Git process packs refs. Azforge checks each list
-before sending it, so a client can't delete its copy of a branch because of an
-incomplete answer. If a list is wrong, Azforge asks Git once more, then returns
-`503`. Try again. Branches that come and go during the check are fine, and so
-are empty repositories. The list isn't a snapshot of one moment.
+If another process deletes a branch while Git is listing refs for a clone or
+fetch, Git can report the branch with an all-zero ID. Azforge checks for this
+before sending the list. On Windows it also checks for branches or tags that
+Git can omit while packing refs. If a list is wrong, Azforge asks Git once
+more, then returns `503` if the second list is also wrong. Try again. The
+list isn't a snapshot of one moment.
 
 Azforge packs refs after a push, and lets running lists finish first. If it
 can't start within three seconds, it leaves packing to the next push. If your

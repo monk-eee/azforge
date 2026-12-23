@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A clone or fetch on Linux or macOS no longer asks Git for an all-zero
+  commit ID when another process deletes a branch during the listing.
 - On Windows, a clone or fetch no longer fails, or misses a branch or tag, while
   Git is packing refs. If the list still isn't complete after a few retries, the
   client gets `503` and can try again.
