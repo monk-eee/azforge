@@ -622,14 +622,20 @@ fn a_wildcard_works_with_either_certificate_and_names_are_limited_to_64() {
         let mut flags = vec!["--tls-generate"];
         flags.extend(mode);
         flags.push("--tls-host");
-        let (most, over) = (names(64), names(65));
+        let many = names(100);
+        // Over 32 KiB in the certificate, but short enough for Windows' limit
+        // on a command line.
+        let over = (0..5000)
+            .map(|n| format!("h{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
         let store = tmp.path().join("many");
         let error = refused(&[&flags[..], &[&over]].concat(), &store);
         assert!(
-            error.contains("64") && error.contains("wildcard"),
+            error.contains("32 KiB") && error.contains("wildcard"),
             "{error}"
         );
-        Server::with_args(&store, None, None, &[&flags[..], &[&most]].concat());
+        Server::with_args(&store, None, None, &[&flags[..], &[&many]].concat());
     }
 }
 

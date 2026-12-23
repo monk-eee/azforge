@@ -9,6 +9,8 @@
   thousands are live. To go back to an older version afterwards, stop Azforge
   normally first. If it was killed, an older version may refuse to start; start
   this version once more and stop it normally.
+- A generated certificate is no longer limited to 64 `--tls-host` names. It can
+  now be up to 32 KiB, which is about 800 names of 35 characters.
 
 ## 0.1.1
 

@@ -249,9 +249,10 @@ key instead, replace the TLS flags with `--tls-cert chain.pem --tls-key key.pem`
 read the key. Either path can go through a link, such as a mounted secret.
 Keep keys outside all import sources.
 
-A generated certificate takes up to 64 `--tls-host` names. If you need more, use
-a wildcard: `--tls-host '*.example.com'` covers every name one level below
-`example.com` and counts once.
+A generated certificate can hold `--tls-host` names up to a total size of 32 KiB,
+the most that Windows clients accept. That's about 800 names of 35 characters.
+If you need more, use a wildcard: `--tls-host '*.example.com'` covers every name
+one level below `example.com`.
 
 Mount **only** `trust.pem` read-only in clients, e.g. set `GIT_SSL_CAINFO`
 to its mounted path. The export parent must exist. An existing file with

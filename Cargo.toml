@@ -10,11 +10,11 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 axum = "0.8"
-azuniverse-runtime = { version = "=0.3.0", default-features = false }
-azuniverse-discovery = "=0.3.0"
-azuniverse-clock = "=0.3.0"
-azuniverse-identity = "=0.3.0"
-azuniverse-tls = "=0.3.0"
+azuniverse-runtime = { version = "=0.3.4", default-features = false }
+azuniverse-discovery = "=0.3.4"
+azuniverse-clock = "=0.3.4"
+azuniverse-identity = "=0.3.4"
+azuniverse-tls = "=0.3.4"
 base64 = "0.22"
 futures-util = "0.3"
 gix = { version = "0.91", default-features = false, features = ["sha1", "parallel"] }
@@ -34,7 +34,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio-util = { version = "0.7", features = ["io"] }
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
-azuniverse-seed = "=0.3.0"
+azuniverse-seed = "=0.3.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["thread"] }
