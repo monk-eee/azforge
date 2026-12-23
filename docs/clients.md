@@ -45,7 +45,10 @@ which refuses to open repositories there.
 
 On Windows, Azforge walks the requested branches and tags before asking
 Git to list them. It rechecks missing names afterwards, so concurrent
-creations and deletions are allowed without waiting for packing. It expects
+creations and deletions are allowed. Listings wait for Azforge's own ref
+packing. New bare imports pack refs on the staged copy before serving it.
+For external packing, a walk retries transient file errors with bounded
+pauses. Azforge expects
 `HEAD` only when requested and its branch exists. Empty repositories and
 dangling symbolic refs are allowed, but a real ref at zero is not.
 If the listing is inconsistent it gives Git

@@ -4,6 +4,58 @@ use std::{
     net::TcpStream,
 };
 
+#[cfg(windows)]
+#[test]
+fn fetch_during_loose_ref_packing() {
+    for count in [20, 1000] {
+        for external in [false, true] {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let app = Server::start(dir.path(), None);
+            let bare = dir.path().join("gh-docs");
+            let token = app.token(json!({"permissions":{"contents":"write"}}));
+            let url = format!("{}/octo/docs.git", app.git);
+            let client = dir.path().join("client");
+            git(dir.path(), &token, &["clone", &url, "client"], true);
+            let tip = git(&client, "", &["rev-parse", "HEAD"], true);
+            let loose = bare.join("refs/heads");
+            for i in 0..count {
+                std::fs::write(loose.join(format!("batch-{i}")), format!("{tip}\n")).unwrap();
+            }
+            std::thread::scope(|scope| {
+                if external {
+                    scope.spawn(|| git(&bare, "", &["pack-refs", "--all"], true));
+                } else {
+                    // A successful push schedules the server's auto-maintenance.
+                    git(&client, &token, &["push", "origin", "HEAD:trigger"], true);
+                }
+                git(&client, &token, &["fetch", "--prune"], true);
+            });
+            let refs = git(
+                &client,
+                "",
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/remotes/origin/batch-*",
+                ],
+                true,
+            );
+            assert_eq!(refs.lines().count(), count);
+            assert!(refs.lines().all(|id| id == tip));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while loose.join("batch-0").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "packing never finished"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(bare.join("packed-refs").is_file());
+        }
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn clone_and_fetch_with_unborn_head() {
     let dir = tempfile::tempdir_in(".").unwrap();
@@ -76,7 +128,6 @@ fn fetch_while_branches_change() {
     });
 }
 
-#[cfg(windows)]
 #[test]
 fn token_scheme_only_authorizes_installation_grants() {
     let dir = tempfile::tempdir().unwrap();

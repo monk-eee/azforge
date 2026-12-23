@@ -50,6 +50,8 @@ pub(super) async fn checked(
     prefix: Vec<u8>,
 ) -> Result<Body, S> {
     let filters = prefixes(&request)?;
+    // Keep our own pack-refs out of both walks and Git's listing between them.
+    let _guard = repo.ref_files.read().await;
     let attempt = || async {
         let selection = filters.clone();
         let mut missing = crate::objects::advertised_names(repo, move |name| {

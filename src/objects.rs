@@ -155,7 +155,13 @@ impl PackedRefs {
         db: &Repository,
         walk: impl Fn(Option<&Buffer>) -> gix::Result<T>,
     ) -> Result<T, ReadError> {
-        retry(|| {
+        // An external pack-refs prunes loose files one at a time. A large
+        // walk can hit a different disappearing file on every attempt.
+        #[cfg(windows)]
+        let pauses = &[1, 10, 50, 100, 200, 400, 800, 0][..];
+        #[cfg(not(windows))]
+        let pauses = &[0; 4][..];
+        retry_with_pauses(pauses, || {
             let before = self.current(db)?;
             let result = walk(before.as_deref())?;
             // Loose files may have been packed and pruned during the walk.
@@ -198,19 +204,22 @@ impl PackedRefs {
 }
 
 fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
-    for pause in [1, 10, 50, 0] {
+    retry_with_pauses(&[1, 10, 50, 0], read)
+}
+
+fn retry_with_pauses<T>(pauses: &[u64], read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
+    for &pause in pauses {
         let error = match read() {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
         match error.downcast_any_ref::<io::Error>().map(io::Error::kind) {
             Some(io::ErrorKind::NotFound | io::ErrorKind::Interrupted) => {}
-            // Windows won't open a deleted file until its last reader is done.
-            // Without a pause every attempt can land in that same moment.
-            Some(io::ErrorKind::PermissionDenied) if cfg!(windows) => {
-                std::thread::sleep(Duration::from_millis(pause));
-            }
+            Some(io::ErrorKind::PermissionDenied) if cfg!(windows) => {}
             _ => return Err(error.into()),
+        }
+        if cfg!(windows) && pause != 0 {
+            std::thread::sleep(Duration::from_millis(pause));
         }
     }
     eprintln!("Git references kept changing during a read");

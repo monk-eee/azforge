@@ -215,6 +215,10 @@ async fn open(
                 format!("ref: refs/heads/{branch}\n"),
             )
             .await?;
+            // Pruning thousands of imported loose refs can take seconds on
+            // Windows. Do it on the staged copy, before readers need the lock.
+            #[cfg(windows)]
+            run(staging.path(), &["pack-refs", "--all"], &[]).await?;
         }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
         publish(staging.path(), &dir).await?;
