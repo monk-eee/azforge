@@ -160,7 +160,15 @@ pub async fn keys(defs: &[crate::catalog::Definition], global: Option<AppKey>) -
 pub fn authorize(app: &Forge, headers: &HeaderMap, token: &str, id: u64) -> Result<(), StatusCode> {
     let allowed = match app.app_keys.get(&id) {
         None if !app.app_keys.is_empty() => return Err(StatusCode::NOT_FOUND),
-        None => token == "azforge-app",
+        None => {
+            token == "azforge-app"
+                && app
+                    .repos
+                    .directory
+                    .installations
+                    .get(&id)
+                    .is_none_or(|group| group.sample_logins)
+        }
         Some(key) => {
             let bearer = headers
                 .get("authorization")

@@ -452,7 +452,7 @@ fn summary(r: &Repo, app: &crate::Forge) -> Value {
         repo["organization"] = json!(r.owner);
         repo["permissions"] = if app.identity.is_some() {
             json!([])
-        } else if r.sample_logins {
+        } else if r.has_sample_logins() {
             json!(["Read", "Contribute"])
         } else {
             json!(["No access"])
@@ -462,6 +462,8 @@ fn summary(r: &Repo, app: &crate::Forge) -> Value {
         repo["owner"] = json!(r.owner);
         repo["permissions"] = if !app.app_keys.is_empty() {
             json!([])
+        } else if !r.has_sample_logins() {
+            json!(["No access"])
         } else if r.permissions.get("contents") == Some(&crate::auth::Access::Read) {
             json!(["Contents: read"])
         } else if !r.permissions.contains_key("contents") {

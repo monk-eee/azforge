@@ -265,7 +265,7 @@ impl Access<'_> {
     pub fn allows(&self, repo: &crate::git::Repo, write: bool) -> bool {
         self.0.iter().any(|(p, w)| {
             (if p.is_empty() {
-                repo.sample_logins
+                repo.has_sample_logins()
             } else {
                 *p == repo.scope
             }) && (!write || *w)
