@@ -10,8 +10,9 @@ COPY LICENSE-APACHE LICENSE-MIT /usr/share/doc/azforge/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git curl \
     && test -x "$(git --exec-path)/git-http-backend" \
-    && rm -rf /var/lib/apt/lists/*
-ARG VERSION=0.1.0
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o 65534 -g 65534 /data
+ARG VERSION=0.1.1
 ARG REVISION
 LABEL org.opencontainers.image.source="https://github.com/monk-eee/azforge" \
       org.opencontainers.image.version="${VERSION}" \
@@ -28,8 +29,9 @@ CMD ["serve"]
 FROM runtime AS prebuilt
 ARG TARGETARCH
 COPY --chmod=0755 dist/linux/${TARGETARCH}/azforge /usr/local/bin/azforge
-# FSTOP starts the provider without arguments on a private bridge.
-CMD ["serve", "--bind", "0.0.0.0"]
+# A published port can't reach the container's loopback address. Set this here,
+# not in CMD, so that it still applies when someone passes their own arguments.
+ENV AZFORGE_BIND=0.0.0.0
 
 FROM runtime AS source
 COPY --from=build /build/target/release/azforge /usr/local/bin/azforge

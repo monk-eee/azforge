@@ -3,7 +3,7 @@ use axum::http::StatusCode as S;
 use azuniverse_runtime::exec;
 use gix::refs::{file::loose::Reference, packed::Buffer};
 use gix::{ObjectId, Repository, object::Kind};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -16,13 +16,13 @@ fn missing<T>(_: T) -> S {
 }
 fn failure(error: gix::Error) -> S {
     // Error messages can contain repository paths or object data.
-    eprintln!(
+    crate::log::line(format!(
         "Git repository read failed (io={:?}, corrupt={})",
         error
             .downcast_any_ref::<std::io::Error>()
             .map(std::io::Error::kind),
         error.is_corrupted()
-    );
+    ));
     S::INTERNAL_SERVER_ERROR
 }
 
@@ -277,7 +277,7 @@ fn retry_with_pauses<T>(
             std::thread::sleep(Duration::from_millis(pause));
         }
     }
-    eprintln!("Git references kept changing during a read");
+    crate::log::line("Git references kept changing during a read");
     Err(S::SERVICE_UNAVAILABLE.into())
 }
 
@@ -634,6 +634,123 @@ pub async fn entry(repo: &Repo, sha: &str, path: &str) -> Result<(String, &'stat
     .await
 }
 
+#[derive(serde::Serialize)]
+struct Entry<'a> {
+    kind: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lossy: bool,
+    mode: &'a str,
+    name: &'a str,
+    path: &'a str,
+    sha: String,
+    r#type: &'a str,
+}
+
+/// A directory being read, and how far.
+#[derive(Clone)]
+struct Level {
+    prefix: Arc<str>,
+    lossy: bool,
+    data: Arc<Vec<u8>>,
+    read: usize,
+}
+
+/// Lists entries in Git's order, which GitHub also uses: what a directory
+/// contains comes straight after it. It remembers only the directories it is
+/// inside, so a copy stays small however many entries are left.
+#[derive(Clone)]
+struct Walk {
+    base: String,
+    recursive: bool,
+    skip: usize,
+    take: usize,
+    total: usize,
+    taken: usize,
+    enter: Option<(Arc<str>, ObjectId, bool)>,
+    levels: Vec<Level>,
+}
+
+impl Walk {
+    fn new(root: ObjectId, base: &str, recursive: bool, skip: usize, take: usize) -> Self {
+        Self {
+            base: base.to_owned(),
+            recursive,
+            skip,
+            take,
+            total: 0,
+            taken: 0,
+            enter: Some(("".into(), root, false)),
+            levels: Vec::new(),
+        }
+    }
+
+    /// Visits one entry. Returns false when none are left.
+    fn step(
+        &mut self,
+        db: &Repository,
+        mut row: impl FnMut(&Entry<'_>) -> serde_json::Result<()>,
+    ) -> Result<bool, ReadError> {
+        if let Some((prefix, oid, lossy)) = self.enter.take() {
+            let tree = db
+                .try_find_object(oid)?
+                .ok_or(ReadError::ObjectMissing)?
+                .peel_to_tree()?;
+            self.levels.push(Level {
+                prefix,
+                lossy,
+                data: Arc::new(tree.detach().data),
+                read: 0,
+            });
+        }
+        let Some(level) = self.levels.last_mut() else {
+            return Ok(false);
+        };
+        let rest = &level.data[level.read..];
+        let mut entries = gix::objs::TreeRefIter::from_bytes(rest, db.object_hash());
+        let Some(entry) = entries.next() else {
+            self.levels.pop();
+            return Ok(true);
+        };
+        let entry = entry?;
+        level.read += rest.len() - entries.remaining_bytes().len();
+        self.total += 1;
+        let wanted = self.total > self.skip && self.taken < self.take;
+        if !self.recursive && !wanted {
+            return Ok(true);
+        }
+        let mode = entry.mode;
+        let filename = String::from_utf8_lossy(entry.filename);
+        let lossy = level.lossy || matches!(filename, std::borrow::Cow::Owned(_));
+        let name = format!("{}{filename}", level.prefix);
+        if self.recursive && mode.is_tree() {
+            self.enter = Some((format!("{name}/").into(), entry.oid.to_owned(), lossy));
+        }
+        if !wanted {
+            return Ok(true);
+        }
+        let (kind, object) = if mode.is_tree() {
+            ("dir", "tree")
+        } else if mode.is_commit() {
+            ("submodule", "commit")
+        } else {
+            ("file", "blob")
+        };
+        let full = (!self.base.is_empty()).then(|| format!("{}/{name}", self.base));
+        row(&Entry {
+            kind,
+            lossy,
+            mode: &format!("{:0>6}", mode.as_bytes(&mut [0; 6]).to_string()),
+            name: &name,
+            path: full.as_deref().unwrap_or(&name),
+            sha: entry.oid.to_string(),
+            r#type: object,
+        })
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        self.taken += 1;
+        Ok(true)
+    }
+}
+
 pub async fn tree(
     repo: &Repo,
     root: &str,
@@ -642,35 +759,61 @@ pub async fn tree(
     skip: usize,
     take: usize,
 ) -> Result<(Vec<Value>, usize), S> {
-    let oid = id(root)?;
-    let path = path.to_owned();
-    repo.read(move |db|{
-        let mut total=0;
-        let mut items=Vec::new();
-        let mut pending=vec![(String::new(),oid,false)];
-        while let Some((prefix,oid,parent_lossy))=pending.pop() {
-            let tree=db.try_find_object(oid)?.ok_or(ReadError::ObjectMissing)?.peel_to_tree()?;
-            let mut children=Vec::new();
-            for entry in tree.iter(){
-                let entry=entry?;
-                total+=1;
-                if !recursive && (total<=skip || items.len()==take){continue;}
-                let mode=entry.mode();
-                let filename=String::from_utf8_lossy(entry.filename());
-                let lossy=parent_lossy || matches!(filename,std::borrow::Cow::Owned(_));
-                let name=format!("{prefix}{filename}");
-                let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
-                let dir=mode.is_tree();
-                if recursive && dir {children.push((format!("{name}/"),entry.object_id(),lossy));}
-                if total<=skip || items.len()==take{continue;}
-                let (kind,object)=if dir {("dir","tree")}else if mode.is_commit(){("submodule","commit")}else{("file","blob")};
-                let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
-                let mut item=json!({"path":full,"name":name,"kind":kind,"type":object,"mode":mode,"sha":entry.id().to_string()});
-                if lossy{item["lossy"]=true.into();}
-                items.push(item);
-            }
-            pending.extend(children.into_iter().rev());
+    let start = Walk::new(id(root)?, path, recursive, skip, take);
+    repo.read(move |db| {
+        let mut walk = start.clone();
+        let mut items = Vec::new();
+        while walk.step(db, |entry| {
+            items.push(serde_json::to_value(entry)?);
+            Ok(())
+        })? {}
+        Ok((items, walk.total))
+    })
+    .await
+}
+
+// Long enough that a turn costs far more than starting it.
+const TURN: Duration = Duration::from_millis(2);
+
+/// The same rows as JSON text, separated by commas. Async workers would hold
+/// up every other request while they turn thousands of rows into text, so do
+/// that here too. Take turns, because one blocking thread can be all there is.
+pub async fn tree_json(
+    repo: &Repo,
+    root: &str,
+    recursive: bool,
+    skip: usize,
+    take: usize,
+    mut body: Vec<u8>,
+) -> Result<(Vec<u8>, usize), S> {
+    let mut walk = Walk::new(id(root)?, "", recursive, skip, take);
+    loop {
+        let start = walk;
+        let (next, rows, more) = repo
+            .read(move |db| {
+                // A failed attempt is repeated from here, without its rows.
+                let (mut walk, mut rows) = (start.clone(), Vec::new());
+                let begun = Instant::now();
+                // Always get somewhere, however slow the machine is.
+                let more = loop {
+                    let first = walk.taken == 0;
+                    let more = walk.step(db, |entry| {
+                        if !first {
+                            rows.push(b',');
+                        }
+                        serde_json::to_writer(&mut rows, entry)
+                    })?;
+                    if !more || begun.elapsed() >= TURN {
+                        break more;
+                    }
+                };
+                Ok((walk, rows, more))
+            })
+            .await?;
+        body.extend_from_slice(&rows);
+        if !more {
+            return Ok((body, next.total));
         }
-        Ok((items,total))
-    }).await
+        walk = next;
+    }
 }

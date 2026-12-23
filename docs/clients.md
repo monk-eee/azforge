@@ -35,6 +35,10 @@ even when the filesystem isn't, and a different Unicode form or a trailing
 dot is a different name. If Git replaces refs during a read, Azforge tries
 up to four times, then returns `503` rather than an older value.
 
+Only one Azforge can use a data directory at a time. If you kill Azforge on
+Linux or macOS during a push, Git keeps the directory until it finishes. The
+next start waits up to 30 seconds for it, then stops with an explanation.
+
 On Windows, Azforge needs Git for Windows 2.48.1 or newer on its `PATH` and
 won't start with an older one. Older versions can't tidy up a repository
 while Azforge has it open. This applies only to the Git that Azforge runs,
@@ -133,7 +137,10 @@ GitHub contents show `submodule`, while Git trees and Azure items show
 Invalid UTF-8 in commit authors, messages and filenames is displayed
 as U+FFFD (`�`). These names aren't reversible; use Git to access the
 original bytes. Binary file content still needs a raw or base64 read.
-Progress goes to stderr.
+Azforge logs to stderr: progress for long imports, one line when they are done,
+and errors. It never waits for a program that doesn't read them. Lines that
+don't fit are dropped, and the log says how many. The start-up JSON line goes to
+stdout and is never dropped.
 If you stop it, start again with the same arguments. After a successful
 import, you can remove the source. Later pushes change only the managed copy.
 
@@ -149,9 +156,10 @@ docker run --rm -p 127.0.0.1:10070:10070 \
   -e AZFORGE_CONFIG=/seed/azforge.toml "$AZFORGE_IMAGE"
 ```
 
-This discards pushes when the container exits. To keep them, mount a
-separate directory writable by UID 65534 at `/data` and add
-`-e AZFORGE_DATA_DIR=/data`. Never use the input mount for data.
+This discards pushes when the container exits. To keep them, add
+`-v azforge-data:/data -e AZFORGE_DATA_DIR=/data`. If you mount a folder
+instead of a named volume, UID 65534 must be able to write to it. Never use
+the input mount for data.
 For a fixed startup command without a mount, use the
 [FSTOP image example](../fstop/README.md#bring-your-own-repositories).
 
@@ -348,8 +356,9 @@ docker run --rm --network isolated-fixtures -p 127.0.0.1:10070:10070 \
   azforge:local
 ```
 
-An image that explicitly starts `serve --bind 0.0.0.0` overrides
-`AZFORGE_BIND`. Keep admin on its private listener. To require signed
+The image sets `AZFORGE_BIND=0.0.0.0`, because a published port can't reach a
+server on the container's loopback address. The native binary listens on
+`127.0.0.1` unless you say otherwise. Keep admin on its private listener. To require signed
 GitHub App requests, mount only the synthetic public key and set both
 `AZFORGE_GITHUB_APP_PUBLIC_KEY` and `AZFORGE_GITHUB_APP_ISSUER`.
 
@@ -576,7 +585,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.0
+## Unsupported in 0.1.1
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery

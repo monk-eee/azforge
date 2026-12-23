@@ -57,7 +57,7 @@ pub async fn load(
                 && entry.file_type()?.is_file()
                 && std::fs::remove_file(entry.path()).is_err()
             {
-                eprintln!("could not remove staged grant file");
+                crate::log::line("could not remove staged grant file");
             }
         }
         let pending = store.with_extension("next");
@@ -109,7 +109,7 @@ pub async fn load(
         return azuniverse_runtime::exec::spawn_blocking(move || {
             if let Err(e) = save(&path, &tokens) {
                 tokens.dirty = true;
-                eprintln!("could not compact installation grant store: {e}");
+                crate::log::line(format!("could not compact installation grant store: {e}"));
             }
             Ok(tokens)
         })
@@ -142,7 +142,9 @@ fn save(
     let pending = path.with_extension("next");
     tmp.persist(&pending)?;
     if let Err(e) = crate::git::publish_blocking(&pending, path) {
-        eprintln!("installation grants committed to pending snapshot: {e}");
+        crate::log::line(format!(
+            "installation grants committed to pending snapshot: {e}"
+        ));
     }
     Ok(())
 }
@@ -163,7 +165,7 @@ pub async fn reap(app: &Forge, stop: azuniverse_runtime::Shutdown) -> std::io::R
         }
         tokens.grants.retain(|_, g| g.expires > now);
         if persist(app, writer, tokens, None).await.is_err() {
-            eprintln!("failed to persist installation grants; will retry");
+            crate::log::line("failed to persist installation grants; will retry");
         }
     }
 }
@@ -190,7 +192,7 @@ async fn persist(
             if let Some(key) = issued {
                 state.grants.remove(&key);
             }
-            eprintln!("could not save installation grants; revocations may not survive restart until retry: {e}");
+            crate::log::line(format!("could not save installation grants; revocations may not survive restart until retry: {e}"));
             S::INTERNAL_SERVER_ERROR
         })
     })

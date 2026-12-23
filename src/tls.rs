@@ -141,10 +141,10 @@ impl Options {
                 if let Some(key) = &key {
                     use std::os::unix::fs::PermissionsExt;
                     if fs::metadata(key)?.permissions().mode() & 0o044 != 0 {
-                        eprintln!(
+                        crate::log::line(format!(
                             "Warning: other users on this computer can read the HTTPS key {key:?}. \
                          Run chmod 600 on it."
-                        );
+                        ));
                     }
                 }
                 if let (Some(path), Some(pem)) = (&public, &prepared.ca_certificate_pem) {
@@ -169,11 +169,11 @@ impl Options {
                         fs::File::open(&root)?.sync_all()?;
                         // An empty directory left behind is harmless.
                         let _ = fs::remove_dir_all(&pending);
-                        eprintln!(
+                        crate::log::line(format!(
                             "Made a new HTTPS certificate. \
                          Running clients need the new trust file: {}",
                             path.display()
-                        );
+                        ));
                     }
                 }
                 Ok(prepared)

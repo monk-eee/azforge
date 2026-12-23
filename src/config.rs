@@ -212,7 +212,7 @@ impl Import {
             };
             let mut defs = definitions(cfg, Path::new("."))?;
             if let Some(id) = defs[0].installation {
-                eprintln!("GitHub installation: {id}");
+                crate::log::line(format!("GitHub installation: {id}"));
             }
             defs[0].source = self
                 .folder

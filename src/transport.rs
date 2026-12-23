@@ -139,7 +139,7 @@ async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut(
         match next().await {
             Ok(connection) => return connection,
             Err(e) => {
-                eprintln!("listener accept failed ({:?}); retrying", e.kind());
+                crate::log::line(format!("listener accept failed ({:?}); retrying", e.kind()));
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -159,7 +159,7 @@ pub async fn serve(
             () = stop.wait() => break,
             (stream, _) = accept(|| listener.accept()) => {
                 if let Err(e) = stream.set_nodelay(true) {
-                    eprintln!("TCP_NODELAY unavailable ({:?})", e.kind());
+                    crate::log::line(format!("TCP_NODELAY unavailable ({:?})", e.kind()));
                 }
                 let tls = tls.clone();
                 let router = router.clone();
