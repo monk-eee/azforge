@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: e0bc60789b161370e49e3da5f4695910d3605e51
+          ref: 033c591bd260c52cf54cb09f9b78b69150072cd9
           path: baseline
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -51,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR="$pwd\target"
-          foreach ($side in 'baseline','unlocked','candidate') {
+          foreach ($side in 'baseline','candidate') {
             git -C $side rev-parse HEAD
             cargo clean -p azforge --manifest-path "$side\Cargo.toml"
             if ($LASTEXITCODE -ne 0) {exit 1}

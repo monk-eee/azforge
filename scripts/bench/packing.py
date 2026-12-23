@@ -4,7 +4,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
-from threading import Timer
+from threading import Event
 from common import client_env
 import ctypes, json, subprocess as sp
 
@@ -35,7 +35,7 @@ def scenario(side, count, mode, rounds):
         def git(*args, cwd=client, check=True, **env):
             return sp.run(['git',*args],cwd=cwd,env=client_env(token,**env),capture_output=True,timeout=30,check=check)
         git('clone',remote,'client',cwd=root)
-        readers = [root/f'reader{i}' for i in range(4)]
+        readers = [root/f'reader{i}' for i in range(2)]
         for r in readers: git('clone',remote,r.name,cwd=root)
         tip=git('rev-parse','HEAD').stdout.strip()
         names = [f'batch-{i:04}' for i in range(count)]
@@ -67,27 +67,32 @@ def scenario(side, count, mode, rounds):
             for i in range(rounds):
                 for path in paths:
                     path.write_bytes(tip+b'\n')
-                push=pool.submit(git,'push','origin',f'HEAD:refs/heads/push-{i}',check=False)
-                fetches=[pool.submit(fetch,r) for r in readers]
-                if mode == 'held':
-                    close = reader(paths[0])
-                    git('pack-refs','--all',cwd=repo,GIT_TEST_LEGACY_DELETE='1')
-                    try: paths[0].read_bytes()
-                    except PermissionError: stats['denied']+=1
-                    t = Timer(.20,close)
-                    t.start()
-                elif mode == 'internal':
-                    git('push','origin',f'HEAD:refs/heads/push-{i}')
-                else:
+                begin = monotonic()
+                if mode == 'external':
                     pack = pool.submit(git,'pack-refs','--all',cwd=repo)
+                fetches=[pool.submit(fetch,r) for r in readers]
+                sleep(.12)
                 pending = [pool.submit(listing) for _ in range(3)]
-                stats['push-failed' if push.result().returncode else 'push-ok']+=1
+                if mode=='internal':
+                    stop = Event()
+                    def stream():
+                        results=Counter()
+                        while not stop.is_set():
+                            results['load-'+listing()]+=1
+                        return results
+                    load = [pool.submit(stream) for _ in range(4)]
+                    try:
+                        git('push','origin',f'HEAD:refs/heads/push-{i}')
+                        end=monotonic()+2
+                        while paths[0].exists() and monotonic()<end: sleep(.01)
+                    finally:
+                        stop.set()
+                    for task in load: stats.update(task.result())
+                else:
+                    pack.result()
+                    print('PACK',side,count,round(monotonic()-begin,2))
                 for task in fetches: stats[task.result()]+=1
                 for task in pending: stats['listing-'+task.result()]+=1
-                if mode=='held': t.join()
-                elif mode=='external': pack.result()
-                end=monotonic()+3
-                while paths[0].exists() and monotonic()<end: sleep(.01)
                 if paths[0].exists(): stats['skipped-packing']+=1
                 else: stats['packed']+=1
         print('RESULT',side,count,mode,dict(stats))
@@ -95,6 +100,7 @@ def scenario(side, count, mode, rounds):
         p.stdin.close()
         p.wait(30)
 
-for count in [20,1000]:
-    for side in ['baseline','candidate']:
-        scenario(side,count,'external',50)
+for side in ['baseline','candidate']:
+    scenario(side,1000,'internal',5)
+    for count in [3000,10000]:
+        scenario(side,count,'external',4)
