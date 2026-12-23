@@ -93,6 +93,12 @@ azforge serve --config azforge.toml --data-dir ./azforge-data
 Azforge imports each source once. Pushes change its copy, not your original.
 Keep the data directory and you can restart without the source folders or
 bare repositories, even if you need to retry another import.
+
+The sample logins work on your own repositories too, and other programs on
+your PC or container network can use them. Azforge reminds you when it starts.
+Set `sample_logins = true` to accept that or `false` to
+[use your own logins](docs/clients.md#sample-logins).
+
 See [repository settings](docs/clients.md#your-own-repositories) and
 [GitHub App tokens](docs/clients.md#github-reads). **Omitting `permissions`
 when requesting a token gives the full installation grant**, including

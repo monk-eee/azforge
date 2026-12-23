@@ -22,8 +22,6 @@ Owner, organization, project and repository names are case-insensitive in
 REST and Git URLs. Returned names retain their configured spelling. Refs
 and file paths remain case-sensitive.
 
-Azure's built-in reader and writer work on each configured project unless
-you set `sample_logins = false` in that project. Signed logins replace both.
 Grant access with `--azure-member appid:viewer:garden/web:read`. A project
 name alone works only if it's unique. Use `/garden/web/_git/guide` or
 `/DefaultCollection/web/_git/guide` with `Host: garden.visualstudio.com`.
@@ -48,6 +46,28 @@ which refuses to open repositories there.
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that
 differ only in case are duplicates and prevent startup.
+
+### Sample logins
+
+`azforge-app`, `azforge-writer` and `azforge-reader` are public names, not
+secrets. They also work on your own repositories unless you say otherwise.
+Any program on this PC or its container network that can reach the port can
+use them to read, and to push where the repository's permissions allow it. Set
+`sample_logins` in each `[[github]]` and `[[azure]]` section:
+
+| Setting | What happens |
+| --- | --- |
+| Not set | The sample logins work. Azforge says so once when it starts. |
+| `true` | The sample logins work, without the message. |
+| `false` | They don't work there, and GitHub tokens made with them stop working. |
+
+With `--import`, use `--sample-logins true` or `false`, or set
+`AZFORGE_SAMPLE_LOGINS`. If `false` leaves GitHub or Azure Repos with no login
+at all, Azforge says so when it starts; if nobody could log in to anything, it
+doesn't start. To open a provider again, add a
+[GitHub App key](#signed-app-requests) or an
+[Azure token issuer](#signed-azure-requests). Signed logins replace the sample
+ones for that whole provider.
 
 ### Start with a folder
 

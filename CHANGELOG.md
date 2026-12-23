@@ -6,6 +6,35 @@
   `localhost`, container names and your configured names still work. Add
   others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
 - Both ports refuse requests sent by web pages from other sites.
+- Azforge says when the public sample logins work on your own repositories. Set
+  `sample_logins` for either provider, or `--sample-logins` with `--import`, to
+  keep them without the message or turn them off.
+
+### Upgrading from 0.1.0
+
+Your data and configuration files work as they are.
+
+- `github.com`, `api.github.com`, `dev.azure.com` and `<org>.visualstudio.com`
+  for your configured organizations need no new setting. HTTPS still needs them
+  on the certificate, for example with `--tls-host`.
+- Any other name with a dot now gets `403`: for example `git.example.com` from
+  a proxy, DNS or a container alias. Start with `--allowed-host git.example.com`
+  or `AZFORGE_ALLOWED_HOST=git.example.com`. You don't need to if the name is in
+  a public URL, `--tls-host` or your certificate, or ends in `.internal`,
+  `.local`, `.localhost`, `.invalid` or `.test`.
+- If you serve a web page through your own HTTPS proxy in front of Azforge, add
+  the proxy's name the same way: Azforge sees plain HTTP and would refuse the
+  page's requests. This doesn't open Azforge to other sites. It sends no CORS
+  headers, so their pages still can't read its replies.
+- Two rare HTTPS setups also need `--allowed-host`: your own certificate that has
+  only a Common Name, and a saved `--tls-self-signed` certificate if you restart
+  without its `--tls-host` names.
+- Hand-written clients: an HTTP request without `Host` now gets `400`, and a Git
+  `POST` without Git's content type gets `415`. Git and the SDKs send both.
+- With your own repositories, a new line at start-up says what the sample logins
+  can do. If `sample_logins = false` leaves nobody able to log in to anything,
+  Azforge now stops with an explanation. If only GitHub or only Azure Repos is
+  closed, it starts as before and says which.
 
 ## 0.1.0
 

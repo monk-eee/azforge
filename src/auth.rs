@@ -99,6 +99,7 @@ pub async fn load(
                 .get(&grant.installation)
                 .is_some_and(|installed| {
                     grant.issuer == identity(keys, grant.installation)
+                        && (installed.sample_logins || keys.contains_key(&grant.installation))
                         && grant.repos.is_subset(&installed.numbers)
                         && allowed(&installed.permissions, &grant.permissions)
                 })
