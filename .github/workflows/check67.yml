@@ -1,0 +1,40 @@
+name: Deletion race and listing costs
+on:
+  push:
+    branches: [scratch/steady-67]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [race, cost]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 10
+      - if: matrix.test == 'race'
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-features
+          test=$(find target/debug/deps -executable -type f -name 'native-*' | head -1)
+          for run in {1..300}; do
+            "$test" --exact regressions::fetch_while_branches_change >run.log || { cat run.log; exit 1; }
+            grep -q '1 passed' run.log
+            if (( run % 25 == 0 )); then echo "$run passed"; fi
+          done
+      - if: matrix.test == 'cost'
+        run: |
+          set -euo pipefail
+          git restore --source=7c1edc4 -- src
+          cargo build --locked --release -q
+          cp target/release/azforge baseline
+          git restore --source=HEAD -- src
+          cargo build --locked --release -q
+          python3 scripts/cost.py
