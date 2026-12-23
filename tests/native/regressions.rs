@@ -902,6 +902,30 @@ fn packed_refs_can_be_replaced_after_a_read() {
 }
 
 #[test]
+fn denied_loose_read() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = dir.path();
+    let store = root.join("store");
+    let app = Server::start(&store, None);
+    let bare = store.join("gh-docs");
+    let token = app.token(json!({"repositories":["docs"],"permissions":{"contents":"write"}}));
+    let url = format!("{}/octo/docs.git", app.git);
+    git(
+        &bare,
+        "",
+        &["update-ref", "refs/heads/exposed", "HEAD"],
+        true,
+    );
+    let _lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(bare.join("refs/heads/exposed"))
+        .unwrap();
+    git(root, &token, &["clone", &url, "denied"], true);
+}
+
+#[test]
 fn reads_during_external_maintenance() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir_in(".").unwrap();

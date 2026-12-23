@@ -39,8 +39,9 @@ jobs:
       - name: Trace synthetic clone refs during external maintenance
         shell: pwsh
         run: |
-          $exe = (Get-ChildItem target\debug\deps\native-*.exe | Select-Object -First 1).FullName
+          $exe = (cargo test --locked --all-features --test native --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.target.name -eq 'native' -and $_.executable }).executable
           $env:GIT_TRACE_PACKET='1'
+          & $exe --exact regressions::denied_loose_read
           $failures=0
           foreach ($i in 1..95) {
             Write-Host "round $i"
