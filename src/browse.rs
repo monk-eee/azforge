@@ -33,8 +33,9 @@ const MAX_CACHED_LOG: usize = 2 * 1024 * 1024 / CACHE_CELLS;
 /// The most commits that are held in memory at once. Only Azure's batch request
 /// can ask for more, and those are sent as Git finds them.
 pub const PAGE: u32 = 1000;
-/// What such a page may take. 1,000 commits of Linux take under 2 MiB, so this
-/// stops only pages with enormous commit messages.
+/// How much text such a page may have. 1,000 commits of Linux have under 2 MiB,
+/// so this stops only enormous commit messages. While it is turned into JSON,
+/// a page needs several times its size.
 pub const PAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// Marks a page above that. Clients see 422, so that they don't just retry.
 pub const TOO_LARGE: S = S::INSUFFICIENT_STORAGE;
