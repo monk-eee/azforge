@@ -38,6 +38,7 @@ class PreviewTests(unittest.TestCase):
             "head_sha": COMMIT,
             "head_repository": {"full_name": REPO},
         }
+        self.partial = []
         # What GitHub says about each upload beyond its real digest.
         self.changes = {preview.BUNDLE: {}, preview.IMAGE: {}}
 
@@ -58,8 +59,10 @@ class PreviewTests(unittest.TestCase):
                     digest = "sha256:" + hashlib.sha256(data).hexdigest()
                     item = {"id": number, "name": name, "digest": digest, "expired": False}
                     return json.dumps({"artifacts": [{**item, **self.changes[name]}]}).encode()
+            if "/artifacts?name=" in path:
+                return b'{"artifacts": []}'
             self.assertIn(f"head_sha={COMMIT}", path)
-            return json.dumps({"workflow_runs": [self.preview]}).encode()
+            return json.dumps({"workflow_runs": [*self.partial, self.preview]}).encode()
 
         return preview.fetch(api, REPO, COMMIT, version, self.output, self.image, set(unlisted))
 
@@ -72,6 +75,13 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(self.fetch(), self.preview["html_url"])
         self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, self.files)
         self.assertEqual(self.image.read_bytes(), b"image")
+
+    def test_skips_a_newer_preview_without_release_files(self):
+        self.partial = [{**self.preview, "id": 8, "html_url": "https://example.invalid/runs/8"}]
+        self.assertEqual(self.fetch(), self.preview["html_url"])
+        self.preview = {**self.preview, "conclusion": "failure"}
+        self.output, self.image = self.output.with_name("two"), self.image.with_name("two.tar")
+        self.refuse("runs/8 has no release-preview files")
 
     def test_refuses_every_other_run(self):
         good = self.preview

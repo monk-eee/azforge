@@ -30,11 +30,15 @@ ARCHIVES = (
 )
 
 
+Api = Callable[[str], bytes]
+
+
 def gh(path: str) -> bytes:
     return subprocess.run(["gh", "api", path], check=True, stdout=subprocess.PIPE).stdout
 
 
-def find_run(api: Callable[[str], bytes], repository: str, commit: str) -> dict:
+def passed_previews(api: Api, repository: str, commit: str) -> list[dict]:
+    """Newest first."""
     query = f"event=workflow_dispatch&status=success&head_sha={commit}&per_page=100"
     path = f"repos/{repository}/actions/workflows/release.yml/runs?{query}"
     wanted = {
@@ -55,12 +59,16 @@ def find_run(api: Callable[[str], bytes], repository: str, commit: str) -> dict:
             f"no passed preview of {commit}. Run the Release workflow on this commit, "
             "wait for it to pass, then rerun this job"
         )
-    return max(runs, key=lambda run: run["id"])
+    return sorted(runs, key=lambda run: run["id"], reverse=True)
 
 
-def download(api: Callable[[str], bytes], repository: str, run: dict, name: str) -> io.BytesIO:
+def uploads(api: Api, repository: str, run: dict, name: str) -> list[dict]:
     listing = api(f"repos/{repository}/actions/runs/{run['id']}/artifacts?name={name}&per_page=100")
-    items = [item for item in json.loads(listing)["artifacts"] if item["name"] == name]
+    return [item for item in json.loads(listing)["artifacts"] if item["name"] == name]
+
+
+def download(api: Api, repository: str, run: dict, name: str) -> io.BytesIO:
+    items = uploads(api, repository, run, name)
     if not items:
         raise ValueError(f"preview {run['html_url']} has no {name} files")
     item = max(items, key=lambda item: item["id"])
@@ -94,7 +102,7 @@ def check_bundle(files: dict[str, bytes], product: str, version: str, unlisted: 
 
 
 def fetch(
-    api: Callable[[str], bytes],
+    api: Api,
     repository: str,
     commit: str,
     version: str,
@@ -102,7 +110,9 @@ def fetch(
     image: Path | None,
     unlisted: set[str],
 ) -> str:
-    run = find_run(api, repository, commit)
+    runs = passed_previews(api, repository, commit)
+    # A preview of only a part, such as the image, has no release files.
+    run = next((run for run in runs if uploads(api, repository, run, BUNDLE)), runs[0])
     with zipfile.ZipFile(download(api, repository, run, BUNDLE)) as archive:
         files = {name: archive.read(name) for name in archive.namelist()}
     check_bundle(files, repository.split("/")[1], version, unlisted)
