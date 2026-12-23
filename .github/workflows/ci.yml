@@ -40,11 +40,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: d2291dad90fd572adc4a158b11c6b26bd11b4559
-          path: unlocked
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
           ref: fix/git-ref-advertisement
           path: candidate
       - name: Compare concurrent ref packing and Git fetch
@@ -59,7 +54,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) {exit 1}
             Copy-Item target\debug\azforge.exe "$side.exe"
           }
-          Get-FileHash baseline.exe,unlocked.exe,candidate.exe
+          Get-FileHash baseline.exe,candidate.exe
           python -u scripts\bench\packing.py
       - name: Hold an ordinary reader through Git packing a loose ref
         if: false
