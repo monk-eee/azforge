@@ -47,19 +47,40 @@ jobs:
           '@
           foreach ($legacy in 0,1) {
             $env:GIT_TEST_LEGACY_DELETE="$legacy"
-            foreach ($branch in 'other','main') {
+            foreach ($branch in 'heads/other','tags/demo','heads/main') {
               git -c user.name=Fixture -c user.email=test@example.invalid commit -q --allow-empty -m sample
-              if ($branch -eq 'other') {git branch -f other main}
-              $path = (Resolve-Path ".git\refs\heads\$branch").Path
+              git update-ref "refs/$branch" HEAD
+              $path = (Resolve-Path ".git\refs\$branch").Path
               $file = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
               Write-Host "hold $branch legacy=$legacy"
               try {
                 git pack-refs --all
                 try { [IO.File]::ReadAllText($path) } catch { $_.Exception.Message }
                 python -c $probe
+                $env:GIT_REF_PARANOIA='0'
+                python -c $probe
+                Remove-Item Env:GIT_REF_PARANOIA
               } finally { $file.Dispose() }
               python -c $probe
             }
+            Remove-Item Env:GIT_TEST_LEGACY_DELETE
+            @'
+            import subprocess as s, time, statistics
+            def run(*args, data=None):
+                return s.check_output(['git',*args],input=data).strip()
+            oid=run('rev-parse','HEAD').decode()
+            for count in (3000,10000):
+                data=''.join(f'update refs/heads/r{i} {oid}\n' for i in range(count)).encode()
+                run('update-ref','--stdin',data=data)
+                def timed():
+                    t=time.monotonic()
+                    run('-c','maintenance.pack-refs.enabled=false','-c','gc.packRefs=false','maintenance','run','--auto','--task=pack-refs')
+                    return round(1000*(time.monotonic()-t),2)
+                from pathlib import Path
+                print(count,'first (ms)',timed(),'remaining loose',len(list(Path('.git/refs/heads').glob('*'))))
+                times=[timed() for _ in range(12)]
+                print(count,'subsequent median/max',statistics.median(times),max(times))
+            '@ | python -
           }
       - name: Run the native suite with the oldest supported server Git
         if: inputs.minimum-git && runner.os != 'macOS'
