@@ -206,7 +206,7 @@ async fn data(State(app): State<Shared>, req: Request) -> Response {
             &path,
             StatusCode::UNPROCESSABLE_ENTITY,
             Some(
-                "These commits take more than 64 MiB. Ask for fewer at a time, with per_page or $top.",
+                "These commits take more than 64 MiB, or one of them is that large. Ask for fewer at a time, with per_page or $top.",
             ),
         ),
         Err(status) => problem(&path, status, None),
