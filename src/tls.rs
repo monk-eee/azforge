@@ -1,6 +1,6 @@
 use azuniverse_tls::{
-    CA_BUNDLE_NAME, GenerateMode, SELF_SIGNED_BUNDLE_NAME, SelectionPolicy, Settings, TlsError,
-    TlsOptions,
+    CA_BUNDLE_NAME, FileLoadPolicy, GenerateMode, LoadOptions, SELF_SIGNED_BUNDLE_NAME, Settings,
+    TlsError, TlsOptions,
 };
 use std::{
     fs,
@@ -34,7 +34,7 @@ pub struct Options {
     /// Generate a local development certificate for HTTPS
     #[arg(long)]
     tls_generate: bool,
-    /// Additional names on the generated certificate (repeatable)
+    /// Additional names on the generated certificate (repeatable, up to 64; wildcards count once)
     #[arg(long, requires = "tls_generate", value_delimiter = ',')]
     tls_host: Vec<String>,
     /// Generate a directly trusted certificate instead of a local CA
@@ -69,6 +69,8 @@ impl Options {
 
     pub async fn prepare(self, root: PathBuf, now: SystemTime) -> io::Result<Option<Listener>> {
         let chain = self.tls_cert.clone();
+        #[cfg(unix)]
+        let key = self.tls_key.clone();
         let Some(settings) = Settings::resolve(
             TlsOptions {
                 cert: self.tls_cert,
@@ -84,14 +86,11 @@ impl Options {
         };
         azuniverse_runtime::exec::spawn_blocking(move || {
             let root = root.canonicalize()?;
-            let (mode, bundle, name) = if self.tls_self_signed {
-                (
-                    GenerateMode::SelfSignedLeaf,
-                    SELF_SIGNED_BUNDLE_NAME,
-                    "azforge-leaf.pem",
-                )
+            let (leaf, ca) = (SELF_SIGNED_BUNDLE_NAME, CA_BUNDLE_NAME);
+            let (mode, bundle, retired, name) = if self.tls_self_signed {
+                (GenerateMode::SelfSignedLeaf, leaf, ca, "azforge-leaf.pem")
             } else {
-                (GenerateMode::LocalCa, CA_BUNDLE_NAME, "azforge-ca.pem")
+                (GenerateMode::LocalCa, ca, leaf, "azforge-ca.pem")
             };
             let hosts = self.tls_host.iter().map(String::as_str).collect::<Vec<_>>();
             let public = self
@@ -100,8 +99,9 @@ impl Options {
             let pending = root.join(PENDING);
             if let (true, Some(path)) = (self.tls_replace, &public) {
                 // Find out that the trust file can't be replaced before making anything.
-                check_replaceable(path)?;
-                tempfile::tempfile_in(export_dir(&root, path)?)?;
+                check_replaceable(path)
+                    .and_then(|()| tempfile::tempfile_in(export_dir(&root, path)?))
+                    .map_err(crate::import::at(path))?;
                 match fs::remove_dir_all(&pending) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                     _ => fs::create_dir(&pending)?,
@@ -109,39 +109,92 @@ impl Options {
             }
             let replacing =
                 public.is_some() && (self.tls_replace || pending.join(bundle).try_exists()?);
-            let mut prepared = settings
-                .build_with(
-                    if replacing { &pending } else { &root },
-                    &hosts,
-                    now,
-                    mode,
-                    SelectionPolicy::StrictSingle,
-                )
-                .map_err(|e| match e {
-                    TlsError::InvalidTime | TlsError::InvalidCa | TlsError::InvalidCertificate
-                        if public.is_some() =>
-                    {
-                        io::Error::other(format!("generated certificate: {e}; {REPLACE}"))
+            let prepare = || {
+                let prepared = settings
+                    .build_with_options(
+                        if replacing { &pending } else { &root },
+                        &hosts,
+                        now,
+                        mode,
+                        // Mounted secrets and macOS's /tmp are links.
+                        LoadOptions {
+                            file_policy: FileLoadPolicy::AllowLinksAndParentComponents,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| match e {
+                        TlsError::InvalidTime
+                        | TlsError::InvalidCa
+                        | TlsError::InvalidCertificate
+                            if public.is_some() =>
+                        {
+                            io::Error::other(format!("generated certificate: {e}; {REPLACE}"))
+                        }
+                        TlsError::TooManySans => io::Error::other(format!(
+                            "a generated certificate takes at most 64 --tls-host names, not {}; \
+                         one wildcard such as *.example.com covers many",
+                            hosts.len()
+                        )),
+                        e => io::Error::other(e),
+                    })?;
+                #[cfg(unix)]
+                if let Some(key) = &key {
+                    use std::os::unix::fs::PermissionsExt;
+                    if fs::metadata(key)?.permissions().mode() & 0o044 != 0 {
+                        eprintln!(
+                            "Warning: other users on this computer can read the HTTPS key {key:?}. \
+                         Run chmod 600 on it."
+                        );
                     }
-                    e => io::Error::other(e),
-                })?;
-            if let (Some(path), Some(pem)) = (&public, &prepared.ca_certificate_pem) {
-                if self.tls_self_signed {
-                    check_names(pem, &hosts)?;
                 }
-                let dir = export_dir(&root, path)?;
-                export(&dir, path, pem.as_bytes(), replacing)?;
-                if replacing {
-                    fs::rename(pending.join(bundle), root.join(bundle))?;
-                    #[cfg(unix)]
-                    fs::File::open(&root)?.sync_all()?;
-                    fs::remove_dir_all(&pending)?;
-                    eprintln!(
-                        "Made a new HTTPS certificate. Running clients need the new trust file: {}",
-                        path.display()
-                    );
+                if let (Some(path), Some(pem)) = (&public, &prepared.ca_certificate_pem) {
+                    if self.tls_self_signed {
+                        check_names(pem, &hosts)?;
+                    }
+                    export_dir(&root, path)
+                        .and_then(|dir| export(&dir, path, pem.as_bytes(), replacing))
+                        .map_err(crate::import::at(path))?;
+                    if replacing {
+                        // Clients now trust only the new certificate, so neither old
+                        // private key is needed.
+                        match fs::remove_file(root.join(retired)) {
+                            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                                return Err(crate::import::at(&root.join(retired))(e));
+                            }
+                            _ => {}
+                        }
+                        fs::rename(pending.join(bundle), root.join(bundle))
+                            .map_err(crate::import::at(&root.join(bundle)))?;
+                        #[cfg(unix)]
+                        fs::File::open(&root)?.sync_all()?;
+                        // An empty directory left behind is harmless.
+                        let _ = fs::remove_dir_all(&pending);
+                        eprintln!(
+                            "Made a new HTTPS certificate. \
+                         Running clients need the new trust file: {}",
+                            path.display()
+                        );
+                    }
                 }
-            }
+                Ok(prepared)
+            };
+            let mut prepared = prepare().map_err(|e: io::Error| match &public {
+                Some(path) if pending.join(bundle).exists() => {
+                    let next = if unchanged(path, &root.join(bundle)) {
+                        format!(
+                            "Nothing has changed yet, so you can also delete {} to cancel",
+                            pending.display()
+                        )
+                    } else {
+                        format!("Keep {}: it holds the new certificate", pending.display())
+                    };
+                    io::Error::other(format!(
+                        "the certificate replacement isn't finished: {e}. \
+                         Fix this and start again. {next}"
+                    ))
+                }
+                _ => e,
+            })?;
             prepared.config.alpn_protocols = vec![b"http/1.1".to_vec()];
             let supplied = chain
                 .map(CertificateDer::from_pem_file)
@@ -195,8 +248,9 @@ fn export_dir(root: &Path, path: &Path) -> io::Result<PathBuf> {
     Ok(parent)
 }
 
-// Only a file holding one public certificate can be an earlier export. Never
-// replace a key, a CA collection or an unrelated file.
+// An earlier export holds one public certificate and nothing else. This can't
+// tell it from another single certificate, but keeps keys, CA collections and
+// other files safe.
 fn check_replaceable(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -215,6 +269,18 @@ fn check_replaceable(path: &Path) -> io::Result<()> {
     Err(io::Error::other(
         "--tls-replace only replaces a trust file that holds one certificate; choose another --tls-export path",
     ))
+}
+
+// Whether the trust file still goes with the active certificate. Only then does
+// dropping a pending replacement leave a pair that works together.
+fn unchanged(trust: &Path, bundle: &Path) -> bool {
+    match (fs::read(trust), fs::read_to_string(bundle)) {
+        (Err(e), _) => e.kind() == io::ErrorKind::NotFound,
+        (Ok(trust), Ok(bundle)) => bundle
+            .find("-----BEGIN CERTIFICATE-----")
+            .is_some_and(|start| bundle.as_bytes()[start..] == trust),
+        _ => false,
+    }
 }
 
 // Publish atomically. Without `replace`, never overwrite an existing file.
