@@ -6,6 +6,29 @@
   `localhost`, container names and your configured names still work. Add
   others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
 - Both ports refuse requests sent by web pages from other sites.
+- Azforge says when the public sample logins work on your own repositories. Set
+  `sample_logins` for either provider, or `--sample-logins` with `--import`, to
+  keep them without the message or turn them off.
+
+### Upgrading from 0.1.0
+
+Your data and configuration files work as they are.
+
+- `github.com`, `api.github.com`, `dev.azure.com` and `<org>.visualstudio.com`
+  for your configured organizations need no new setting. HTTPS still needs them
+  on the certificate, for example with `--tls-host`.
+- Any other name with a dot now gets `403`: for example `git.example.com` from
+  a proxy, DNS or a container alias. Start with `--allowed-host git.example.com`
+  or `AZFORGE_ALLOWED_HOST=git.example.com`. You don't need to if the name is in
+  a public URL, `--tls-host` or your certificate, or ends in `.internal`,
+  `.local`, `.localhost`, `.invalid` or `.test`.
+- A web page on another site that calls Azforge from the browser needs its host
+  in the same setting.
+- Hand-written clients: an HTTP request without `Host` now gets `400`, and a Git
+  `POST` without Git's content type gets `415`. Git and the SDKs send both.
+- With your own repositories, one new line at start-up says that the sample
+  logins work. Setting every project of a provider to `sample_logins = false`
+  without another login now stops the start; before, nobody could log in.
 
 ## 0.1.0
 

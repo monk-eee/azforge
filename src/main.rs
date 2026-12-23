@@ -104,7 +104,11 @@ fn cli() -> Cli {
                 || key.starts_with("AZFORGE_TLS_")
                 || matches!(
                     key.as_ref(),
-                    "AZFORGE_CONFIG" | "AZFORGE_IMPORT" | "AZFORGE_FOLDER" | "AZFORGE_BARE"
+                    "AZFORGE_CONFIG"
+                        | "AZFORGE_IMPORT"
+                        | "AZFORGE_FOLDER"
+                        | "AZFORGE_BARE"
+                        | "AZFORGE_SAMPLE_LOGINS"
                 );
             if !known.iter().any(|k| k == &key)
                 || (identity && value.to_string_lossy().trim().is_empty())
@@ -341,6 +345,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     };
     let clock = Arc::new(azuniverse_clock::SystemClock);
     let store = root.clone();
+    let imported = import.is_used();
     let (definitions, tls) = azuniverse_runtime::exec::spawn_blocking(move || {
         import
             .load(config.as_deref(), &store, &tls)
@@ -355,6 +360,14 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         .load(clock.clone())
         .await
         .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
+    if let Some(warning) = config::check_logins(
+        &definitions,
+        imported,
+        !app_keys.is_empty(),
+        identity.is_some(),
+    )? {
+        eprintln!("{warning}");
+    }
     #[cfg(windows)]
     git::require_supported().await?;
     let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));

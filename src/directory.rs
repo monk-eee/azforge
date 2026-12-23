@@ -9,6 +9,7 @@ use std::{
 pub struct Installation {
     pub owner: String,
     pub permissions: crate::auth::Permissions,
+    pub sample_logins: bool,
     pub names: HashMap<String, u64>,
     pub numbers: HashSet<u64>,
 }
@@ -55,6 +56,7 @@ impl Directory {
                 let group = directory.installations.entry(installation).or_default();
                 group.owner = row.owner.clone();
                 group.permissions = row.permissions.clone();
+                group.sample_logins = row.has_sample_logins();
                 group
                     .names
                     .insert(row.name.to_ascii_lowercase(), row.number);
