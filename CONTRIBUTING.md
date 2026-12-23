@@ -55,16 +55,19 @@ is queued. A preview still needs all checks, six archives and both image tests t
 2. Run the **Release** workflow by hand on the commit you want to release. This
    preview runs all checks, builds every download, starts the container on x86-64
    and Arm64, and clones a repository from it. Nothing is published. Check the files
-   it produces: they are the ones that get released. A `RELEASE BLOCKER` anywhere
-   in `CHANGELOG.md` warns on a preview and stops a tagged release.
+   it produces: they are the ones that get released. If a job fails, choose
+   **Re-run failed jobs**. After **Re-run all jobs** it's unclear which files were
+   tested, so a tag refuses them. A `RELEASE BLOCKER` anywhere in `CHANGELOG.md`
+   warns on a preview and stops a tagged release.
 3. Check that the notes link to the performance guide instead of the release
    blocker, and that the guide uses results from merged main. Push a `vX.Y.Z`
    tag on exactly the previewed commit. It publishes the preview's files in a few
    minutes and needs no Mac. It stops if that commit has no passed preview, if the
    preview's files have expired (after 90 days) or if the version is already
-   released. The release page links to the preview, because the signed
-   provenance names the tag's run, which only fetched the files. If a job fails, fix the cause and choose **Re-run failed jobs**.
-   `latest` never moves back to an older version.
+   released. If a job fails, fix the cause and choose **Re-run failed jobs**.
+   `latest` never moves back to an older version. The release page links to the
+   preview, because the signed provenance names the tag's run, which only fetched
+   the files.
 4. From a clean directory, follow the [README](README.md) as a new user would,
    using the published downloads and image.
 

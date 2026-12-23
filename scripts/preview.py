@@ -71,8 +71,14 @@ def download(api: Api, repository: str, run: dict, name: str) -> io.BytesIO:
     items = uploads(api, repository, run, name)
     if not items:
         raise ValueError(f"preview {run['html_url']} has no {name} files")
-    # A rerun keeps the files of earlier attempts. Artifact IDs aren't in time order.
-    item = max(items, key=lambda item: item["created_at"])
+    if len(items) > 1:
+        # Rerunning every job keeps both uploads. actions/download-artifact then takes the
+        # highest ID, which isn't always the newest, so the tests may have used either one.
+        raise ValueError(
+            f"preview {run['html_url']} has {len(items)} uploads of {name}, because all its jobs were rerun. "
+            "It's unclear which one passed. Run a new preview of this commit, then rerun this job"
+        )
+    item = items[0]
     if item["expired"]:
         raise ValueError(
             f"the {name} files of preview {run['html_url']} expired on {item['expires_at']}. "

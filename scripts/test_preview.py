@@ -40,7 +40,7 @@ class PreviewTests(unittest.TestCase):
             "created_at": "2026-01-02T00:00:00Z",
         }
         self.partial = []
-        self.earlier = []
+        self.uploads = {preview.BUNDLE: 1, preview.IMAGE: 1}
         # What GitHub says about each upload beyond its real digest.
         self.changes = {preview.BUNDLE: {}, preview.IMAGE: {}}
 
@@ -54,15 +54,14 @@ class PreviewTests(unittest.TestCase):
             packed[name] = data.getvalue()
 
         def api(path):
-            self.assertNotIn("/artifacts/99/", path, "took a file of an earlier attempt")
             for number, (name, data) in enumerate(packed.items()):
                 if path.endswith(f"/artifacts/{number}/zip"):
                     return data
                 if f"/runs/7/artifacts?name={name}&" in path:
                     digest = "sha256:" + hashlib.sha256(data).hexdigest()
                     item = {"id": number, "name": name, "digest": digest, "expired": False}
-                    item |= {"created_at": "2026-01-02T03:00:00Z", **self.changes[name]}
-                    return json.dumps({"artifacts": [item, *self.earlier]}).encode()
+                    item |= self.changes[name]
+                    return json.dumps({"artifacts": [item] * self.uploads[name]}).encode()
             if "/artifacts?name=" in path:
                 return b'{"artifacts": []}'
             self.assertIn(f"head_sha={COMMIT}", path)
@@ -88,12 +87,12 @@ class PreviewTests(unittest.TestCase):
         self.output, self.image = self.output.with_name("two"), self.image.with_name("two.tar")
         self.refuse("runs/8 has no release-preview files")
 
-    def test_takes_the_newest_file_after_a_rerun_even_if_its_id_is_lower(self):
-        for name in self.changes:
-            old = {"id": 99, "name": name, "digest": "", "expired": False, "created_at": "2026-01-02T02:00:00Z"}
-            self.earlier.append(old)
-        self.assertEqual(self.fetch(), self.preview["html_url"])
-        self.assertEqual(self.image.read_bytes(), b"image")
+    def test_refuses_two_uploads_because_either_may_be_the_tested_one(self):
+        for name in self.uploads:
+            with self.subTest(name):
+                self.uploads[name] = 2
+                self.refuse(f"2 uploads of {name}, .* Run a new preview")
+                self.uploads[name] = 1
 
     def test_refuses_every_other_run(self):
         good = self.preview
