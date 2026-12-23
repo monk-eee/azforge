@@ -124,6 +124,36 @@ impl Repo {
     }
 }
 
+#[tokio::test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+async fn a_panic_while_reading_is_answered_from_a_fresh_repository() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir_in(".").unwrap();
+    let definitions = crate::catalog::samples();
+    let catalog = crate::catalog::Catalog::index(&definitions).unwrap();
+    let repos = crate::git::seed(root.path(), definitions, catalog)
+        .await
+        .unwrap();
+    let repo = repos.by_id("gh-docs").unwrap();
+    let store = || repo.objects.lock().unwrap().objects.clone();
+    let before = store();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let count = tries.clone();
+    let read = repo.read(move |db| {
+        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+            panic!("as gix does when packs are replaced");
+        }
+        Ok(db.git_dir().exists())
+    });
+    assert_eq!(read.await, Ok(true));
+    assert_eq!(tries.load(Ordering::Relaxed), 2);
+    // Later reads don't use the one that lost track.
+    let after = store();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(repo.read(|db| Ok(db.git_dir().exists())).await, Ok(true));
+    assert!(Arc::ptr_eq(&after, &store()));
+}
+
 fn id(hex: &str) -> Result<ObjectId, S> {
     ObjectId::from_hex(hex.as_bytes()).map_err(missing)
 }
