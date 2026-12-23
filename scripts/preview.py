@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Fetch the release files that a passed preview of this commit built and tested.
+
+The same file works in every az* product. Only the arguments differ.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import zipfile
+
+WORKFLOW = ".github/workflows/release.yml"
+BUNDLE = "release-preview"
+IMAGE = "image-candidate"
+ARCHIVES = (
+    "x86_64-unknown-linux-gnu.tar.gz",
+    "aarch64-unknown-linux-gnu.tar.gz",
+    "x86_64-apple-darwin.tar.gz",
+    "aarch64-apple-darwin.tar.gz",
+    "x86_64-pc-windows-msvc.zip",
+    "aarch64-pc-windows-msvc.zip",
+)
+
+
+def gh(path: str) -> bytes:
+    return subprocess.run(["gh", "api", path], check=True, stdout=subprocess.PIPE).stdout
+
+
+def find_run(api: Callable[[str], bytes], repository: str, commit: str) -> dict:
+    query = f"event=workflow_dispatch&status=success&head_sha={commit}&per_page=100"
+    path = f"repos/{repository}/actions/workflows/release.yml/runs?{query}"
+    wanted = {
+        "path": WORKFLOW,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": commit,
+    }
+    runs = [
+        run
+        for run in json.loads(api(path))["workflow_runs"]
+        if all(run[key] == value for key, value in wanted.items())
+        and run["head_repository"]["full_name"] == repository
+    ]
+    if not runs:
+        raise ValueError(
+            f"no passed preview of {commit}. Run the Release workflow on this commit, "
+            "wait for it to pass, then rerun this job"
+        )
+    return max(runs, key=lambda run: run["id"])
+
+
+def download(api: Callable[[str], bytes], repository: str, run: dict, name: str) -> io.BytesIO:
+    listing = api(f"repos/{repository}/actions/runs/{run['id']}/artifacts?name={name}&per_page=100")
+    items = [item for item in json.loads(listing)["artifacts"] if item["name"] == name]
+    if not items:
+        raise ValueError(f"preview {run['html_url']} has no {name} files")
+    item = max(items, key=lambda item: item["id"])
+    if item["expired"]:
+        raise ValueError(
+            f"the {name} files of preview {run['html_url']} expired on {item['expires_at']}. "
+            "Run a new preview of this commit, then rerun this job"
+        )
+    data = api(f"repos/{repository}/actions/artifacts/{item['id']}/zip")
+    if f"sha256:{hashlib.sha256(data).hexdigest()}" != item["digest"]:
+        raise ValueError(f"{name} doesn't match the digest that preview {run['html_url']} recorded")
+    return io.BytesIO(data)
+
+
+def check_bundle(files: dict[str, bytes], product: str, version: str, unlisted: set[str]) -> None:
+    """Require this version's six archives, and a checksum for every file but `unlisted`."""
+    missing = {f"{product}-{version}-{suffix}" for suffix in ARCHIVES} - files.keys()
+    if missing:
+        raise ValueError(f"the preview is not a complete {version} release. Missing: {sorted(missing)}")
+    listed = {}
+    for line in files.get("SHA256SUMS", b"").decode().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *]([\w.+-]+)", line)
+        if not match or match[2] in listed:
+            raise ValueError(f"SHA256SUMS has an unexpected line: {line}")
+        listed[match[2]] = match[1]
+    if files.keys() != listed.keys() | {"SHA256SUMS"} | unlisted:
+        raise ValueError(f"the preview's files and SHA256SUMS differ: {sorted(files)}")
+    altered = [name for name, digest in listed.items() if hashlib.sha256(files[name]).hexdigest() != digest]
+    if altered:
+        raise ValueError(f"these files don't match SHA256SUMS: {altered}")
+
+
+def fetch(
+    api: Callable[[str], bytes],
+    repository: str,
+    commit: str,
+    version: str,
+    output: Path,
+    image: Path | None,
+    unlisted: set[str],
+) -> str:
+    run = find_run(api, repository, commit)
+    with zipfile.ZipFile(download(api, repository, run, BUNDLE)) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    check_bundle(files, repository.split("/")[1], version, unlisted)
+    if image is not None:
+        with zipfile.ZipFile(download(api, repository, run, IMAGE)) as archive:
+            image.write_bytes(archive.read(image.name))
+    output.mkdir(parents=True)
+    for name, data in files.items():
+        (output / name).write_bytes(data)
+    return run["html_url"]
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, help="OWNER/PRODUCT")
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--output", type=Path, required=True, help="new directory for the files")
+    parser.add_argument("--image", type=Path, help="also fetch the container image with this file name")
+    parser.add_argument("--unlisted", action="append", default=[], help="a file that SHA256SUMS leaves out")
+    args = parser.parse_args(argv)
+    try:
+        url = fetch(gh, args.repo, args.commit, args.version, args.output, args.image, set(args.unlisted))
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+        sys.exit(f"preview: {error}")
+    print(f"Built and tested by {url}")
+
+
+if __name__ == "__main__":
+    main()
