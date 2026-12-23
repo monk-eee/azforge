@@ -189,7 +189,7 @@ pub async fn import(
         dest.write_all(&buf[..n]).await?;
         total += n as u64;
         if last.elapsed().as_secs() >= 1 {
-            eprintln!("Import: {total} packed bytes");
+            crate::log::line(format!("Import: {total} packed bytes"));
             last = std::time::Instant::now();
         }
     }
@@ -198,6 +198,5 @@ pub async fn import(
     if !packed.success() || !indexed.success() {
         return Err(io::Error::other("Git failed to import local objects"));
     }
-    eprintln!("Imported {total} packed bytes");
     Ok(branch)
 }

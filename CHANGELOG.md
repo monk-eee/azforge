@@ -26,6 +26,12 @@
 - Azforge says when the public sample logins work on your own repositories. Set
   `sample_logins` for either provider, or `--sample-logins` with `--import`, to
   keep them without the message or turn them off.
+- Files that Git leaves unfinished when it is killed are removed at the next
+  start. Your repositories are not affected. Don't start Azforge while you run
+  your own Git command on its data directory: it could remove that command's
+  unfinished files too.
+- Azforge no longer stops answering when nothing reads its stderr. Imports log
+  one line in total instead of two for each repository.
 
 ### Upgrading from 0.1.0
 

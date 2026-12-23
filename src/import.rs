@@ -188,7 +188,7 @@ pub async fn folder(
                 total += n;
                 remaining -= n;
                 if last.elapsed().as_secs() >= 1 {
-                    eprintln!("Import: {count} files, {total} bytes");
+                    crate::log::line(format!("Import: {count} files, {total} bytes"));
                     last = std::time::Instant::now();
                 }
             }
@@ -201,6 +201,5 @@ pub async fn folder(
         .map_err(at(rel))?;
         count += 1;
     }
-    eprintln!("Imported {count} files, {total} bytes");
     out.write_all(b"\ndone\n").await
 }
