@@ -2,7 +2,7 @@
 
 ## 0.1.3
 
-Released on RELEASE BLOCKER: DATE.
+Released on 24 December 2026.
 
 Clones and fetches on Windows no longer fail, or miss a branch, while Git is
 packing refs. Large requests need far less memory, and GitHub tokens stay quick
@@ -35,6 +35,11 @@ Your repositories, tokens, certificate and configuration files work as they are.
 If you still use 0.1.0, read the notes for 0.1.1 as well.
 
 The FSTOP pack hasn't been tested with 0.1.3 yet.
+
+### Known problem
+
+In rare cases, a request gets a `500` while Git tidies up a repository. Try it
+again. 0.1.1 and 0.1.2 do this too. See [#72](https://github.com/monk-eee/azforge/issues/72).
 
 ### Less memory
 
