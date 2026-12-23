@@ -9,6 +9,8 @@
   thousands are live. To go back to an older version afterwards, stop Azforge
   normally first. If it was killed, an older version may refuse to start; start
   this version once more and stop it normally.
+- If `--tls-replace` stops halfway, Azforge no longer says that nothing has
+  changed when it has already replaced the trust file.
 
 ## 0.1.1
 

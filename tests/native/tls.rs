@@ -540,6 +540,66 @@ fn a_new_certificate_keeps_repositories_and_tokens_and_survives_a_crash() {
 }
 
 #[test]
+fn a_replacement_that_reached_the_trust_file_is_never_called_unchanged() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let store = root.join("store");
+    let (trust, moved) = (root.join("trust.pem"), root.join("moved.pem"));
+    let flags = |export: &Path, more: &[&'static str]| -> Vec<String> {
+        ["--tls-generate", "--tls-self-signed", "--tls-export"]
+            .into_iter()
+            .chain([export.to_str().unwrap()])
+            .chain(more.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+    let refused = |flags: Vec<String>| {
+        refused(
+            &flags.iter().map(String::as_str).collect::<Vec<_>>(),
+            &store,
+        )
+    };
+    let start = |flags: Vec<String>| {
+        let flags = flags.iter().map(String::as_str).collect::<Vec<_>>();
+        Server::with_args(&store, None, None, &flags)
+    };
+    drop(start(flags(&trust, &[])));
+    let old_trust = fs::read(&trust).unwrap();
+    let old_bundle = fs::read(store.join("local-leaf.pem")).unwrap();
+
+    // Azforge can't delete this, so it stops after replacing the trust file.
+    let in_the_way = store.join("local-ca.pem");
+    fs::create_dir(&in_the_way).unwrap();
+    let error = refused(flags(&trust, &["--tls-replace"]));
+    assert!(error.contains("local-ca.pem"), "{error}");
+    let new_trust = fs::read(&trust).unwrap();
+    assert_ne!(new_trust, old_trust);
+    assert_eq!(fs::read(store.join("local-leaf.pem")).unwrap(), old_bundle);
+
+    // Nothing is at the new path, but clients may have the new trust file. The
+    // extra name stops the start before it exports anything.
+    let extra = ["--tls-host", "three.example.invalid"];
+    let error = refused(flags(&moved, &extra));
+    assert!(error.contains("isn't finished"), "{error}");
+    assert!(!error.contains("cancel"), "{error}");
+    assert!(!moved.exists());
+
+    // Starting over doesn't forget it either.
+    refused(flags(
+        &moved,
+        &["--tls-replace", "--tls-host", "not a name"],
+    ));
+    assert!(store.join(".azforge-tls/trust-replaced").exists());
+
+    fs::remove_dir(&in_the_way).unwrap();
+    let mut server = start(flags(&trust, &["--tls-replace"]));
+    assert!(!store.join(".azforge-tls").exists());
+    trusting(&mut server, &fs::read(&trust).unwrap(), &[]);
+    let ready = format!("{}/readyz", server.git);
+    assert_eq!(server.http.get(ready).send().unwrap().status(), 200);
+}
+
+#[test]
 fn an_expired_certificate_is_replaced_only_on_request_and_never_over_a_key() {
     let tmp = tempfile::tempdir_in(".").unwrap();
     let store = tmp.path().join("store");
