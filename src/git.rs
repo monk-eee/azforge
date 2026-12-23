@@ -13,7 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     fs,
@@ -29,7 +29,7 @@ mod advertisement;
 pub struct Repo {
     definition: crate::catalog::Definition,
     dir: PathBuf,
-    pub(crate) objects: Arc<gix::ThreadSafeRepository>,
+    pub(crate) objects: Arc<Mutex<gix::ThreadSafeRepository>>,
     pub(crate) ref_files: Arc<RwLock<()>>,
     pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
     store_lock: Arc<StoreLock>,
@@ -333,7 +333,7 @@ async fn open(
     Ok(Repo {
         definition,
         dir,
-        objects: Arc::new(objects),
+        objects: Arc::new(Mutex::new(objects)),
         ref_files: Arc::default(),
         packed_refs: Arc::default(),
         store_lock,
