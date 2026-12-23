@@ -21,6 +21,9 @@ use tokio_rustls::{
 // A new certificate waits here until its trust file is in place. If Azforge
 // stops in between, the next start finds it and finishes.
 const PENDING: &str = ".azforge-tls";
+// Inside PENDING from just before the trust file is replaced. Clients may then
+// have the new one, so going back to the old certificate isn't safe any more.
+const REPLACED: &str = "trust-replaced";
 
 #[derive(clap::Args)]
 #[group(id = "tls")]
@@ -97,14 +100,18 @@ impl Options {
                 .tls_generate
                 .then(|| self.tls_export.unwrap_or_else(|| root.join(name)));
             let pending = root.join(PENDING);
+            let replaced = pending.join(REPLACED);
+            // Made here first, so that a failure keeps a certificate that is
+            // already waiting. Clients may trust that one.
+            let fresh = pending.join("new");
             if let (true, Some(path)) = (self.tls_replace, &public) {
                 // Find out that the trust file can't be replaced before making anything.
                 check_replaceable(path)
                     .and_then(|()| tempfile::tempfile_in(export_dir(&root, path)?))
                     .map_err(crate::import::at(path))?;
-                match fs::remove_dir_all(&pending) {
+                match fs::remove_dir_all(&fresh) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => fs::create_dir(&pending)?,
+                    _ => fs::create_dir_all(&fresh)?,
                 }
             }
             let replacing =
@@ -112,7 +119,13 @@ impl Options {
             let prepare = || {
                 let prepared = settings
                     .build_with_options(
-                        if replacing { &pending } else { &root },
+                        if self.tls_replace {
+                            &fresh
+                        } else if replacing {
+                            &pending
+                        } else {
+                            &root
+                        },
                         &hosts,
                         now,
                         mode,
@@ -151,18 +164,22 @@ impl Options {
                     if self.tls_self_signed {
                         check_names(pem, &hosts)?;
                     }
+                    if self.tls_replace {
+                        let waiting = pending.join(bundle);
+                        fs::rename(fresh.join(bundle), &waiting)
+                            .map_err(crate::import::at(&waiting))?;
+                        // One of the other kind has been superseded as well.
+                        discard(&pending.join(retired))?;
+                    }
                     export_dir(&root, path)
-                        .and_then(|dir| export(&dir, path, pem.as_bytes(), replacing))
+                        .and_then(|dir| {
+                            export(&dir, path, pem.as_bytes(), replacing.then_some(&replaced))
+                        })
                         .map_err(crate::import::at(path))?;
                     if replacing {
                         // Clients now trust only the new certificate, so neither old
                         // private key is needed.
-                        match fs::remove_file(root.join(retired)) {
-                            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                                return Err(crate::import::at(&root.join(retired))(e));
-                            }
-                            _ => {}
-                        }
+                        discard(&root.join(retired))?;
                         fs::rename(pending.join(bundle), root.join(bundle))
                             .map_err(crate::import::at(&root.join(bundle)))?;
                         #[cfg(unix)]
@@ -180,7 +197,9 @@ impl Options {
             };
             let mut prepared = prepare().map_err(|e: io::Error| match &public {
                 Some(path) if pending.join(bundle).exists() => {
-                    let next = if unchanged(path, &root.join(bundle)) {
+                    let next = if !replaced.try_exists().unwrap_or(true)
+                        && unchanged(path, &root.join(bundle))
+                    {
                         format!(
                             "Nothing has changed yet, so you can also delete {} to cancel",
                             pending.display()
@@ -234,6 +253,13 @@ fn check_names(pem: &str, hosts: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+fn discard(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(crate::import::at(path)(e)),
+        _ => Ok(()),
+    }
+}
+
 fn export_dir(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let parent = path
         .parent()
@@ -271,8 +297,8 @@ fn check_replaceable(path: &Path) -> io::Result<()> {
     ))
 }
 
-// Whether the trust file still goes with the active certificate. Only then does
-// dropping a pending replacement leave a pair that works together.
+// Whether the trust file still goes with the active certificate. Without that,
+// dropping a pending replacement can't leave a pair that works together.
 fn unchanged(trust: &Path, bundle: &Path) -> bool {
     match (fs::read(trust), fs::read_to_string(bundle)) {
         (Err(e), _) => e.kind() == io::ErrorKind::NotFound,
@@ -283,8 +309,9 @@ fn unchanged(trust: &Path, bundle: &Path) -> bool {
     }
 }
 
-// Publish atomically. Without `replace`, never overwrite an existing file.
-fn export(dir: &Path, path: &Path, pem: &[u8], replace: bool) -> io::Result<()> {
+// Publish atomically. Overwrite an existing file only with a `marker`, which is
+// saved first so that a later start knows.
+fn export(dir: &Path, path: &Path, pem: &[u8], marker: Option<&PathBuf>) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(pem)?;
     #[cfg(unix)]
@@ -293,11 +320,22 @@ fn export(dir: &Path, path: &Path, pem: &[u8], replace: bool) -> io::Result<()> 
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o644))?;
     }
-    if replace {
+    if let Some(marker) = marker {
         check_replaceable(path)?;
         file.as_file().sync_all()?;
-        file.persist(path).map_err(|e| e.error)?;
-        // Not every shared folder can sync a directory.
+        let first = !marker.try_exists()?;
+        fs::File::create(marker)?.sync_all()?;
+        // Not every storage can sync a directory.
+        #[cfg(unix)]
+        if let Some(pending) = marker.parent() {
+            let _ = fs::File::open(pending).and_then(|d| d.sync_all());
+        }
+        if let Err(e) = file.persist(path) {
+            if first {
+                let _ = fs::remove_file(marker);
+            }
+            return Err(e.error);
+        }
         #[cfg(unix)]
         let _ = fs::File::open(dir).and_then(|d| d.sync_all());
         return Ok(());
