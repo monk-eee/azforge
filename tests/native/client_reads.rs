@@ -353,7 +353,7 @@ fn gitlinks_are_metadata_not_blobs_or_trees() {
 }
 
 #[test]
-fn whole_trees_match_git_across_pages() {
+fn whole_trees_match_git_in_order_and_across_pages() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
     let repo = dir.path().join("gh-docs");
@@ -388,7 +388,7 @@ fn whole_trees_match_git_across_pages() {
         .current_dir(&repo)
         .output()
         .unwrap();
-    let mut wanted = String::from_utf8_lossy(&output.stdout)
+    let wanted = String::from_utf8_lossy(&output.stdout)
         .split_terminator('\0')
         .map(|line| {
             let (head, path) = line.split_once('\t').unwrap();
@@ -402,9 +402,7 @@ fn whole_trees_match_git_across_pages() {
         .collect::<Vec<_>>();
     let (all, truncated, raw) = rows("recursive=1");
     assert_eq!(all.len(), 3000 + 40 + 280 + 3);
-    let mut found = all.iter().map(|row| row.to_vec()).collect::<Vec<_>>();
-    found.sort();
-    wanted.sort();
+    let found = all.iter().map(|row| row.to_vec()).collect::<Vec<_>>();
     assert!(found == wanted);
     assert_eq!(truncated, false);
     assert_eq!(raw.iter().filter(|row| row["lossy"] == true).count(), 2);
@@ -417,4 +415,21 @@ fn whole_trees_match_git_across_pages() {
         (vec![], json!(false), vec![])
     );
     assert_eq!(rows("").0.len(), 42);
+}
+
+#[test]
+fn listing_finishes_with_a_hundred_thousand_folders_side_by_side() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let mut data = b"blob\nmark :1\ndata 1\nx\ncommit refs/heads/wide\ncommitter Val <val@example.invalid> 1700000000 +0000\ndata 1\nx\n".to_vec();
+    for i in 0..100_000 {
+        data.extend(format!("M 100644 :1 {i:06}/a\n").as_bytes());
+    }
+    load(&dir.path().join("gh-docs"), &data);
+    let token = app.token(json!({}));
+    let tree = app.get("/repos/octo/docs/git/trees/wide?recursive=1", &token, 200);
+    let rows = tree["tree"].as_array().unwrap();
+    assert_eq!((rows.len(), &tree["truncated"]), (100_000, &json!(true)));
+    assert_eq!(rows[99_998]["path"], "049999");
+    assert_eq!(rows[99_999]["path"], "049999/a");
 }

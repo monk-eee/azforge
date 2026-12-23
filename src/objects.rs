@@ -506,6 +506,18 @@ struct Entry<'a> {
     r#type: &'a str,
 }
 
+/// A directory being read, and how far.
+#[derive(Clone)]
+struct Level {
+    prefix: Arc<str>,
+    lossy: bool,
+    data: Arc<Vec<u8>>,
+    read: usize,
+}
+
+/// Lists entries in Git's order, which GitHub also uses: what a directory
+/// contains comes straight after it. It remembers only the directories it is
+/// inside, so a copy stays small however many entries are left.
 #[derive(Clone)]
 struct Walk {
     base: String,
@@ -514,7 +526,8 @@ struct Walk {
     take: usize,
     total: usize,
     taken: usize,
-    pending: Vec<(String, ObjectId, bool)>,
+    enter: Option<(Arc<str>, ObjectId, bool)>,
+    levels: Vec<Level>,
 }
 
 impl Walk {
@@ -526,62 +539,74 @@ impl Walk {
             take,
             total: 0,
             taken: 0,
-            pending: vec![(String::new(), root, false)],
+            enter: Some(("".into(), root, false)),
+            levels: Vec::new(),
         }
     }
 
-    /// Visits one directory. Returns false when none are left.
+    /// Visits one entry. Returns false when none are left.
     fn step(
         &mut self,
         db: &Repository,
         mut row: impl FnMut(&Entry<'_>) -> serde_json::Result<()>,
     ) -> Result<bool, ReadError> {
-        let Some((prefix, oid, parent_lossy)) = self.pending.pop() else {
+        if let Some((prefix, oid, lossy)) = self.enter.take() {
+            let tree = db
+                .try_find_object(oid)?
+                .ok_or(ReadError::ObjectMissing)?
+                .peel_to_tree()?;
+            self.levels.push(Level {
+                prefix,
+                lossy,
+                data: Arc::new(tree.detach().data),
+                read: 0,
+            });
+        }
+        let Some(level) = self.levels.last_mut() else {
             return Ok(false);
         };
-        let tree = db
-            .try_find_object(oid)?
-            .ok_or(ReadError::ObjectMissing)?
-            .peel_to_tree()?;
-        let mut children = Vec::new();
-        for entry in tree.iter() {
-            let entry = entry?;
-            self.total += 1;
-            let wanted = self.total > self.skip && self.taken < self.take;
-            if !self.recursive && !wanted {
-                continue;
-            }
-            let mode = entry.mode();
-            let filename = String::from_utf8_lossy(entry.filename());
-            let lossy = parent_lossy || matches!(filename, std::borrow::Cow::Owned(_));
-            let name = format!("{prefix}{filename}");
-            if self.recursive && mode.is_tree() {
-                children.push((format!("{name}/"), entry.object_id(), lossy));
-            }
-            if !wanted {
-                continue;
-            }
-            let (kind, object) = if mode.is_tree() {
-                ("dir", "tree")
-            } else if mode.is_commit() {
-                ("submodule", "commit")
-            } else {
-                ("file", "blob")
-            };
-            let full = (!self.base.is_empty()).then(|| format!("{}/{name}", self.base));
-            row(&Entry {
-                kind,
-                lossy,
-                mode: &format!("{:0>6}", mode.as_bytes(&mut [0; 6]).to_string()),
-                name: &name,
-                path: full.as_deref().unwrap_or(&name),
-                sha: entry.id().to_string(),
-                r#type: object,
-            })
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-            self.taken += 1;
+        let rest = &level.data[level.read..];
+        let mut entries = gix::objs::TreeRefIter::from_bytes(rest, db.object_hash());
+        let Some(entry) = entries.next() else {
+            self.levels.pop();
+            return Ok(true);
+        };
+        let entry = entry?;
+        level.read += rest.len() - entries.remaining_bytes().len();
+        self.total += 1;
+        let wanted = self.total > self.skip && self.taken < self.take;
+        if !self.recursive && !wanted {
+            return Ok(true);
         }
-        self.pending.extend(children.into_iter().rev());
+        let mode = entry.mode;
+        let filename = String::from_utf8_lossy(entry.filename);
+        let lossy = level.lossy || matches!(filename, std::borrow::Cow::Owned(_));
+        let name = format!("{}{filename}", level.prefix);
+        if self.recursive && mode.is_tree() {
+            self.enter = Some((format!("{name}/").into(), entry.oid.to_owned(), lossy));
+        }
+        if !wanted {
+            return Ok(true);
+        }
+        let (kind, object) = if mode.is_tree() {
+            ("dir", "tree")
+        } else if mode.is_commit() {
+            ("submodule", "commit")
+        } else {
+            ("file", "blob")
+        };
+        let full = (!self.base.is_empty()).then(|| format!("{}/{name}", self.base));
+        row(&Entry {
+            kind,
+            lossy,
+            mode: &format!("{:0>6}", mode.as_bytes(&mut [0; 6]).to_string()),
+            name: &name,
+            path: full.as_deref().unwrap_or(&name),
+            sha: entry.oid.to_string(),
+            r#type: object,
+        })
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        self.taken += 1;
         Ok(true)
     }
 }
@@ -626,17 +651,22 @@ pub async fn tree_json(
         let start = walk;
         let (next, rows, more) = repo
             .read(move |db| {
+                // A failed attempt is repeated from here, without its rows.
+                let (mut walk, mut rows) = (start.clone(), Vec::new());
                 let begun = Instant::now();
-                let (mut walk, mut rows, mut more) = (start.clone(), Vec::new(), true);
-                while more && begun.elapsed() < TURN {
+                // Always get somewhere, however slow the machine is.
+                let more = loop {
                     let first = walk.taken == 0;
-                    more = walk.step(db, |entry| {
-                        if !(first && rows.is_empty()) {
+                    let more = walk.step(db, |entry| {
+                        if !first {
                             rows.push(b',');
                         }
                         serde_json::to_writer(&mut rows, entry)
                     })?;
-                }
+                    if !more || begun.elapsed() >= TURN {
+                        break more;
+                    }
+                };
                 Ok((walk, rows, more))
             })
             .await?;
