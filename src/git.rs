@@ -353,6 +353,7 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
     use std::fs;
     let mut pending = vec![dir.to_owned()];
     let mut locks = Vec::new();
+    let mut leftovers = Vec::new();
     let mut incoming = Vec::new();
     let objects = dir.join("objects");
     while let Some(path) = pending.pop() {
@@ -385,21 +386,38 @@ fn inspect_files(dir: &Path, startup: bool) -> io::Result<()> {
                     && (unfinished || quarantine(&entry.file_name()))
                 {
                     incoming.push(entry.path());
+                } else {
+                    pending.push(entry.path());
                 }
-                pending.push(entry.path())
             } else if !meta.is_file() {
                 return Err(io::Error::other("unsupported repository entry"));
-            } else if unfinished || entry.path().extension().is_some_and(|ext| ext == "lock") {
+            } else if entry.path().extension().is_some_and(|ext| ext == "lock") {
                 locks.push(entry.path());
+            } else if unfinished {
+                leftovers.push(entry.path());
             }
         }
     }
     // Ref updates are excluded. Only startup owns the entire object store.
     for path in locks {
-        fs::remove_file(path)?;
+        fs::remove_file(&path).map_err(|e| {
+            io::Error::other(format!(
+                "cannot remove {}, which stops Git from working: {e}. Close the program that has it open, such as a virus scanner or a backup, and try again",
+                path.display()
+            ))
+        })?;
     }
-    for path in incoming {
-        fs::remove_dir_all(path)?;
+    // These only take up space, so a virus scanner that has one open is no
+    // reason not to start.
+    let files = leftovers.iter().map(|path| (path, fs::remove_file(path)));
+    let folders = incoming.iter().map(|path| (path, fs::remove_dir_all(path)));
+    for (path, result) in files.chain(folders) {
+        if let Err(e) = result {
+            eprintln!(
+                "could not remove {}, left by an interrupted Git ({e}); trying again at the next start",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
