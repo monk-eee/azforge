@@ -636,6 +636,36 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "A failed process start must fail this test"
+    )]
+    async fn everything_is_read_even_if_git_has_stopped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut git = crate::git::git_command(std::path::Path::new("."))
+            .arg("version")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = git.stdin.take().unwrap();
+        git.wait().await.unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = sent.clone();
+        let body = Body::from_stream(futures_util::stream::iter(0..64).map(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, io::Error>(Bytes::from(vec![0; 64 * 1024]))
+        }));
+        let input = git_body(
+            &HeaderMap::new(),
+            body,
+            Publication(watch::channel(Phase::Idle).0),
+        );
+        assert_eq!(input.unwrap().prefix(&mut stdin).await, Ok(None));
+        assert_eq!(sent.load(Ordering::Relaxed), 64);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn transient_accept_failure_backs_off_then_recovers() {
         let start = Instant::now();
