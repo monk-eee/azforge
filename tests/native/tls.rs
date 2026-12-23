@@ -584,17 +584,17 @@ fn a_replacement_that_reached_the_trust_file_is_never_called_unchanged() {
     assert!(!error.contains("cancel"), "{error}");
     assert!(!moved.exists());
 
-    // Starting over doesn't forget it either.
-    refused(flags(
-        &moved,
-        &["--tls-replace", "--tls-host", "not a name"],
-    ));
-    assert!(store.join(".azforge-tls/trust-replaced").exists());
-
+    // Starting over with a mistake must not lose the certificate that clients
+    // may trust by now. The next start still finishes with that one.
+    let mistake = ["--tls-replace", "--tls-host", "not a name"];
+    let error = refused(flags(&moved, &mistake));
+    assert!(error.contains("isn't finished"), "{error}");
+    assert!(!error.contains("cancel"), "{error}");
     fs::remove_dir(&in_the_way).unwrap();
-    let mut server = start(flags(&trust, &["--tls-replace"]));
+    let mut server = start(flags(&moved, &[]));
+    assert_eq!(fs::read(&moved).unwrap(), new_trust);
     assert!(!store.join(".azforge-tls").exists());
-    trusting(&mut server, &fs::read(&trust).unwrap(), &[]);
+    trusting(&mut server, &new_trust, &[]);
     let ready = format!("{}/readyz", server.git);
     assert_eq!(server.http.get(ready).send().unwrap().status(), 200);
 }

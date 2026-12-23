@@ -10,7 +10,8 @@
   normally first. If it was killed, an older version may refuse to start; start
   this version once more and stop it normally.
 - If `--tls-replace` stops halfway, Azforge no longer says that nothing has
-  changed when it has already replaced the trust file.
+  changed when it has already replaced the trust file. Trying again with a
+  mistake in the options no longer brings the old certificate back.
 
 ## 0.1.1
 

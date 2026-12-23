@@ -101,18 +101,17 @@ impl Options {
                 .then(|| self.tls_export.unwrap_or_else(|| root.join(name)));
             let pending = root.join(PENDING);
             let replaced = pending.join(REPLACED);
+            // Made here first, so that a failure keeps a certificate that is
+            // already waiting. Clients may trust that one.
+            let fresh = pending.join("new");
             if let (true, Some(path)) = (self.tls_replace, &public) {
                 // Find out that the trust file can't be replaced before making anything.
                 check_replaceable(path)
                     .and_then(|()| tempfile::tempfile_in(export_dir(&root, path)?))
                     .map_err(crate::import::at(path))?;
-                let was_replaced = replaced.try_exists()?;
-                match fs::remove_dir_all(&pending) {
+                match fs::remove_dir_all(&fresh) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => fs::create_dir(&pending)?,
-                }
-                if was_replaced {
-                    fs::File::create(&replaced)?;
+                    _ => fs::create_dir_all(&fresh)?,
                 }
             }
             let replacing =
@@ -120,7 +119,13 @@ impl Options {
             let prepare = || {
                 let prepared = settings
                     .build_with_options(
-                        if replacing { &pending } else { &root },
+                        if self.tls_replace {
+                            &fresh
+                        } else if replacing {
+                            &pending
+                        } else {
+                            &root
+                        },
                         &hosts,
                         now,
                         mode,
@@ -159,6 +164,13 @@ impl Options {
                     if self.tls_self_signed {
                         check_names(pem, &hosts)?;
                     }
+                    if self.tls_replace {
+                        let waiting = pending.join(bundle);
+                        fs::rename(fresh.join(bundle), &waiting)
+                            .map_err(crate::import::at(&waiting))?;
+                        // One of the other kind has been superseded as well.
+                        discard(&pending.join(retired))?;
+                    }
                     export_dir(&root, path)
                         .and_then(|dir| {
                             export(&dir, path, pem.as_bytes(), replacing.then_some(&replaced))
@@ -167,12 +179,7 @@ impl Options {
                     if replacing {
                         // Clients now trust only the new certificate, so neither old
                         // private key is needed.
-                        match fs::remove_file(root.join(retired)) {
-                            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                                return Err(crate::import::at(&root.join(retired))(e));
-                            }
-                            _ => {}
-                        }
+                        discard(&root.join(retired))?;
                         fs::rename(pending.join(bundle), root.join(bundle))
                             .map_err(crate::import::at(&root.join(bundle)))?;
                         #[cfg(unix)]
@@ -246,6 +253,13 @@ fn check_names(pem: &str, hosts: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+fn discard(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(crate::import::at(path)(e)),
+        _ => Ok(()),
+    }
+}
+
 fn export_dir(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let parent = path
         .parent()
@@ -311,9 +325,10 @@ fn export(dir: &Path, path: &Path, pem: &[u8], marker: Option<&PathBuf>) -> io::
         file.as_file().sync_all()?;
         let first = !marker.try_exists()?;
         fs::File::create(marker)?.sync_all()?;
+        // Not every storage can sync a directory.
         #[cfg(unix)]
         if let Some(pending) = marker.parent() {
-            fs::File::open(pending)?.sync_all()?;
+            let _ = fs::File::open(pending).and_then(|d| d.sync_all());
         }
         if let Err(e) = file.persist(path) {
             if first {
@@ -321,7 +336,6 @@ fn export(dir: &Path, path: &Path, pem: &[u8], marker: Option<&PathBuf>) -> io::
             }
             return Err(e.error);
         }
-        // Not every shared folder can sync a directory.
         #[cfg(unix)]
         let _ = fs::File::open(dir).and_then(|d| d.sync_all());
         return Ok(());
