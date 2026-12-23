@@ -59,6 +59,8 @@ is queued. Publishing still requires all checks, six archives and both image tes
 3. Check that the notes link to the performance guide instead of the release
    blocker, and that the guide uses results from merged main. Push a `vX.Y.Z`
    tag on the previewed commit to publish.
+   If only the `latest` job fails, rerun the failed jobs. It never moves `latest`
+   back to an older version.
 4. From a clean directory, follow the [README](README.md) as a new user would,
    using the published downloads and image.
 
