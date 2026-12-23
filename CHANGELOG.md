@@ -17,6 +17,8 @@
 - With HTTPS, at most 128 clients can be connecting at once. When that many are
   waiting, the oldest makes room for a new one, so clients that connect and send
   nothing can't use up all of the server's connections.
+- Listing every file of a GitHub repository is much faster when many of its
+  folders are identical and not packed yet.
 
 ## 0.1.2
 
