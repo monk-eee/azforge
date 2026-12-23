@@ -198,7 +198,13 @@ Use private DNS on an isolated network only. `localhost`, `127.0.0.1`
 and `::1` are included. Admin stays on plain HTTP loopback. The advertised
 addresses use HTTPS unless you override them. To supply a PEM chain and
 key instead, replace the TLS flags with `--tls-cert chain.pem --tls-key key.pem`
-(private key mode `0600` on Unix). Keep keys outside all import sources.
+(private key mode `0600` on Unix). Azforge warns at startup if other users can
+read the key. Either path can go through a link, such as a mounted secret.
+Keep keys outside all import sources.
+
+A generated certificate takes up to 64 `--tls-host` names. If you need more, use
+a wildcard: `--tls-host '*.example.com'` covers every name one level below
+`example.com` and counts once.
 
 Mount **only** `trust.pem` read-only in clients, e.g. set `GIT_SSL_CAINFO`
 to its mounted path. The export parent must exist. An existing file with

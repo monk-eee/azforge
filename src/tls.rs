@@ -1,6 +1,6 @@
 use azuniverse_tls::{
-    CA_BUNDLE_NAME, GenerateMode, SELF_SIGNED_BUNDLE_NAME, SelectionPolicy, Settings, TlsError,
-    TlsOptions,
+    CA_BUNDLE_NAME, FileLoadPolicy, GenerateMode, LoadOptions, SELF_SIGNED_BUNDLE_NAME, Settings,
+    TlsError, TlsOptions,
 };
 use std::{
     fs,
@@ -34,7 +34,7 @@ pub struct Options {
     /// Generate a local development certificate for HTTPS
     #[arg(long)]
     tls_generate: bool,
-    /// Additional names on the generated certificate (repeatable)
+    /// Additional names on the generated certificate (repeatable, up to 64; wildcards count once)
     #[arg(long, requires = "tls_generate", value_delimiter = ',')]
     tls_host: Vec<String>,
     /// Generate a directly trusted certificate instead of a local CA
@@ -69,6 +69,8 @@ impl Options {
 
     pub async fn prepare(self, root: PathBuf, now: SystemTime) -> io::Result<Option<Listener>> {
         let chain = self.tls_cert.clone();
+        #[cfg(unix)]
+        let key = self.tls_key.clone();
         let Some(settings) = Settings::resolve(
             TlsOptions {
                 cert: self.tls_cert,
@@ -110,12 +112,16 @@ impl Options {
             let replacing =
                 public.is_some() && (self.tls_replace || pending.join(bundle).try_exists()?);
             let mut prepared = settings
-                .build_with(
+                .build_with_options(
                     if replacing { &pending } else { &root },
                     &hosts,
                     now,
                     mode,
-                    SelectionPolicy::StrictSingle,
+                    // Mounted secrets and macOS's /tmp are links.
+                    LoadOptions {
+                        file_policy: FileLoadPolicy::AllowLinksAndParentComponents,
+                        ..Default::default()
+                    },
                 )
                 .map_err(|e| match e {
                     TlsError::InvalidTime | TlsError::InvalidCa | TlsError::InvalidCertificate
@@ -123,8 +129,21 @@ impl Options {
                     {
                         io::Error::other(format!("generated certificate: {e}; {REPLACE}"))
                     }
+                    TlsError::TooManySans => io::Error::other(format!(
+                        "a generated certificate takes at most 64 --tls-host names, not {}; one wildcard such as *.example.com covers many",
+                        hosts.len()
+                    )),
                     e => io::Error::other(e),
                 })?;
+            #[cfg(unix)]
+            if let Some(key) = &key {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::metadata(key)?.permissions().mode() & 0o044 != 0 {
+                    eprintln!(
+                        "Warning: other users on this computer can read the HTTPS key {key:?}. Run chmod 600 on it."
+                    );
+                }
+            }
             if let (Some(path), Some(pem)) = (&public, &prepared.ca_certificate_pem) {
                 if self.tls_self_signed {
                     check_names(pem, &hosts)?;
