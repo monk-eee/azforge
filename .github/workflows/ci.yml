@@ -32,25 +32,35 @@ jobs:
         with:
           persist-credentials: false
       - run: git --version
-      - run: openssl version
-      - run: rustup show
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked --all-features --test native --no-run
-      - name: Trace synthetic clone refs during external maintenance
+      - name: Hold an ordinary reader through Git packing a loose ref
         shell: pwsh
         run: |
-          $exe = (cargo test --locked --all-features --test native --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.target.name -eq 'native' -and $_.executable }).executable
-          $env:GIT_TRACE_PACKET='1'
-          & $exe --exact regressions::denied_loose_read
-          $failures=0
-          foreach ($i in 1..95) {
-            Write-Host "round $i"
-            & $exe --exact regressions::reads_during_external_maintenance
-            if ($LASTEXITCODE -ne 0) { $failures++ }
-            if ($failures -ge 4) {break}
+          git init -q -b main fixture
+          cd fixture
+          git -c user.name=Fixture -c user.email=test@example.invalid commit -q --allow-empty -m sample
+          $env:GIT_PROTOCOL='version=2'
+          $probe = @'
+          import subprocess
+          req = b'0014command=ls-refs\n0001000csymrefs\n000bunborn\n0000'
+          out = subprocess.run(['git','upload-pack','--stateless-rpc','.'],input=req,stdout=subprocess.PIPE)
+          print('ls-refs', out.returncode, out.stdout)
+          '@
+          foreach ($legacy in 0,1) {
+            $env:GIT_TEST_LEGACY_DELETE="$legacy"
+            foreach ($branch in 'other','main') {
+              git -c user.name=Fixture -c user.email=test@example.invalid commit -q --allow-empty -m sample
+              if ($branch -eq 'other') {git branch -f other main}
+              $path = (Resolve-Path ".git\refs\heads\$branch").Path
+              $file = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
+              Write-Host "hold $branch legacy=$legacy"
+              try {
+                git pack-refs --all
+                try { [IO.File]::ReadAllText($path) } catch { $_.Exception.Message }
+                python -c $probe
+              } finally { $file.Dispose() }
+              python -c $probe
+            }
           }
-          Write-Host "total failures $failures"
-          exit 0
       - name: Run the native suite with the oldest supported server Git
         if: inputs.minimum-git && runner.os != 'macOS'
         shell: bash
