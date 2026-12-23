@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: df7cbbe76d58dc1814f355729c4f4da9852a4311
+          ref: ad0c148e47cba8df9045ac4105b474cc732cabff
           path: baseline
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -52,8 +52,13 @@ jobs:
             if ($LASTEXITCODE -ne 0) {exit 1}
             Copy-Item target\release\azforge.exe "$side.exe"
           }
-          python scripts\bench\bench.py run --server candidate.exe --old baseline.exe --work measurements --datasets small many-refs --scenarios clone fetch --reps 9 --minutes 10
-          python scripts\bench\bench.py report --work measurements
+          foreach ($case in 'ordinary','3000-packed','3000-loose','10000-packed','10000-loose') {
+            $env:REFCASE = $case
+            Write-Host "MEASURE $case"
+            python scripts\bench\bench.py run --server candidate.exe --old baseline.exe --work $case --datasets small --scenarios clone fetch --reps 5 --minutes 5
+            if ($LASTEXITCODE -ne 0) {exit 1}
+            python scripts\bench\bench.py report --work $case
+          }
       - name: Hold an ordinary reader through Git packing a loose ref
         if: false
         shell: pwsh

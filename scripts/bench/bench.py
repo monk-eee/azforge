@@ -83,6 +83,22 @@ class Target:
         remove(self.root / "gh-docs")
         link_tree(home / "repo.git", self.root / "gh-docs")
         (self.root / "gh-docs" / "azforge-fixture").write_text("gh-docs")
+        if os.environ["REFCASE"] != "ordinary":
+            count, layout = os.environ["REFCASE"].split("-")
+            repo = self.root / "gh-docs"
+            lines = git(["for-each-ref", "--format=%(objectname) %(refname)"], cwd=repo).splitlines()
+            tip = git(["rev-parse", "main"], cwd=repo)
+            lines.extend(f"{tip} refs/heads/test-{i:05d}" for i in range(int(count)-len(lines)))
+            (repo / "packed-refs").unlink()
+            if layout == "packed":
+                (repo / "packed-refs").write_bytes(("# pack-refs with: sorted \n" + "".join(
+                    row + "\n" for row in sorted(lines, key=lambda r: r.split()[1]))).encode())
+            else:
+                for row in lines:
+                    oid, name = row.split()
+                    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / name).write_bytes((oid + "\n").encode())
+            assert len(git(["for-each-ref"], cwd=repo).splitlines()) == int(count)
         self.start()
 
     def start(self):
