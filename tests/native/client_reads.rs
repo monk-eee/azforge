@@ -572,3 +572,60 @@ fn a_history_page_needs_only_a_few_times_its_size() {
     // The page has 48 MiB of text, which is held at most twice.
     assert!(used < 48 * 3, "{used} MiB");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_clone_limits_the_memory_git_packs_with() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let repo = dir.path().join("az-site").canonicalize().unwrap();
+    // Too much to wait in pipes and sockets, so Git can't finish until it is read.
+    let mut seed = 1_u64;
+    let noise = (0..4 << 20).flat_map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed.to_le_bytes()
+    });
+    let mut data = b"commit refs/heads/noise\ncommitter Val <val@example.invalid> 1700000000 +0000\ndata 1\nx\nM 100644 inline noise\ndata 33554432\n".to_vec();
+    data.extend(noise);
+    data.push(b'\n');
+    load(&repo, &data);
+    let tip = git(&repo, "", &["rev-parse", "noise"], true);
+    let want = format!("want {}\n", tip.trim());
+    let unread = app
+        .http
+        .post(format!("{}/acme/site/_git/docs/git-upload-pack", app.git))
+        .bearer_auth("azforge-reader")
+        .header("content-type", "application/x-git-upload-pack-request")
+        .body(format!("{:04x}{want}00000009done\n", want.len() + 4))
+        .send()
+        .unwrap();
+    assert_eq!(unread.status(), 200);
+    let settings = || {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .find_map(|process| {
+                let read = |name| {
+                    let bytes = std::fs::read(process.path().join(name)).ok()?;
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                };
+                let here = process.path().join("cwd").read_link().ok()? == repo;
+                (here && read("cmdline")?.contains("pack-objects")).then(|| read("environ"))?
+            })
+    };
+    let started = std::time::Instant::now();
+    let settings = loop {
+        if let Some(settings) = settings() {
+            break settings.to_ascii_lowercase();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no pack-objects"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(unread);
+    assert!(settings.contains("pack.windowmemory"), "{settings}");
+}
