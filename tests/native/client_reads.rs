@@ -425,7 +425,10 @@ fn listing_finishes_with_a_hundred_thousand_folders_side_by_side() {
     for i in 0..100_000 {
         data.extend(format!("M 100644 :1 {i:06}/a\n").as_bytes());
     }
-    load(&dir.path().join("gh-docs"), &data);
+    let repo = dir.path().join("gh-docs");
+    load(&repo, &data);
+    // Otherwise every folder reads the same loose object from disk again.
+    git(&repo, "", &["repack", "-adq"], true);
     let token = app.token(json!({}));
     let tree = app.get("/repos/octo/docs/git/trees/wide?recursive=1", &token, 200);
     let rows = tree["tree"].as_array().unwrap();
