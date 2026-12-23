@@ -422,21 +422,24 @@ fn listing_finishes_with_a_hundred_thousand_folders_side_by_side() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
     let repo = dir.path().join("gh-docs");
-    // All the same folder, outside a pack. That is one file to read, not
-    // 100,000. fast-import would take minutes to list this many side by side.
+    // Every entry points at the same loose tree. Write the sorted tree once
+    // instead of asking mktree to look up that object 100,000 times.
     let folder = git(&repo, "", &["rev-parse", "HEAD:docs"], true);
-    let rows: String = (0..100_000)
-        .map(|i| format!("040000 tree {folder}\t{i:06}\n"))
-        .collect();
+    let id = gix::ObjectId::from_hex(folder.as_bytes()).unwrap();
+    let mut rows = Vec::with_capacity(3_300_000);
+    for i in 0..100_000 {
+        write!(rows, "40000 {i:06}\0").unwrap();
+        rows.extend_from_slice(id.as_bytes());
+    }
     let mut child = Command::new("git")
         .current_dir(&repo)
-        .arg("mktree")
+        .args(["hash-object", "-w", "-t", "tree", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(rows.as_bytes()).unwrap();
+    stdin.write_all(&rows).unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());

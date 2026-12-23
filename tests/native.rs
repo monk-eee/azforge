@@ -347,19 +347,18 @@ fn invalid_or_partial_app_configuration_rejected_before_serving() {
     }
 }
 
-fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
-    git_auth(
-        dir,
-        &format!(
-            "Basic {}",
-            STANDARD.encode(format!("x-access-token:{token}"))
-        ),
-        args,
-        success,
+fn git_login(token: &str) -> String {
+    format!(
+        "Basic {}",
+        STANDARD.encode(format!("x-access-token:{token}"))
     )
 }
-fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> String {
-    let result = Command::new("git")
+fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
+    git_auth(dir, &git_login(token), args, success)
+}
+fn git_command(dir: &Path, authorization: &str) -> Command {
+    let mut command = Command::new("git");
+    command
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
@@ -383,10 +382,11 @@ fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> St
             "user.email=test@example.invalid",
             "-c",
             "core.autocrlf=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
+        ]);
+    command
+}
+fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> String {
+    let result = git_command(dir, authorization).args(args).output().unwrap();
     assert_eq!(
         result.status.success(),
         success,
