@@ -153,7 +153,7 @@ enum Listener {
 
 enum Incoming {
     Plain(tokio::net::TcpStream),
-    Tls(TlsConnection),
+    Tls(Box<TlsConnection>),
 }
 
 impl Listener {
@@ -166,7 +166,7 @@ impl Listener {
                 }
                 Incoming::Plain(stream)
             }
-            Self::Tls(listener) => Incoming::Tls(listener.next().await.0),
+            Self::Tls(listener) => Incoming::Tls(Box::new(listener.next().await.0)),
         }
     }
 }
@@ -199,7 +199,7 @@ pub async fn serve(
                         }
                         Incoming::Tls(stream) => {
                             let name = TlsName(stream.get_ref().get_ref().1.server_name().map(Into::into));
-                            let (read, write) = tokio::io::split(stream);
+                            let (read, write) = tokio::io::split(*stream);
                             let peer = Peer::Tls(Arc::new(Mutex::new(BufReader::with_capacity(1, read))));
                             connection(peer, write, router.layer(axum::Extension(name)), stopping).await;
                         }
