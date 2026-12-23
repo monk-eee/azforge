@@ -419,6 +419,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "win32job",
  "winapi-util",

@@ -786,3 +786,43 @@ fn a_silent_connection_does_not_hold_up_another_client() {
         "{error}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_client_that_cannot_be_accepted_is_logged_and_retried() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let (store, log) = (tmp.path().join("store"), tmp.path().join("log"));
+    let serve = Server::command();
+    // Not enough open files for the 128 clients that may be connecting at once.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -n 128 && exec \"$@\"", "sh"])
+        .arg(serve.get_program())
+        .args(serve.get_args())
+        .args(["--tls-generate", "--port", "0", "--admin-port", "0"])
+        .args(["--shutdown-on-stdin-eof", "--data-dir"])
+        .arg(&store)
+        .stderr(fs::File::create(&log).unwrap());
+    for (name, _) in serve.get_envs() {
+        cmd.env_remove(name);
+    }
+    let mut server = Server::launch(cmd);
+    let address = server.git["https://".len()..].to_owned();
+    let silent: Vec<_> = (0..140)
+        .map(|_| std::net::TcpStream::connect(&address).unwrap())
+        .collect();
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&log).unwrap().contains("; retrying") {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(silent);
+    let trust = fs::read(store.join("azforge-ca.pem")).unwrap();
+    trusting(&mut server, &trust, &[]);
+    let ready = format!("{}/readyz", server.git);
+    assert_eq!(server.http.get(ready).send().unwrap().status(), 200);
+    drop(server);
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("listener accept failed ("), "{text}");
+    // The silent clients never finished connecting, which isn't logged.
+    assert!(!text.contains("handshake"), "{text}");
+}
