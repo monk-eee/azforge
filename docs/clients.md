@@ -137,7 +137,8 @@ docker run --rm -p 127.0.0.1:10070:10070 \
 
 This discards pushes when the container exits. To keep them, add
 `-v azforge-data:/data -e AZFORGE_DATA_DIR=/data`. If you mount a folder
-instead of a named volume, UID 65534 must be able to write to it. Never use the input mount for data.
+instead of a named volume, UID 65534 must be able to write to it. Never use
+the input mount for data.
 For a fixed startup command without a mount, use the
 [FSTOP image example](../fstop/README.md#bring-your-own-repositories).
 
@@ -563,7 +564,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.0
+## Unsupported in 0.1.1
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery

@@ -12,7 +12,7 @@ RUN apt-get update \
     && test -x "$(git --exec-path)/git-http-backend" \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65534 -g 65534 /data
-ARG VERSION=0.1.0
+ARG VERSION=0.1.1
 ARG REVISION
 LABEL org.opencontainers.image.source="https://github.com/monk-eee/azforge" \
       org.opencontainers.image.version="${VERSION}" \
