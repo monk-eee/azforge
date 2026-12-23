@@ -11,6 +11,21 @@ imported from a folder and one from a bare repository. Every branch has one
 writer, which records each value before pushing it and marks it acknowledged
 afterwards. A read may return the newest acknowledged value or a later one,
 never an older one. Logs, samples and, after a failure, the stores stay in --out.
+
+What counts as a memory leak in the five-hour Windows run on 0.1.1, decided
+before the run. "At rest" means after the load has paused. Judge only the time
+after the history cache is full, and compare the heap's in-use bytes with
+private memory:
+
+- Leak: in-use bytes at rest rise by more than 1 MB in every hour, including
+  while only reads run.
+- Not a leak: in-use bytes stay flat while private memory moves or rises. The
+  heap is keeping memory that Azforge has freed.
+- Anything between those two, or no in-use figure: private memory's lowest
+  value in each hour must stop rising for the last two hours. Otherwise the
+  question stays open, and the report says so.
+
+Don't change these after seeing the results, and don't rerun to get a pass.
 """
 
 import argparse
