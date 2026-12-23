@@ -358,8 +358,9 @@ fn git(dir: &Path, token: &str, args: &[&str], success: bool) -> String {
         success,
     )
 }
-fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> String {
-    let result = Command::new("git")
+fn git_command(dir: &Path, authorization: &str) -> Command {
+    let mut command = Command::new("git");
+    command
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
@@ -383,10 +384,11 @@ fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> St
             "user.email=test@example.invalid",
             "-c",
             "core.autocrlf=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
+        ]);
+    command
+}
+fn git_auth(dir: &Path, authorization: &str, args: &[&str], success: bool) -> String {
+    let result = git_command(dir, authorization).args(args).output().unwrap();
     assert_eq!(
         result.status.success(),
         success,

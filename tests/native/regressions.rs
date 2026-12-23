@@ -119,8 +119,49 @@ fn fetch_while_branches_change() {
                 git(&bare, "", &["update-ref", "-d", &name], true);
             }
         });
-        for _ in 0..8 {
-            git(&client, &token, &["fetch", "--prune"], true);
+        let root = std::path::absolute(dir.path()).unwrap();
+        for i in 0..8 {
+            let trace = root.join(format!("fetch-{i}"));
+            let mut fetch = git_command(&client, &format!("Bearer {token}"));
+            fetch
+                .env("LC_ALL", "C")
+                .env("GIT_TRACE_PACKET", &trace)
+                .args(["fetch", "--prune"]);
+            let result = fetch.output().unwrap();
+            if !result.status.success() {
+                // #67: Unix Git can advertise a loose ref at zero if its file
+                // disappears mid-listing. Require evidence from this fetch.
+                let error = String::from_utf8(result.stderr).unwrap();
+                let zero = "0".repeat(40);
+                assert!(!cfg!(windows), "{error}");
+                // The server also closes the stream after Git rejects the ID.
+                let fatal = format!("fatal: remote error: upload-pack: not our ref {zero}");
+                let closed = "error: RPC failed; curl 18 transfer closed with outstanding read data remaining";
+                let lines: Vec<_> = error.lines().collect();
+                assert!(
+                    lines == [fatal.as_str()] || lines == [fatal.as_str(), closed],
+                    "{error}"
+                );
+                let packets = std::fs::read_to_string(trace).unwrap();
+                let marker = format!("< {zero} ");
+                let mut refs = packets
+                    .lines()
+                    .filter_map(|line| line.split_once(&marker))
+                    .peekable();
+                assert!(refs.peek().is_some(), "{error}");
+                for (_, rest) in refs {
+                    let name = rest.split_whitespace().next().unwrap();
+                    assert!((0..24).any(|n| name == format!("refs/heads/transient-{n}")));
+                    assert!(!bare.join(name).try_exists().unwrap());
+                }
+                eprintln!("retrying fetch after Git listed a deleted transient branch at zero");
+                let retry = fetch.output().unwrap();
+                assert!(
+                    retry.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&retry.stderr)
+                );
+            }
             assert_eq!(git(&client, "", &["rev-parse", "origin/main"], true), tip);
         }
     });
