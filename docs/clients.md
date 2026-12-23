@@ -47,22 +47,19 @@ the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
 
-On Windows, Azforge walks the requested branches and tags before asking
-Git to list them. It rechecks missing names afterwards, so concurrent
-creations and deletions are allowed. Azforge queues its own ref packing
-behind active listings and ahead of new ones. If it cannot start within
-three seconds, it skips packing until the next push. New bare imports pack refs
-on the staged copy before serving it. If external Git is removing loose
-refs, Azforge extends retries while the loose file count falls, with a
-15-second retry budget per walk.
+On Windows, Git can leave a branch or tag out of its list, or list it with an
+all-zero ID, while another Git process packs refs. Azforge checks each list
+before sending it, so a client can't delete its copy of a branch because of an
+incomplete answer. If a list is wrong, Azforge asks Git once more, then returns
+`503`. Try again. Branches that come and go during the check are fine, and so
+are empty repositories. The list isn't a snapshot of one moment.
 
-Azforge expects `HEAD` only when requested and its branch exists. Empty repositories and
-dangling symbolic refs are allowed, but a real ref at zero is not.
-If the listing is inconsistent it gives Git
-one more attempt (up to two seconds), then returns `503` rather than
-letting a client prune a branch based on an incomplete answer. Git v2
-`ls-refs` requests are limited to 1 MiB after decompression; fetch and
-push data still stream. This is not an atomic snapshot across concurrent pushes.
+Azforge packs refs after a push, and lets running lists finish first. If it
+can't start within three seconds, it leaves packing to the next push. If your
+own Git command is packing the data directory, a list can wait up to 15 seconds
+each time it reads the refs, as long as packing makes progress. A Git v2 request
+for the list can be at most 1 MiB, which is about 20,000 branch names. Fetches
+and pushes have no such limit.
 
 On Windows, Azforge starts in its own job so its Git processes exit even
 if you forcibly stop the server during a Git launch. A launcher can put
