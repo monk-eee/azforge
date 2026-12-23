@@ -1866,10 +1866,11 @@ fn a_push_above_the_chosen_size_is_refused_with_the_reason() {
     let app = Server::with_args(&store, None, None, &["--max-push-size", "1m"]);
     let token = app.token(json!({}));
     let url = format!("{}/octo/docs.git", app.git);
+    let slow = format!("http://{}/octo/docs.git", slow_upload(&app.git));
     git(dir.path(), &token, &["clone", &url, "client"], true);
     let client = dir.path().join("client");
     let mut seed = 1_u64;
-    let mut push = |branch: &str, size: usize, works: bool| {
+    let mut push = |url: &str, branch: &str, size: usize, works: bool| {
         let noise = (0..size / 8).flat_map(|_| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -1902,7 +1903,7 @@ fn a_push_above_the_chosen_size_is_refused_with_the_reason() {
                     STANDARD.encode(format!("x-access-token:{token}"))
                 ),
             ])
-            .args(["push", "origin", &to])
+            .args(["push", url, &to])
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&result.stderr).into_owned();
@@ -1919,11 +1920,44 @@ fn a_push_above_the_chosen_size_is_refused_with_the_reason() {
             git(&client, "", &["reset", "-q", "--hard", "HEAD~1"], true);
         }
     };
-    push("small", 200 << 10, true);
-    push("large", 3 << 20, false);
-    // Still being sent when Git refuses it.
-    push("huge", 64 << 20, false);
-    push("later", 200 << 10, true);
+    push(&url, "small", 200 << 10, true);
+    push(&url, "large", 3 << 20, false);
+    // These are still being sent when Git refuses them.
+    push(&url, "huge", 64 << 20, false);
+    push(&slow, "slow", 8 << 20, false);
+    push(&slow, "later", 200 << 10, true);
+}
+
+/// Passes connections on, but sends to the server only about 8 MiB a second.
+fn slow_upload(server: &str) -> std::net::SocketAddr {
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let server = server.strip_prefix("http://").unwrap().to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let mut server = TcpStream::connect(&server).unwrap();
+            let (mut back, mut answers) =
+                (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut answers, &mut back);
+                let _ = back.shutdown(Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let mut part = [0; 16 << 10];
+                while let Ok(n @ 1..) = client.read(&mut part) {
+                    if server.write_all(&part[..n]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = server.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    address
 }
 
 #[test]

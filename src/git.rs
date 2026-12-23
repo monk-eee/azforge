@@ -1129,6 +1129,10 @@ impl Repo {
                             let tail = input.prefix(&mut stdin).await?;
                             crate::auth::authorize(&app, &repo, &token, write).await?;
                             if writer {
+                                // Without the end of the pack, Git changes nothing.
+                                if tail.is_none() {
+                                    return Ok(None);
+                                }
                                 guard = Some(repo.push.read().await);
                                 input_publish.start();
                                 if app.stop.is_triggered() {
@@ -1142,7 +1146,9 @@ impl Repo {
                             () = app.stop.wait() => return Err(S::SERVICE_UNAVAILABLE),
                             tail = prepare => tail?,
                         };
-                        stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)
+                        // If Git has stopped reading, its own answer says why.
+                        let _ = stdin.write_all(&tail.unwrap_or_default()).await;
+                        Ok(())
                     },
                     async {
                         pump(&mut stdout, &tx, writer)

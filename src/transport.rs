@@ -392,7 +392,11 @@ impl Input {
         Ok(request)
     }
 
-    pub async fn prefix(self, stdin: &mut tokio::process::ChildStdin) -> Result<Vec<u8>, S> {
+    /// Returns the end of the body, or None if Git stopped reading before it.
+    pub async fn prefix(
+        self,
+        stdin: &mut tokio::process::ChildStdin,
+    ) -> Result<Option<Vec<u8>>, S> {
         let reader = StreamReader::new(self.body.into_data_stream().map_err(io::Error::other));
         let tail = if self.gzip {
             let mut decoded = GzipDecoder::new(reader);
@@ -418,7 +422,7 @@ async fn read(input: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> Result<us
 async fn forward_prefix(
     mut input: impl AsyncRead + Unpin,
     stdin: &mut tokio::process::ChildStdin,
-) -> Result<Vec<u8>, S> {
+) -> Result<Option<Vec<u8>>, S> {
     // Git can publish refs as soon as the pack checksum or delete-only flush
     // arrives. Withhold the final pipe buffer until HTTP framing and gzip
     // CRC are valid, so even a small receive-pack goes to Git in one write.
@@ -431,17 +435,21 @@ async fn forward_prefix(
         if n == 0 {
             current.truncate(filled);
             if held.is_empty() {
-                return Ok(current);
+                return Ok(Some(current));
             }
             held.extend_from_slice(&current);
-            return Ok(held);
+            return Ok(Some(held));
         }
         filled += n;
         if filled == PIPE {
             if held.is_empty() {
                 held.resize(PIPE, 0);
-            } else {
-                stdin.write_all(&held).await.map_err(|_| S::BAD_REQUEST)?;
+            } else if stdin.write_all(&held).await.is_err() {
+                // Git has refused, for example because the pack is too large.
+                // Many clients read the reason only once everything is sent,
+                // and closing the connection before that would lose it.
+                while read(&mut input, &mut current).await? > 0 {}
+                return Ok(None);
             }
             // Keep the checksum back without shifting 32 KiB for each
             // fragmented HTTP read. Only full buffers cross the pipe.
