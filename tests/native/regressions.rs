@@ -230,6 +230,27 @@ fn stalled(base: &str, request: &str) -> TcpStream {
 }
 
 #[test]
+fn a_second_server_on_the_same_directory_stops_quickly() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    let first = Server::start(&store, None);
+    let started = std::time::Instant::now();
+    let second = Server::command()
+        .args(["--port", "0", "--admin-port", "0", "--data-dir"])
+        .arg(&store)
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(!second.status.success() && second.stdout.is_empty());
+    let log = String::from_utf8(second.stderr).unwrap();
+    assert!(
+        log.contains("another Azforge is using it") && !log.contains("waiting up to"),
+        "{log}"
+    );
+    assert_eq!(first.admin("/health")["status"], "ok");
+}
+
+#[test]
 #[cfg(unix)]
 fn restart_waits_for_a_writer_that_outlived_a_kill() {
     use std::os::unix::fs::PermissionsExt;

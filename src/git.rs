@@ -29,7 +29,7 @@ pub struct Repo {
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     pub(crate) ref_files: Arc<RwLock<()>>,
     pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
-    store_lock: Arc<std::fs::File>,
+    store_lock: Arc<StoreLock>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
     uploads: Arc<RwLock<()>>,
@@ -69,45 +69,54 @@ data 10
 done
 ";
 
+// Git writers inherit `writers`, so they keep it after the server is killed.
+// They never get `_server`: if that one is held, an Azforge is running.
+struct StoreLock {
+    writers: std::fs::File,
+    _server: std::fs::File,
+}
+
 // A kill leaves Git finishing its current push or maintenance, usually for a
 // few seconds.
 const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+// Long enough for a server that is already exiting to let go.
+const SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn wait_for_store(file: &std::fs::File, root: &Path, limit: std::time::Duration) -> io::Result<()> {
-    use std::{fs::TryLockError, time::Instant};
-    const HOLDER: &str = "another Azforge, or Git finishing its work after one was killed";
-    let deadline = Instant::now() + limit;
-    let mut told = false;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(e)) => return Err(e),
-            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                return Err(io::Error::other(format!(
-                    "still in use by {HOLDER}, after waiting {} seconds. If another Azforge is running, stop it or choose a different directory. Otherwise try again shortly",
-                    limit.as_secs()
-                )));
-            }
-            Err(TryLockError::WouldBlock) => {}
-        }
-        if !told {
-            eprintln!(
-                "data directory {} is in use by {HOLDER}; waiting up to {} seconds",
-                root.display(),
-                limit.as_secs()
-            );
-            told = true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
-fn lock_store(root: &Path) -> io::Result<std::fs::File> {
-    use std::fs;
-    if !fs::symlink_metadata(root)?.is_dir() {
+fn lock_store(root: &Path, limit: std::time::Duration) -> io::Result<StoreLock> {
+    const HOLDER: &str =
+        "Git finishing its work after Azforge was killed, or by a running Azforge 0.1.0";
+    if !std::fs::symlink_metadata(root)?.is_dir() {
         return Err(io::Error::other("expected a dedicated data directory"));
     }
-    let path = root.join(".azforge-lock");
+    let server = lock_file(root, ".azforge-server-lock")?;
+    if !lock_within(&server, SERVER_WAIT, || ())? {
+        return Err(io::Error::other(
+            "another Azforge is using it. Stop that one or choose a different directory",
+        ));
+    }
+    let writers = lock_file(root, ".azforge-lock")?;
+    let seconds = limit.as_secs();
+    let waiting = || {
+        eprintln!(
+            "data directory {} is in use by {HOLDER}; waiting up to {seconds} seconds",
+            root.display()
+        );
+    };
+    if !lock_within(&writers, limit, waiting)? {
+        return Err(io::Error::other(format!(
+            "still in use by {HOLDER}, after waiting {seconds} seconds. Stop that Azforge, or try again shortly"
+        )));
+    }
+    crate::import::recover(root)?;
+    Ok(StoreLock {
+        writers,
+        _server: server,
+    })
+}
+
+fn lock_file(root: &Path, name: &str) -> io::Result<std::fs::File> {
+    use std::fs;
+    let path = root.join(name);
     if let Err(e) = fs::File::create_new(&path)
         && e.kind() != io::ErrorKind::AlreadyExists
     {
@@ -116,10 +125,29 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     if !fs::symlink_metadata(&path)?.is_file() {
         return Err(io::Error::other("invalid data lock"));
     }
-    let file = fs::File::open(path)?;
-    wait_for_store(&file, root, STORE_WAIT)?;
-    crate::import::recover(root)?;
-    Ok(file)
+    fs::File::open(path)
+}
+
+fn lock_within(
+    file: &std::fs::File,
+    limit: std::time::Duration,
+    waiting: impl FnOnce(),
+) -> io::Result<bool> {
+    use std::{fs::TryLockError, time::Instant};
+    let deadline = Instant::now() + limit;
+    let mut waiting = Some(waiting);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Ok(false),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if let Some(waiting) = waiting.take() {
+            waiting();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 // Share the cores between imports that run together. One thread each is as
@@ -150,7 +178,7 @@ pub async fn seed(
         .collect::<Vec<_>>();
     let (store_lock, imports) = exec::spawn_blocking(move || {
         // Locking also clears away imports that never finished.
-        let lock = lock_store(&path)?;
+        let lock = lock_store(&path, STORE_WAIT)?;
         Ok::<_, io::Error>((lock, not_imported(&path, &bare)))
     })
     .await
@@ -183,7 +211,7 @@ pub async fn seed(
 async fn open(
     root: &Path,
     mut definition: crate::catalog::Definition,
-    store_lock: Arc<std::fs::File>,
+    store_lock: Arc<StoreLock>,
     threads: usize,
 ) -> io::Result<Repo> {
     let id = &definition.id;
@@ -220,7 +248,7 @@ async fn open(
                     "--quiet",
                     "--done",
                 ],
-                Some(&store_lock),
+                Some(&store_lock.writers),
                 false,
             )
             .await?;
@@ -237,7 +265,7 @@ async fn open(
             }
         }
         if let Some(crate::import::Source::Bare(path)) = &definition.source {
-            let branch = crate::bare::import(path, staging.path(), &store_lock, threads)
+            let branch = crate::bare::import(path, staging.path(), &store_lock.writers, threads)
                 .await
                 .map_err(crate::import::at(path))?;
             fs::write(
@@ -757,7 +785,7 @@ impl Repo {
 
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
         let (mut child, stdin, mut stdout) =
-            spawn(&self.dir, args, Some(&self.store_lock), false).await?;
+            spawn(&self.dir, args, Some(&self.store_lock.writers), false).await?;
         drop(stdin);
         let status = tokio::select! {
             () = self.background_stop.wait() => {
@@ -951,7 +979,7 @@ impl Repo {
             let (mut child, stdin, stdout) = spawn(
                 &repo.dir,
                 &args,
-                writer.then_some(repo.store_lock.as_ref()),
+                writer.then_some(&repo.store_lock.writers),
                 v2,
             )
             .await
@@ -1053,20 +1081,18 @@ mod tests {
     #[test]
     fn a_store_that_stays_locked_says_what_may_hold_it() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("lock");
-        let held = std::fs::File::create(&path)?;
+        let held = std::fs::File::create(dir.path().join(".azforge-lock"))?;
         held.try_lock()?;
-        let file = std::fs::File::open(&path)?;
-        let error = wait_for_store(&file, dir.path(), Duration::ZERO)
+        let error = lock_store(dir.path(), Duration::ZERO)
             .err()
             .ok_or_else(|| io::Error::other("took a held lock"))?;
         assert!(
             error
                 .to_string()
-                .contains("still in use by another Azforge, or Git")
+                .contains("still in use by Git finishing its work")
         );
         drop(held);
-        wait_for_store(&file, dir.path(), Duration::ZERO)
+        lock_store(dir.path(), Duration::ZERO).map(drop)
     }
 
     #[tokio::test(start_paused = true)]
