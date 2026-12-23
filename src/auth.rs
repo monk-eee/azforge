@@ -674,6 +674,7 @@ mod tests {
             token_file: None,
             clock: clock.clone(),
             ttl: 1,
+            max_push_size: None,
             hosts: Default::default(),
             git: "http://127.0.0.1".into(),
             github_public_url: "http://127.0.0.1".into(),

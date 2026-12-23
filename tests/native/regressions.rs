@@ -1858,3 +1858,83 @@ fn public_origin_only_changes_provider_urls() {
         );
     }
 }
+
+#[test]
+fn a_push_above_the_chosen_size_is_refused_with_the_reason() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    let app = Server::with_args(&store, None, None, &["--max-push-size", "1m"]);
+    let token = app.token(json!({}));
+    let url = format!("{}/octo/docs.git", app.git);
+    git(dir.path(), &token, &["clone", &url, "client"], true);
+    let client = dir.path().join("client");
+    let mut seed = 1_u64;
+    let mut push = |branch: &str, size: usize, works: bool| {
+        let noise = (0..size / 8).flat_map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()
+        });
+        std::fs::write(client.join("noise"), noise.collect::<Vec<_>>()).unwrap();
+        git(&client, "", &["add", "noise"], true);
+        let commit = [
+            "-c",
+            "user.name=Val",
+            "-c",
+            "user.email=val@example.invalid",
+            "commit",
+            "-qm",
+            branch,
+        ];
+        git(&client, "", &commit, true);
+        let to = format!("HEAD:refs/heads/{branch}");
+        let result = Command::new("git")
+            .current_dir(&client)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "-c",
+                &format!(
+                    "http.extraHeader=Authorization: Basic {}",
+                    STANDARD.encode(format!("x-access-token:{token}"))
+                ),
+            ])
+            .args(["push", "origin", &to])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert_eq!(result.status.success(), works, "{said}");
+        assert_eq!(said.contains("maximum allowed size"), !works, "{said}");
+        let there = git(
+            &store.join("gh-docs"),
+            "",
+            &["branch", "--list", branch],
+            true,
+        );
+        assert_eq!(!there.is_empty(), works);
+        if !works {
+            git(&client, "", &["reset", "-q", "--hard", "HEAD~1"], true);
+        }
+    };
+    push("small", 200 << 10, true);
+    push("large", 3 << 20, false);
+    // Still being sent when Git refuses it.
+    push("huge", 64 << 20, false);
+    push("later", 200 << 10, true);
+}
+
+#[test]
+fn a_push_size_that_makes_no_sense_stops_the_start() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    for size in ["0", "-1", "2t", "m", "9999999999g"] {
+        let result = Server::command()
+            .args([&format!("--max-push-size={size}"), "--data-dir"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{size}");
+    }
+}

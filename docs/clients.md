@@ -207,6 +207,16 @@ request for a large negotiation. Git transfers stream in both directions.
 A client that stops sending or receiving data for five minutes can time
 out. Set a filesystem quota if you need to limit disk use.
 
+A push can be as large as you like. To refuse large ones, start with
+`--max-push-size 2g` or set `AZFORGE_MAX_PUSH_SIZE=2g`. It counts what the client
+sends in one push, so the repository itself can grow larger. Git shows the client
+why it refused.
+
+**On a server that several people share, give the container a memory limit**, for
+example `docker run --memory 4g`. Azforge and Git then can't take the memory that
+other programs on the machine need. Git needs most of it for tidying up and for
+cloning large repositories, so try your largest one before you choose a limit.
+
 On GitHub lists, follow the `Link` header with `rel="next"` or `rel="last"`. Branches
 and commits default to 30 entries. Use `per_page` (up to 100) and `page`
 to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
