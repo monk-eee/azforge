@@ -34,6 +34,7 @@ Your data and configuration files work as they are.
 - Recursive GitHub tree listings now come back in GitHub's order: a folder's
   contents follow the folder itself. The entries are the same, but if a listing
   has several pages, each page can hold different ones than on 0.1.0.
+- If you run the container with `--network host` and your own `serve` arguments, it now listens on every address. Add `-e AZFORGE_BIND=127.0.0.1` to keep it on this computer.
 
 The FSTOP pack hasn't been tested with 0.1.1 yet.
 
