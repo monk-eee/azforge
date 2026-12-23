@@ -598,7 +598,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.1
+## Unsupported in 0.1.3
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery

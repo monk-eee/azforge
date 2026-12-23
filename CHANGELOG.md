@@ -1,29 +1,63 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
-- On Windows, a clone or fetch no longer fails, or misses a branch or tag, while
-  Git is packing refs. If the list still isn't complete after a few retries, the
-  client gets `503` and can try again.
+<!-- RELEASE BLOCKER: replace DATE and remove this line. -->
+Released on DATE.
+
+Clones and fetches on Windows no longer fail, or miss a branch, while Git is
+packing refs. Large requests need far less memory, and GitHub tokens stay quick
+when there are thousands of them.
+
+### What may break
+
+Most setups need no change. Check these if they apply to you:
+
+- **Pages with huge commit messages.** If the commits on one page have more than
+  64 MiB of text, you now get `422`. Ask for fewer at a time. 1,000 commits of the
+  Linux kernel have under 2 MiB.
+- **Azure batches of more than 1,000 commits.** `count` now comes after `value`.
+  If Git fails halfway, the connection closes early and the JSON is incomplete.
+- **Many slow HTTPS clients.** At most 128 can be connecting at once. When that
+  many are waiting, the oldest makes room for a new one.
+- **Clones on Windows can get `503`** if the list of branches still isn't
+  complete after a few retries. Run the command again. Before, the clone could
+  fail or miss a branch without saying so.
+- **Going back to an older version.** Stop Azforge normally first. If it was
+  killed, an older version may refuse to start. Then start 0.1.3 once more, stop
+  it normally and try again.
+
+### Upgrading from 0.1.1 or 0.1.2
+
+Stop Azforge, replace the binary or image and start it with the same options.
+Your repositories, tokens, certificate and configuration files work as they are.
+If you still use 0.1.0, read the notes for 0.1.1 as well.
+
+The FSTOP pack hasn't been tested with 0.1.3 yet.
+
+### Less memory
+
+- Azure batches of more than 1,000 commits are sent as Git finds them. 50,000
+  commits of the Linux kernel took 2 GB before and take 16 MB now, in half the
+  time.
+- A page of 1,000 commits needs about half as much memory as before.
+
+### Faster
+
 - Issuing or revoking a GitHub installation token no longer slows down when
-  thousands are live. To go back to an older version afterwards, stop Azforge
-  normally first. If it was killed, an older version may refuse to start; start
-  this version once more and stop it normally.
+  thousands are live.
+- Listing every file of a GitHub repository is much faster when many of its
+  folders are identical and not packed yet.
+
+### HTTPS
+
 - A generated certificate is no longer limited to 64 `--tls-host` names. It can
   now be up to 32 KiB, which is about 800 names of 35 characters.
+- Clients that connect and send nothing can't use up all of the server's
+  connections any more.
 - If `--tls-replace` stops halfway, Azforge no longer says that nothing has
   changed when it has already replaced the trust file. Trying again with a
   mistake in the options no longer brings the old certificate back.
-- Azure commit batches of more than 1,000 commits are sent as Git finds them,
-  so they use little memory and arrive sooner. Smaller requests can hold up to
-  64 MiB of commit text, far more than 1,000 ordinary commits need. Above that,
-  the error suggests asking for fewer. A page of 1,000 commits needs about half
-  as much memory as before.
-- With HTTPS, at most 128 clients can be connecting at once. When that many are
-  waiting, the oldest makes room for a new one, so clients that connect and send
-  nothing can't use up all of the server's connections.
-- Listing every file of a GitHub repository is much faster when many of its
-  folders are identical and not packed yet.
 
 ## 0.1.2
 
