@@ -319,6 +319,8 @@ impl Input {
     // byte stream, including gzip framing, and never enter the replay path.
     #[cfg(windows)]
     pub async fn take_listing(&mut self) -> Result<Option<Vec<u8>>, S> {
+        // The request stays in memory for a second attempt. This has room for
+        // about 20,000 branch names. Git stops filtering at 65,536.
         const LIMIT: usize = 1024 * 1024;
         async fn listing(mut input: impl AsyncRead + Unpin) -> Result<Option<Vec<u8>>, S> {
             let mut bytes = Vec::new();

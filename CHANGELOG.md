@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Windows Git clients no longer receive a zero or incomplete branch or tag
-  listing if a loose ref is temporarily unreadable during packing.
+- On Windows, a clone or fetch no longer fails, or misses a branch or tag, while
+  Git is packing refs. If the list still isn't complete after a few retries, the
+  client gets `503` and can try again.
 
 ## 0.1.1
 

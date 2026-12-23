@@ -201,54 +201,54 @@ impl PackedRefs {
     }
 }
 
-// Git can prune a file or its entire directory between discovery and open.
+// Git removes a branch's folder too once it is empty, and until that is done
+// Windows may refuse to open it. Skip what can't be read: at worst the count
+// stops falling, and the walk gives up as it would without counting.
 #[cfg(windows)]
-fn loose_count(mut dirs: Vec<PathBuf>) -> Option<usize> {
+fn loose_count(mut dirs: Vec<PathBuf>) -> usize {
     let mut remaining = 0;
     while let Some(dir) = dirs.pop() {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
         };
-        for entry in entries {
-            let (path, meta) = match entry.and_then(|e| Ok((e.path(), e.metadata()?))) {
-                Ok(pair) => pair,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            if !crate::import::plain(&meta) {
-                return None;
-            }
-            if meta.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_none_or(|ext| ext != "lock") {
-                remaining += 1;
+        for entry in entries.map_while(Result::ok) {
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(meta) if !crate::import::plain(&meta) => {}
+                Ok(meta) if meta.is_dir() => dirs.push(path),
+                Ok(_) if path.extension().is_none_or(|ext| ext != "lock") => remaining += 1,
+                _ => {}
             }
         }
     }
-    Some(remaining)
+    remaining
 }
 
-// An external pack-refs prunes loose files one at a time. Only extend the
-// backoff if fewer files remain; never use this count to validate a listing.
+// How long one walk may wait for Git outside Azforge to finish packing. While
+// clients fetched, packing 10,000 loose refs took up to 8 seconds on a hosted
+// Windows disk, so this leaves about twice that for a slower one. Without an
+// end, branches that come and go could keep a reader waiting for ever.
+#[cfg(windows)]
+const PACKING_WAIT: Duration = Duration::from_secs(15);
+
+// Git removes the packed loose files one at a time. After the fixed pauses,
+// wait on only while fewer are left; never use the count to check a listing.
 #[cfg(windows)]
 fn walk_pauses(db: &Repository) -> impl Iterator<Item = u64> {
+    const PAUSE: u64 = 800;
     let start = Instant::now();
     let mut previous = usize::MAX;
     [1, 10, 50, 100, 200, 400]
         .into_iter()
         .chain(std::iter::from_fn(move || {
-            let remaining = loose_count(vec![db.git_dir().join("refs")])?;
-            // Leave room for slow disks (~4x a 10k pack on hosted NTFS),
-            // without letting unrelated branch churn renew the wait forever.
+            let remaining = loose_count(vec![db.git_dir().join("refs")]);
             if remaining >= previous
-                || start.elapsed() + Duration::from_millis(800) > Duration::from_secs(15)
+                || start.elapsed() + Duration::from_millis(PAUSE) > PACKING_WAIT
             {
                 return None;
             }
             previous = remaining;
-            Some(800)
+            Some(PAUSE)
         }))
 }
 
@@ -351,6 +351,7 @@ fn packed_ref(db: &Repository, packed: &PackedRefs, exact: &str) -> gix::Result<
 #[test]
 #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
 fn a_large_walk_extends_its_backoff_only_while_files_disappear() {
+    use std::os::windows::fs::OpenOptionsExt;
     let temp = tempfile::tempdir_in(".").unwrap();
     let db = gix::init_bare(temp.path()).unwrap();
     let path = temp.path().join("refs/heads/topic");
@@ -359,10 +360,20 @@ fn a_large_walk_extends_its_backoff_only_while_files_disappear() {
     std::fs::create_dir_all(&team).unwrap();
     std::fs::write(team.join("first"), "1".repeat(40)).unwrap();
     std::fs::write(path.join("second"), "2".repeat(40)).unwrap();
+    // Windows refuses to open this one, as it may while Git removes a folder.
+    let closed = temp.path().join("refs/heads/closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    let _held = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS opens a folder.
+        .open(&closed)
+        .unwrap();
+    assert!(std::fs::read_dir(&closed).is_err());
     let mut retries = walk_pauses(&db);
     assert!(retries.nth(6).is_some());
     std::fs::remove_dir_all(&team).unwrap();
-    assert_eq!(loose_count(vec![path, team]), Some(1));
+    assert_eq!(loose_count(vec![path, team]), 1);
     assert!(retries.next().is_some());
     assert!(retries.next().is_none());
 }

@@ -798,8 +798,9 @@ async fn response_body(
     Ok(Body::from_stream(stream))
 }
 
-// A queued writer blocks later readers. If a listing stalls, let the next
-// push try maintenance instead of holding every new listing behind it.
+// A queued writer blocks later readers. Listings normally take well under a
+// second, so after three one has stalled: let new ones in and leave packing to
+// the next push.
 #[cfg(windows)]
 async fn packing_turn(lock: &RwLock<()>) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
     tokio::time::timeout(std::time::Duration::from_secs(3), lock.write())
