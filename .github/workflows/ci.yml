@@ -35,34 +35,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ad0c148e47cba8df9045ac4105b474cc732cabff
+          ref: e0bc60789b161370e49e3da5f4695910d3605e51
           path: baseline
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: d2291dad90fd572adc4a158b11c6b26bd11b4559
+          path: unlocked
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           ref: fix/git-ref-advertisement
           path: candidate
-      - name: Compare ordinary and many-ref Git transfers
+      - name: Compare concurrent ref packing and Git fetch
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR="$pwd\target"
-          foreach ($side in 'baseline','candidate') {
+          foreach ($side in 'baseline','unlocked','candidate') {
             git -C $side rev-parse HEAD
-            cargo clean --release -p azforge --manifest-path "$side\Cargo.toml"
+            cargo clean -p azforge --manifest-path "$side\Cargo.toml"
             if ($LASTEXITCODE -ne 0) {exit 1}
-            cargo build --locked --release --manifest-path "$side\Cargo.toml"
+            cargo build --locked --manifest-path "$side\Cargo.toml"
             if ($LASTEXITCODE -ne 0) {exit 1}
-            Copy-Item target\release\azforge.exe "$side.exe"
+            Copy-Item target\debug\azforge.exe "$side.exe"
           }
-          Get-FileHash baseline.exe,candidate.exe
-          if ((Get-FileHash baseline.exe).Hash -eq (Get-FileHash candidate.exe).Hash) {throw "Identical builds"}
-          foreach ($case in 'ordinary','3000-packed','3000-loose','10000-packed','10000-loose') {
-            $env:REFCASE = $case
-            Write-Host "MEASURE $case"
-            python scripts\bench\bench.py run --server candidate.exe --old baseline.exe --work $case --datasets small --scenarios clone fetch --reps 5 --minutes 5
-            if ($LASTEXITCODE -ne 0) {exit 1}
-            python scripts\bench\bench.py report --work $case
-          }
+          Get-FileHash baseline.exe,unlocked.exe,candidate.exe
+          python -u scripts\bench\packing.py
       - name: Hold an ordinary reader through Git packing a loose ref
         if: false
         shell: pwsh
