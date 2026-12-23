@@ -430,7 +430,11 @@ fn a_new_certificate_keeps_repositories_and_tokens_and_survives_a_crash() {
         trusting(&mut server, &old_trust, &[]);
         let token = server.token(json!({}));
         let ca = format!("http.sslCAInfo={}", trust.display());
-        let tls = ["-c", ca.as_str()];
+        let mut tls = vec!["-c", ca.as_str()];
+        if cfg!(windows) {
+            // Schannel refuses the local CA because it can't check revocation.
+            tls.extend(["-c", "http.sslBackend=openssl"]);
+        }
         let url = format!("{}/octo/docs.git", server.git);
         git(
             root,
