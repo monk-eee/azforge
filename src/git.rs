@@ -287,16 +287,21 @@ async fn publish(staged: &Path, dir: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn publish_blocking(staged: &Path, dir: &Path) -> io::Result<()> {
+    retry_while_held(|| std::fs::rename(staged, dir))
+}
+
+/// On Windows, a virus scanner or indexer can hold a file open for a moment.
+pub(crate) fn retry_while_held<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     #[cfg(windows)]
     for millis in [20, 40, 80, 160, 320, 400] {
-        match std::fs::rename(staged, dir) {
+        match attempt() {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                 std::thread::sleep(std::time::Duration::from_millis(millis));
             }
             result => return result,
         }
     }
-    std::fs::rename(staged, dir)
+    attempt()
 }
 
 #[cfg(all(windows, test))]

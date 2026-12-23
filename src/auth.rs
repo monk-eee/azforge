@@ -137,20 +137,20 @@ pub async fn load(
 
 fn read(current: &std::path::Path, snapshot: &std::path::Path) -> std::io::Result<Grants> {
     let open = |path: &std::path::Path| {
-        std::fs::read(path).map_err(|e| {
+        crate::git::retry_while_held(|| std::fs::read(path)).map_err(|e| {
             std::io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display()))
         })
     };
-    let damaged = |path: &std::path::Path, line: usize, column: usize| {
+    let damaged = |path: &std::path::Path, line: usize, column: usize, why: &str| {
         std::io::Error::other(format!(
-            "cannot read installation grants from {} at line {line}, column {column}. \
+            "cannot read installation grants from {} at line {line}, column {column}{why}. \
              Restore the grant files from a backup, or move both .azforge-grants \
              and .azforge-grants.next aside and issue new tokens. Repository data is separate.",
             path.display()
         ))
     };
     let whole = |path: &std::path::Path, data: &[u8]| {
-        serde_json::from_slice::<Grants>(data).map_err(|e| damaged(path, e.line(), e.column()))
+        serde_json::from_slice::<Grants>(data).map_err(|e| damaged(path, e.line(), e.column(), ""))
     };
     let data = open(current)?;
     let Some(journal) = data.strip_prefix(JOURNAL) else {
@@ -163,19 +163,16 @@ fn read(current: &std::path::Path, snapshot: &std::path::Path) -> std::io::Resul
     };
     // A crash can cut off the last write or leave zeros in its place. Nobody
     // was told that those changes were saved.
-    let end = journal
+    let zeros = journal
         .iter()
         .position(|b| *b == 0)
         .unwrap_or(journal.len());
-    let end = journal[..end]
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .unwrap_or(0);
-    for (index, line) in journal[..end].split(|b| *b == b'\n').enumerate() {
-        if end == 0 {
-            break;
-        }
-        match serde_json::from_slice(line).map_err(|e| damaged(current, index + 2, e.column()))? {
+    let (sound, tail) = journal.split_at(zeros);
+    let end = sound.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+    let mut line = 1;
+    for text in sound[..end].split_inclusive(|b| *b == b'\n') {
+        line += 1;
+        match serde_json::from_slice(text).map_err(|e| damaged(current, line, e.column(), ""))? {
             Change::Issue(key, grant) => {
                 grants.insert(key, grant);
             }
@@ -183,6 +180,16 @@ fn read(current: &std::path::Path, snapshot: &std::path::Path) -> std::io::Resul
                 grants.remove(&key);
             }
         }
+    }
+    // Later changes mean that whatever the zeros replaced had been saved. It
+    // may have revoked a token, so don't carry on without it.
+    let later = tail
+        .split_inclusive(|b| *b == b'\n')
+        .filter_map(|text| text.rsplit(|b| *b == 0).next())
+        .any(|text| text.ends_with(b"\n") && serde_json::from_slice::<Change>(text).is_ok());
+    if later {
+        let why = ": saved changes are missing here, but later ones follow";
+        return Err(damaged(current, line + 1, sound.len() - end + 1, why));
     }
     Ok(grants)
 }
@@ -194,6 +201,20 @@ fn staged(path: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
             path.parent()
                 .ok_or_else(|| std::io::Error::other("invalid grant store path"))?,
         )
+}
+
+fn publish(
+    tmp: tempfile::NamedTempFile,
+    persist: impl Fn(tempfile::TempPath) -> Result<(), tempfile::PathPersistError>,
+) -> std::io::Result<()> {
+    let mut tmp = Some(tmp.into_temp_path());
+    crate::git::retry_while_held(|| match tmp.take().map(&persist) {
+        Some(Err(e)) => {
+            tmp = Some(e.path);
+            Err(e.error)
+        }
+        _ => Ok(()),
+    })
 }
 
 fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::Result<()> {
@@ -208,10 +229,10 @@ fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::R
         let mut tmp = staged(path)?;
         tmp.write_all(&data)?;
         tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(pending)?;
-        return Ok(());
+        return publish(tmp, |tmp| tmp.persist_noclobber(&pending));
     }
-    let mut file = std::fs::File::options().append(true).open(pending)?;
+    let open = || std::fs::File::options().append(true).open(&pending);
+    let mut file = crate::git::retry_while_held(open)?;
     file.write_all(&data)?;
     file.sync_data()
 }
@@ -229,7 +250,7 @@ fn save(path: &std::path::Path, grants: &Grants) -> std::io::Result<bool> {
     // Commit to one known location first. If a reader prevents replacement,
     // restart always uses this newer snapshot, never the stale one.
     let pending = path.with_extension("next");
-    tmp.persist(&pending)?;
+    publish(tmp, |tmp| tmp.persist(&pending))?;
     if let Err(e) = crate::git::publish_blocking(&pending, path) {
         crate::log::line(format!(
             "installation grants committed to pending snapshot: {e}"
@@ -748,6 +769,15 @@ mod tests {
             std::fs::write(&pending, [&journal, torn].concat()).unwrap();
             assert_eq!(restart().await.unwrap().len(), 7);
         }
+        // Zeros with saved changes after them are real damage.
+        let header = JOURNAL.len();
+        let later = &journal[header..];
+        for hole in [&b"\0\0\0"[..], b"{\"rev\0\0\n", b"\0\0..\"]}\n"] {
+            std::fs::write(&pending, [JOURNAL, hole, later].concat()).unwrap();
+            let error = restart().await.err().unwrap().to_string();
+            assert!(error.contains("grants.next at line 2"), "{error}");
+            assert!(error.contains("later ones follow"), "{error}");
+        }
         std::fs::write(&pending, [&journal, &b"{\"revoke\":4}\n"[..]].concat()).unwrap();
         let line = journal.iter().filter(|b| **b == b'\n').count() + 1;
         let error = restart().await.err().unwrap().to_string();
@@ -779,6 +809,60 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(found.len(), 3);
         assert!(kept.iter().all(|key| found.contains_key(key)));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+    async fn journal_waits_for_a_brief_handle_but_not_a_permanent_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir_in(".").unwrap();
+        let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
+        let mut app = fixture(&root, clock).await;
+        let path = root.path().join(".azforge-grants");
+        let pending = path.with_extension("next");
+        let state = Arc::get_mut(&mut app).unwrap();
+        (state.token_file, state.ttl) = (Some(path), 60);
+        let mut tokens = Vec::new();
+        for _ in 0..6 {
+            tokens.push(grant(&app).await);
+        }
+        close(&app).await;
+        revoke(&app, &tokens[0]).await.unwrap();
+        // Others may read, but not write, replace or delete.
+        let hold = || {
+            std::fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(&pending)
+                .unwrap()
+        };
+        let journal = std::fs::metadata(&pending).unwrap().len();
+        let held = hold();
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(held);
+        };
+        let (saved, ()) = tokio::join!(revoke(&app, &tokens[1]), release);
+        saved.unwrap();
+        assert!(std::fs::metadata(&pending).unwrap().len() > journal);
+        // A full save has to replace the held file as well.
+        app.tokens.write().await.dirty = true;
+        let held = hold();
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(held);
+        };
+        let (saved, ()) = tokio::join!(revoke(&app, &tokens[2]), release);
+        saved.unwrap();
+        assert!(!pending.exists());
+        grant(&app).await;
+        let held = hold();
+        assert!(revoke(&app, &tokens[3]).await.is_err());
+        assert!(installation(&app, &tokens[3], None).await.is_err());
+        drop(held);
+        revoke(&app, &tokens[4]).await.unwrap();
+        assert!(!pending.exists());
     }
 
     #[tokio::test]
