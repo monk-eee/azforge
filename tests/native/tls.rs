@@ -593,7 +593,7 @@ fn an_expired_certificate_is_replaced_only_on_request_and_never_over_a_key() {
 }
 
 #[test]
-fn a_wildcard_works_with_either_certificate_and_names_are_limited_to_64() {
+fn a_wildcard_works_with_either_certificate_and_names_are_limited_by_size() {
     for (mode, trust) in [
         (Some("--tls-self-signed"), "azforge-leaf.pem"),
         (None, "azforge-ca.pem"),
