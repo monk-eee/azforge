@@ -5,6 +5,79 @@ use std::{
 };
 
 #[test]
+fn clone_and_fetch_with_unborn_head() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let url = format!("{}/octo/docs.git", app.git);
+    let tip = git(&bare, "", &["rev-parse", "HEAD"], true);
+    for name in git(&bare, "", &["for-each-ref", "--format=%(refname)"], true).lines() {
+        git(&bare, "", &["update-ref", "-d", name], true);
+    }
+    for state in ["empty", "other"] {
+        if state == "other" {
+            git(&bare, "", &["update-ref", "refs/heads/other", &tip], true);
+            git(
+                &bare,
+                "",
+                &["symbolic-ref", "refs/heads/dangling", "refs/heads/missing"],
+                true,
+            );
+        }
+        for version in ["protocol.version=0", "protocol.version=2"] {
+            let name = format!("{state}-{version}");
+            git(
+                dir.path(),
+                &token,
+                &["-c", version, "clone", &url, &name],
+                true,
+            );
+            let client = dir.path().join(name);
+            git(&client, &token, &["-c", version, "fetch", "--prune"], true);
+            let refs = git(
+                &client,
+                "",
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+                true,
+            );
+            if state == "other" {
+                assert_eq!(refs, format!("refs/remotes/origin/other {tip}"));
+            } else {
+                assert!(refs.is_empty());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn fetch_while_branches_change() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let url = format!("{}/octo/docs.git", app.git);
+    let client = dir.path().join("client");
+    git(dir.path(), &token, &["clone", &url, "client"], true);
+    let tip = git(&bare, "", &["rev-parse", "HEAD"], true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..24 {
+                let name = format!("refs/heads/transient-{i}");
+                git(&bare, "", &["update-ref", &name, &tip], true);
+                git(&bare, "", &["update-ref", "-d", &name], true);
+            }
+        });
+        for _ in 0..8 {
+            git(&client, &token, &["fetch", "--prune"], true);
+            assert_eq!(git(&client, "", &["rev-parse", "origin/main"], true), tip);
+        }
+    });
+}
+
+#[cfg(windows)]
+#[test]
 fn token_scheme_only_authorizes_installation_grants() {
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), None);

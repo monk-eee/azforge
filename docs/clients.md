@@ -43,9 +43,12 @@ the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
 
-On Windows, Azforge checks read-only Git ref listings against a separate
-walk of the requested branch and tag names. It checks for a requested
-`HEAD` and rejects zero IDs. If the listing is inconsistent it gives Git
+On Windows, Azforge walks the requested branches and tags before asking
+Git to list them. It rechecks missing names afterwards, so concurrent
+creations and deletions are allowed without waiting for packing. It expects
+`HEAD` only when requested and its branch exists. Empty repositories and
+dangling symbolic refs are allowed, but a real ref at zero is not.
+If the listing is inconsistent it gives Git
 one more attempt (up to two seconds), then returns `503` rather than
 letting a client prune a branch based on an incomplete answer. Git v2
 `ls-refs` requests are limited to 1 MiB after decompression; fetch and

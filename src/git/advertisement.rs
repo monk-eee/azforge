@@ -1,8 +1,7 @@
 //! On Windows upload-pack can successfully list a delete-pending loose
 //! ref at zero, or omit it. Never release a partial listing to fetch --prune.
 use super::{Body, Repo, S, spawn};
-use ring::digest::{Context, SHA256};
-use std::{io, time::Duration};
+use std::{collections::HashSet, io, time::Duration};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
@@ -51,8 +50,13 @@ pub(super) async fn checked(
     prefix: Vec<u8>,
 ) -> Result<Body, S> {
     let filters = prefixes(&request)?;
-    let _guard = repo.ref_files.read().await;
     let attempt = || async {
+        let selection = filters.clone();
+        let mut missing = crate::objects::advertised_names(repo, move |name| {
+            (name == b"HEAD" || tracked(name)) && matches(&selection, name)
+        })
+        .await
+        .map_err(|_| S::SERVICE_UNAVAILABLE)?;
         let v2 = !request.is_empty();
         let (mut child, mut stdin, stdout) = spawn(&repo.dir, args, None, v2)
             .await
@@ -63,28 +67,25 @@ pub(super) async fn checked(
                 drop(stdin);
                 Ok(())
             },
-            inspect(stdout, prefix.clone())
+            inspect(stdout, prefix.clone(), &mut missing)
         )
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         let status = child.0.wait().await.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         if !status.success() {
             return Err(S::BAD_REQUEST);
         }
-        let Some((body, names, has_head)) = listing else {
-            return Ok(None);
-        };
-        let wants_head = matches(&filters, b"HEAD");
-        let filters = filters.clone();
-        let (expected, born) = crate::objects::advertised_names(repo, move |name| {
-            tracked(name) && matches(&filters, name)
-        })
-        .await
-        .map_err(|_| S::SERVICE_UNAVAILABLE)?;
-        // Empty configured repositories have an unborn default branch.
-        Ok(
-            (has_head == (born && wants_head) && names.as_ref() == expected.as_ref())
-                .then_some(body),
-        )
+        // Only names present both before and after Git ran are mandatory.
+        // New names are harmless; a complete answer needs no second walk.
+        if listing.is_some() && !missing.is_empty() {
+            let still_missing =
+                crate::objects::advertised_names(repo, move |name| missing.contains(name))
+                    .await
+                    .map_err(|_| S::SERVICE_UNAVAILABLE)?;
+            if !still_missing.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(listing)
     };
     if let Some(body) = attempt().await? {
         return Ok(body);
@@ -100,12 +101,11 @@ pub(super) async fn checked(
 async fn inspect(
     stdout: impl tokio::io::AsyncRead + Unpin,
     mut bytes: Vec<u8>,
-) -> io::Result<Option<(Body, ring::digest::Digest, bool)>> {
+    missing: &mut HashSet<Vec<u8>>,
+) -> io::Result<Option<Body>> {
     let mut input = BufReader::with_capacity(65536, stdout);
-    let mut names = Context::new(&SHA256);
     let mut file = None;
     let mut valid = true;
-    let mut has_head = false;
     loop {
         let mut header = [0; 4];
         input.read_exact(&mut header).await?;
@@ -121,22 +121,20 @@ async fn inspect(
         );
         input.read_exact(&mut bytes[start..]).await?;
         let packet = &bytes[start..];
-        if packet.starts_with(b"unborn HEAD ") {
-            continue;
-        }
-        if packet.get(40) != Some(&b' ') || packet[..40] == [b'0'; 40] {
-            valid = false;
-        } else {
+        if packet.get(40) == Some(&b' ') {
             let name = packet[41..]
                 .split(|b| matches!(b, b' ' | b'\n' | 0))
                 .next()
                 .unwrap_or_default();
-            if name == b"HEAD" {
-                has_head = true;
-            } else if tracked(name) && !name.ends_with(b"^{}") {
-                names.update(name);
-                names.update(&[0]);
+            if packet[..40] == [b'0'; 40] {
+                // Protocol v0 uses this pseudo-ref to advertise capabilities
+                // when no refs exist. It isn't the ID of a real branch.
+                valid &= name == b"capabilities^{}";
+            } else {
+                missing.remove(name);
             }
+        } else if !packet.starts_with(b"unborn HEAD ") {
+            valid = false;
         }
         if bytes.len() >= 256 * 1024 {
             if file.is_none() {
@@ -162,5 +160,5 @@ async fn inspect(
     } else {
         Body::from(bytes)
     };
-    Ok(Some((body, names.finish(), has_head)))
+    Ok(Some(body))
 }

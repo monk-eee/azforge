@@ -433,29 +433,43 @@ pub struct RefPage {
 pub(crate) async fn advertised_names(
     repo: &Repo,
     include: impl Fn(&[u8]) -> bool + Send + 'static,
-) -> Result<(ring::digest::Digest, bool), S> {
+) -> Result<std::collections::HashSet<Vec<u8>>, S> {
     use gix::prelude::ReferenceExt;
-    use ring::digest::{Context, SHA256};
     let cache = repo.packed_refs.clone();
     let default = format!("refs/heads/{}", repo.default_branch);
     repo.read(move |db| {
         cache.stable_walk(db, |packed| {
-            let mut hash = Context::new(&SHA256);
-            let mut born = false;
+            let mut names = std::collections::HashSet::new();
             for row in db
                 .refs
                 .iter_packed(packed)
                 .map_err(gix::Error::from_error)?
             {
-                let row = row?.attach(db);
+                let mut row = row?.attach(db);
                 let name = row.name().as_bstr();
-                born |= name == default.as_bytes();
-                if include(name) {
-                    hash.update(name);
-                    hash.update(&[0]);
+                let head = name == default.as_bytes() && include(b"HEAD");
+                let listed = include(name);
+                if !head && !listed {
+                    continue;
+                }
+                let original = name.to_vec();
+                // Git omits dangling symrefs. A read error is not a dangling ref.
+                if row.try_id().is_none()
+                    && let Err(error) = row.follow_to_object_packed(packed)
+                {
+                    if error.is_not_found() {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if listed {
+                    names.insert(original);
+                }
+                if head {
+                    names.insert(b"HEAD".to_vec());
                 }
             }
-            Ok((hash.finish(), born))
+            Ok(names)
         })
     })
     .await
