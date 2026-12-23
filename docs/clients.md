@@ -207,6 +207,30 @@ request for a large negotiation. Git transfers stream in both directions.
 A client that stops sending or receiving data for five minutes can time
 out. Set a filesystem quota if you need to limit disk use.
 
+**Force pushes take disk space for two weeks.** Git keeps the commits they replace
+for that long, so that you can still get them back. A later push then removes
+them. If branches are rewritten all day, plan for two weeks of that data.
+
+To free the space sooner, stop Azforge and delete the data directory if you don't
+need it any more. To keep your current branches and tags, stop Azforge and run
+this in its data directory. On Windows, use Git Bash:
+
+```sh
+for repo in */; do
+  if [ -f "$repo/HEAD" ]; then git -C "$repo" gc --prune=now; fi
+done
+```
+
+For a container, stop it and do the same in its volume:
+
+```sh
+docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.3 -c \
+  'for repo in /data/*/; do if [ -f "$repo/HEAD" ]; then git -C "$repo" gc --prune=now; fi; done'
+```
+
+This deletes replaced commits for good. Never do it while Azforge is running: a
+push at the same moment could lose data.
+
 On GitHub lists, follow the `Link` header with `rel="next"` or `rel="last"`. Branches
 and commits default to 30 entries. Use `per_page` (up to 100) and `page`
 to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
