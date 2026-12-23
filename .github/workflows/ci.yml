@@ -37,6 +37,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-features
+      - name: Check which preview files a tag may publish
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_preview.py
       - name: Run the native suite with the oldest supported server Git
         if: inputs.minimum-git && runner.os != 'macOS'
         shell: bash

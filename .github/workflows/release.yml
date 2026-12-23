@@ -1,5 +1,7 @@
 name: Release
 
+# Started by hand, this is a preview: it builds and tests everything. A tag
+# publishes the exact files that a passed preview of the same commit tested.
 on:
   push:
     tags: ['v*']
@@ -43,12 +45,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   checks:
+    if: github.event_name == 'workflow_dispatch'
     needs: metadata
     uses: ./.github/workflows/ci.yml
     with:
       minimum-git: true
 
   archives:
+    if: github.event_name == 'workflow_dispatch'
     needs: metadata
     strategy:
       fail-fast: false
@@ -162,6 +166,7 @@ jobs:
 
   # A queued Mac must not delay the Linux image or the Windows archive checks.
   macos:
+    if: github.event_name == 'workflow_dispatch'
     needs: metadata
     strategy:
       fail-fast: false
@@ -217,7 +222,7 @@ jobs:
           sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && 'release-preview' || 'release-bundle' }}
+          name: release-preview
           path: dist/*
           if-no-files-found: error
 
@@ -300,9 +305,49 @@ jobs:
           test "$(docker image inspect --format '{{.Architecture}}' azforge:smoke)" = "$ARCH"
           python3 scripts/image-smoke.py azforge:smoke --engine docker --platform "linux/$ARCH" --version "$VERSION"
 
-  publish:
-    needs: [metadata, bundle, smoke]
+  tested:
+    name: Fetch the files that a preview of this commit tested
     if: github.event_name == 'push'
+    needs: metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      by: ${{ steps.fetch.outputs.by }}
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: fetch
+        run: |
+          set -euo pipefail
+          by=$(python3 scripts/preview.py --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --version "$VERSION" --output dist --image azforge.oci.tar)
+          echo "$by" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "by=$by" >> "$GITHUB_OUTPUT"
+      - name: Check the version inside the binary
+        run: |
+          tar -xzf "dist/azforge-$VERSION-x86_64-unknown-linux-gnu.tar.gz" azforge
+          test "$(./azforge --version)" = "azforge $VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-candidate
+          path: azforge.oci.tar
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [metadata, tested]
     runs-on: ubuntu-24.04
     outputs:
       digest: ${{ steps.image.outputs.digest }}
@@ -319,7 +364,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Rerunning every job makes a different build. A failed lookup stops here too.
+          # A later preview of this commit is a different build. A failed lookup stops here too.
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
           if grep -Fxq "$GITHUB_REF_NAME" <<< "$releases"; then
             echo "::error::$GITHUB_REF_NAME is already released. Publish a new version instead"
@@ -362,10 +407,12 @@ jobs:
       - name: Publish verified assets with curated notes
         env:
           GH_TOKEN: ${{ github.token }}
+          TESTED_BY: ${{ needs.tested.outputs.by }}
         run: |
           set -euo pipefail
           awk -v heading="## $VERSION" '/^## / {show = $0 == heading; next} show' CHANGELOG.md > notes.md
           test -s notes.md
+          printf '\n%s\n' "$TESTED_BY" >> notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Azforge $VERSION" --notes-file notes.md dist/*
 
   # Its own job, so a failure here can be rerun. The publish job can't: the release already exists.

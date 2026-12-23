@@ -45,23 +45,29 @@ Only the release workflow (including previews) repeats the native suite
 with Git 2.34.1 on Linux and Git for Windows 2.48.1. It reuses the test
 binaries from the regular checks.
 Linux and Windows archives and the image smoke tests can finish while a Mac
-is queued. Publishing still requires all checks, six archives and both image tests.
+is queued. A preview still needs all checks, six archives and both image tests to pass.
 
 ## Releasing
 
 1. Set the version in `Cargo.toml` and write its section in `CHANGELOG.md`. The
    text under `## X.Y.Z` becomes the GitHub release page, so write it for someone
    who has never seen Azforge.
-2. Run the **Release** workflow by hand. It builds every download, starts the
-   container on x86-64 and Arm64, and clones a repository from it. Nothing is
-   published. Check the files it produces. A `RELEASE BLOCKER` anywhere
-   in `CHANGELOG.md` warns on a manual preview and stops a tagged release.
+2. Run the **Release** workflow by hand on the commit you want to release. This
+   preview runs all checks, builds every download, starts the container on x86-64
+   and Arm64, and clones a repository from it. Nothing is published. Check the files
+   it produces: they are the ones that get released. If a job fails, choose
+   **Re-run failed jobs**. After **Re-run all jobs** it's unclear which files were
+   tested, so a tag refuses them. A `RELEASE BLOCKER` anywhere in `CHANGELOG.md`
+   warns on a preview and stops a tagged release.
 3. Check that the notes link to the performance guide instead of the release
    blocker, and that the guide uses results from merged main. Push a `vX.Y.Z`
-   tag on the previewed commit to publish.
-   If a job fails, choose **Re-run failed jobs**. **Re-run all jobs** makes new
-   files, so it stops if the version is already released. `latest` never moves
-   back to an older version.
+   tag on exactly the previewed commit. It publishes the preview's files in a few
+   minutes and needs no Mac. It stops if that commit has no passed preview, if the
+   preview's files have expired (after 90 days) or if the version is already
+   released. If a job fails, fix the cause and choose **Re-run failed jobs**.
+   `latest` never moves back to an older version. The release page links to the
+   preview, because the signed provenance names the tag's run, which only fetched
+   the files.
 4. From a clean directory, follow the [README](README.md) as a new user would,
    using the published downloads and image.
 
