@@ -5,8 +5,8 @@
 Released on 24 December 2026.
 
 Clones and fetches on Windows no longer fail, or miss a branch, while Git is
-packing refs. Large requests need far less memory, and GitHub tokens stay quick
-when there are thousands of them.
+packing refs. Large requests need far less memory, GitHub tokens stay quick when
+there are thousands of them, and you can refuse pushes above a size you choose.
 
 ### What may break
 
@@ -15,6 +15,8 @@ Most setups need no change. Check these if they apply to you:
 - **Pages with huge commit messages.** If the commits on one page have more than
   64 MiB of text, you now get `422`. Ask for fewer at a time. 1,000 commits of the
   Linux kernel have under 2 MiB.
+- **Folders that need more than 256 MiB of memory to read** now get `422`. Ordinary
+  ones need far less. You can still clone the repository.
 - **Azure batches that ask for more than 1,000 commits.** `count` now comes after
   `value`. If Git fails halfway, the connection closes early and the JSON is
   incomplete.
@@ -36,17 +38,17 @@ If you still use 0.1.0, read the notes for 0.1.1 as well.
 
 The FSTOP pack hasn't been tested with 0.1.3 yet.
 
-### Known problem
-
-In rare cases, a request gets a `500` while Git tidies up a repository. Try it
-again. 0.1.1 and 0.1.2 do this too. See [#72](https://github.com/monk-eee/azforge/issues/72).
-
 ### Less memory
 
 - Azure batches that ask for more than 1,000 commits are sent as Git finds them.
   50,000 commits of the Linux kernel took 2 GB before and take 16 MB now, in half
   the time.
 - A page of 1,000 commits needs about half as much memory as before.
+- Cloning or tidying up a repository with large text files needs less memory. With
+  six files of 40 MiB that changed 60 times, a clone took 2 GB before and takes
+  460 MB now, in less than half the time. Other clones take as long as before.
+- A small file that Git stored as a change to a huge one no longer fills Azforge's
+  own memory. If reading it needs more than 256 MiB, a separate Git process does it.
 
 ### Faster
 
@@ -54,6 +56,17 @@ again. 0.1.1 and 0.1.2 do this too. See [#72](https://github.com/monk-eee/azforg
   thousands are live.
 - Listing every file of a GitHub repository is much faster when many of its
   folders are identical and not packed yet.
+
+### Fewer errors
+
+- An API request no longer gets a `500` in the rare case that Git tidies up the
+  repository at the same moment ([#72](https://github.com/monk-eee/azforge/issues/72)).
+
+### Large pushes
+
+- `--max-push-size 2g` refuses larger pushes, and Git tells the client why. There is
+  no limit unless you set one. The client still sends the whole push before it sees
+  the reason, but Azforge doesn't store the rest.
 
 ### HTTPS
 
