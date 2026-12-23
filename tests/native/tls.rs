@@ -498,6 +498,44 @@ fn a_new_certificate_keeps_repositories_and_tokens_and_survives_a_crash() {
             assert!(!pending.exists());
             check(server, &new_trust);
         }
+
+        // A replacement that can't finish says which file is in the way. It
+        // offers to cancel only while the old pair still works together.
+        let stopped = |exported: &[u8]| {
+            fs::create_dir_all(&pending).unwrap();
+            fs::copy(&bundle, pending.join(bundle.file_name().unwrap())).unwrap();
+            fs::write(&bundle, &old_bundle).unwrap();
+            fs::write(&trust, exported).unwrap();
+        };
+        stopped(&old_bundle);
+        let error = refused(&flags, &store);
+        assert!(error.contains("trust.pem"), "{error}");
+        assert!(!error.contains("cancel"), "{error}");
+        assert_eq!(fs::read(&trust).unwrap(), old_bundle);
+        fs::write(&trust, &new_trust).unwrap();
+        drop(Server::with_args(&store, None, None, &flags));
+        if mode.is_some() {
+            let third = [&flags[..], &["--tls-host", "three.example.invalid"]].concat();
+            for (exported, cancel) in [(&new_trust, false), (&old_trust, true)] {
+                stopped(exported);
+                let error = refused(&third, &store);
+                assert!(error.contains(".azforge-tls"), "{error}");
+                assert_eq!(error.contains("cancel"), cancel, "{error}");
+                if !cancel {
+                    drop(Server::with_args(&store, None, None, &flags));
+                }
+            }
+            fs::remove_dir_all(&pending).unwrap();
+            let mut server = Server::with_args(&store, None, None, &flags[..6]);
+            trusting(&mut server, &old_trust, &[]);
+            server.get("/repos/octo/docs/commits/main", &token, 200);
+        } else {
+            // Changing to direct trust leaves no old CA key behind.
+            let direct = [&replace[..], &["--tls-self-signed"]].concat();
+            let server = Server::with_args(&store, None, None, &direct);
+            assert!(!bundle.exists());
+            check(server, &fs::read(&trust).unwrap());
+        }
     }
 }
 
@@ -555,20 +593,106 @@ fn an_expired_certificate_is_replaced_only_on_request_and_never_over_a_key() {
 }
 
 #[test]
-fn a_directly_trusted_certificate_can_cover_a_wildcard() {
+fn a_wildcard_works_with_either_certificate_and_names_are_limited_to_64() {
+    for (mode, trust) in [
+        (Some("--tls-self-signed"), "azforge-leaf.pem"),
+        (None, "azforge-ca.pem"),
+    ] {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let mut flags = vec!["--tls-generate", "--tls-host", "*.fern.example"];
+        flags.extend(mode);
+        for _ in 0..2 {
+            let mut server = Server::with_args(tmp.path(), None, None, &flags);
+            let trust = fs::read(tmp.path().join(trust)).unwrap();
+            trusting(&mut server, &trust, &["docs.fern.example"]);
+            let get = |host: &str| {
+                let url = server.git.replace("127.0.0.1", "docs.fern.example");
+                let request = server.http.get(url).header("host", host);
+                request.send().unwrap().status()
+            };
+            assert_ne!(get("docs.fern.example"), 403);
+            assert_eq!(get("a.docs.fern.example"), 403);
+            assert_eq!(get("fern.example"), 403);
+        }
+
+        let names = |count: usize| {
+            let names = (0..count).map(|n| format!("host{n}.example.invalid"));
+            names.collect::<Vec<_>>().join(",")
+        };
+        let mut flags = vec!["--tls-generate"];
+        flags.extend(mode);
+        flags.push("--tls-host");
+        let (most, over) = (names(64), names(65));
+        let store = tmp.path().join("many");
+        let error = refused(&[&flags[..], &[&over]].concat(), &store);
+        assert!(
+            error.contains("64") && error.contains("wildcard"),
+            "{error}"
+        );
+        Server::with_args(&store, None, None, &[&flags[..], &[&most]].concat());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_supplied_key_may_be_linked_and_a_readable_one_gets_a_warning() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let tmp = tempfile::tempdir_in(".").unwrap();
-    let flags = [
-        "--tls-generate",
-        "--tls-self-signed",
-        "--tls-host",
-        "*.example.invalid",
-    ];
-    for _ in 0..2 {
-        let mut server = Server::with_args(tmp.path(), None, None, &flags);
-        let trust = fs::read(tmp.path().join("azforge-leaf.pem")).unwrap();
-        trusting(&mut server, &trust, &["any.example.invalid"]);
-        let url = server.git.replace("127.0.0.1", "any.example.invalid");
-        let ready = server.http.get(format!("{url}/readyz")).send().unwrap();
-        assert_eq!(ready.status(), 200);
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    fs::write(real.join("server.pem"), identity.cert.pem()).unwrap();
+    fs::write(
+        real.join("server.key"),
+        identity.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    let linked = tmp.path().join("linked");
+    symlink("real", &linked).unwrap();
+    symlink("server.key", real.join("link.key")).unwrap();
+    for (key, mode, warns) in [
+        ("server.key", 0o600, false),
+        ("link.key", 0o600, false),
+        ("link.key", 0o640, true),
+        ("server.key", 0o604, true),
+    ] {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(real.join("server.key"), mode).unwrap();
+        let result = Server::command()
+            .args([
+                "--port",
+                "0",
+                "--admin-port",
+                "0",
+                "--shutdown-on-stdin-eof",
+            ])
+            .arg("--tls-cert")
+            .arg(linked.join("server.pem"))
+            .arg("--tls-key")
+            .arg(linked.join(key))
+            .output()
+            .unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{error}");
+        assert!(!result.stdout.is_empty());
+        assert_eq!(error.contains("chmod 600"), warns, "{key} {error}");
+        assert!(!error.contains("PRIVATE KEY"));
+    }
+
+    // Following links must not hide a key that sits in an import folder.
+    symlink("real/server.key", tmp.path().join("outside.key")).unwrap();
+    for key in [tmp.path().join("outside.key"), linked.join("server.key")] {
+        let result = Server::command()
+            .args(["--shutdown-on-stdin-eof", "--tls-cert"])
+            .arg(linked.join("server.pem"))
+            .arg("--tls-key")
+            .arg(key)
+            .args(["--import", "github:fern/guide", "--folder"])
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains("must not overlap"), "{error}");
     }
 }
