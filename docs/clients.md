@@ -51,6 +51,11 @@ letting a client prune a branch based on an incomplete answer. Git v2
 `ls-refs` requests are limited to 1 MiB after decompression; fetch and
 push data still stream. This is not an atomic snapshot across concurrent pushes.
 
+On Windows, Azforge starts in its own job so its Git processes exit even
+if you forcibly stop the server during a Git launch. A launcher can put
+Azforge in another job as long as it permits nested jobs. If Windows
+refuses the private job, Azforge stops before starting Git.
+
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that
 differ only in case are duplicates and prevent startup.
@@ -229,8 +234,9 @@ key instead, replace the TLS flags with `--tls-cert chain.pem --tls-key key.pem`
 (private key mode `0600` on Unix). Keep keys outside all import sources.
 
 Mount **only** `trust.pem` read-only in clients, e.g. set `GIT_SSL_CAINFO`
-to its mounted path. The export parent must exist; a different file is
-never overwritten. Without `--tls-export`, startup JSON reports `trust`
+to its mounted path. The export parent must exist. An existing file with
+different contents is only overwritten when you
+[replace the certificate](#replace-a-generated-certificate). Without `--tls-export`, startup JSON reports `trust`
 inside the data directory (`azforge-ca.pem` or `azforge-leaf.pem`).
 Keep `--data-dir` to reuse trust across restarts.
 
@@ -244,8 +250,8 @@ If revocation checks require a reachable CRL or OCSP service for a local CA,
 add `--tls-self-signed` and trust the server certificate directly instead.
 Windows Git and curl with Schannel rejected the local CA but accepted
 the directly trusted certificate with revocation checks still enabled.
-Keep verification enabled; changing this certificate's names needs a new
-data directory and fresh export.
+Keep verification enabled. Changing this certificate's names needs a
+[new certificate](#replace-a-generated-certificate).
 
 The private `local-ca.pem` or `local-leaf.pem` bundle lives in the
 data directory, never in the separate export directory. On Unix the
@@ -254,8 +260,35 @@ Use a private directory restricted to the service account. Never mount it
 in clients. CA mode reuses its CA but issues a new server certificate on
 startup for the requested names, valid for at most 30 days. Direct trust
 reuses the same leaf. Both persisted identities last 3,650 days and an
-expired or invalid bundle stops startup. Rotate trust explicitly; no
-automatic renewal runs while serving.
+expired or invalid bundle stops startup. Nothing is renewed automatically.
+
+### Replace a generated certificate
+
+You need a new certificate when it has expired, or when you use
+`--tls-self-signed` and want to add a name. Stop Azforge and start it once with
+`--tls-replace` and your usual options:
+
+```sh
+azforge serve --data-dir data --tls-generate --tls-self-signed \
+  --tls-export trust.pem --tls-host git.example.com --tls-replace
+```
+
+Azforge makes a new certificate and replaces `trust.pem`. Repositories, tokens
+and settings stay as they are. If it stops halfway, the next start finishes the
+job, with or without the option.
+
+**Running clients need the new trust file.** Until they load it, they refuse the
+new certificate. A container that mounts `trust.pem` as a single file keeps
+seeing the old one until you restart it.
+
+Remove `--tls-replace` (or `AZFORGE_TLS_REPLACE`) afterwards. Each start with it
+makes another certificate. It won't overwrite a file that holds anything
+other than one certificate.
+
+Version 0.1.0 doesn't have this option. Stop it and delete two files: the trust
+file, and `local-leaf.pem` in the data directory (`local-ca.pem` without
+`--tls-self-signed`). The next start makes new ones and keeps your
+repositories and tokens.
 
 ## Environment-only containers
 

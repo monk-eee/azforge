@@ -372,3 +372,203 @@ fn https_accepts_a_pem_pair_and_keeps_override() {
         "https://git.example.invalid/octo/docs.git"
     );
 }
+
+// A client that knows only this trust file, plus the names it should reach.
+fn trusting(server: &mut Server, trust: &[u8], hosts: &[&str]) {
+    let addr = server
+        .git
+        .strip_prefix("https://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .add_root_certificate(reqwest::Certificate::from_pem(trust).unwrap());
+    for host in hosts {
+        client = client.resolve(host, addr);
+    }
+    server.http = client.build().unwrap();
+}
+
+fn refused(flags: &[&str], store: &Path) -> String {
+    let result = Server::command()
+        .args(["--port", "0", "--admin-port", "0"])
+        .args(flags)
+        .args(["--shutdown-on-stdin-eof", "--data-dir"])
+        .arg(store)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    String::from_utf8(result.stderr).unwrap()
+}
+
+#[test]
+fn a_new_certificate_keeps_repositories_and_tokens_and_survives_a_crash() {
+    for (mode, bundle) in [
+        (Some("--tls-self-signed"), "local-leaf.pem"),
+        (None, "local-ca.pem"),
+    ] {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let root = tmp.path();
+        let store = root.join("store");
+        let bundle = store.join(bundle);
+        let pending = store.join(".azforge-tls");
+        let trust = root.join("trust.pem");
+        let mut flags = vec![
+            "--tls-generate",
+            "--tls-export",
+            trust.to_str().unwrap(),
+            "--tls-host",
+            "one.example.invalid",
+        ];
+        flags.extend(mode);
+
+        let mut server = Server::with_args(&store, None, None, &flags);
+        let old_trust = fs::read(&trust).unwrap();
+        trusting(&mut server, &old_trust, &[]);
+        let token = server.token(json!({}));
+        let ca = format!("http.sslCAInfo={}", trust.display());
+        let mut tls = vec!["-c", ca.as_str()];
+        if cfg!(windows) {
+            // Schannel refuses the local CA because it can't check revocation.
+            tls.extend(["-c", "http.sslBackend=openssl"]);
+        }
+        let url = format!("{}/octo/docs.git", server.git);
+        git(
+            root,
+            &token,
+            &[&tls[..], &["clone", &url, "copy"]].concat(),
+            true,
+        );
+        let copy = root.join("copy");
+        git(
+            &copy,
+            &token,
+            &["commit", "--allow-empty", "-m", "kept"],
+            true,
+        );
+        git(
+            &copy,
+            &token,
+            &[&tls[..], &["push", "origin", "HEAD:main"]].concat(),
+            true,
+        );
+        let pushed = git(&copy, &token, &["rev-parse", "HEAD"], true);
+        drop(server);
+        let old_bundle = fs::read(&bundle).unwrap();
+
+        flags.extend(["--tls-host", "two.example.invalid"]);
+        if mode.is_some() {
+            let error = refused(&flags, &store);
+            assert!(error.contains("two.example.invalid"), "{error}");
+            assert!(error.contains("--tls-replace"), "{error}");
+            assert_eq!(fs::read(&bundle).unwrap(), old_bundle);
+            assert_eq!(fs::read(&trust).unwrap(), old_trust);
+        }
+
+        let check = |mut server: Server, trust: &[u8]| {
+            trusting(&mut server, &old_trust, &[]);
+            let ready = format!("{}/readyz", server.git);
+            assert!(server.http.get(&ready).send().is_err());
+            trusting(&mut server, trust, &["two.example.invalid"]);
+            let two = ready.replace("127.0.0.1", "two.example.invalid");
+            assert_eq!(server.http.get(two).send().unwrap().status(), 200);
+            let commit = server.get("/repos/octo/docs/commits/main", &token, 200);
+            assert_eq!(commit["sha"], pushed);
+        };
+        let replace = [&flags[..], &["--tls-replace"]].concat();
+        let server = Server::with_args(&store, None, None, &replace);
+        let new_trust = fs::read(&trust).unwrap();
+        assert_ne!(new_trust, old_trust);
+        check(server, &new_trust);
+        let new_bundle = fs::read(&bundle).unwrap();
+        assert_ne!(new_bundle, old_bundle);
+
+        // Put back what a stop on either side of the export leaves behind.
+        for exported in [&old_trust, &new_trust] {
+            fs::create_dir(&pending).unwrap();
+            fs::copy(&bundle, pending.join(bundle.file_name().unwrap())).unwrap();
+            fs::write(&bundle, &old_bundle).unwrap();
+            fs::write(&trust, exported).unwrap();
+            let server = Server::with_args(&store, None, None, &flags);
+            assert_eq!(fs::read(&trust).unwrap(), new_trust);
+            assert_eq!(fs::read(&bundle).unwrap(), new_bundle);
+            assert!(!pending.exists());
+            check(server, &new_trust);
+        }
+    }
+}
+
+#[test]
+fn an_expired_certificate_is_replaced_only_on_request_and_never_over_a_key() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let store = tmp.path().join("store");
+    fs::create_dir(&store).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2001, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2002, 1, 1);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let expired = params.self_signed(&key).unwrap().pem();
+    let bundle = store.join("local-leaf.pem");
+    fs::write(&bundle, key.serialize_pem() + &expired).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let before = fs::read(&bundle).unwrap();
+    let trust = tmp.path().join("trust.pem");
+    let flags = [
+        "--tls-generate",
+        "--tls-self-signed",
+        "--tls-export",
+        trust.to_str().unwrap(),
+        "--tls-replace",
+    ];
+
+    fs::write(&trust, &expired).unwrap();
+    let error = refused(&flags[..4], &store);
+    assert!(error.contains("--tls-replace"), "{error}");
+    assert_eq!(fs::read_to_string(&trust).unwrap(), expired);
+
+    for other in [
+        key.serialize_pem(),
+        expired.clone() + &key.serialize_pem(),
+        expired.repeat(2),
+        "[[github]]\n".into(),
+    ] {
+        fs::write(&trust, &other).unwrap();
+        let error = refused(&flags, &store);
+        assert!(error.contains("--tls-export"), "{error}");
+        assert_eq!(fs::read_to_string(&trust).unwrap(), other);
+    }
+    assert_eq!(fs::read(&bundle).unwrap(), before);
+    assert!(!store.join(".azforge-tls").exists());
+
+    fs::write(&trust, &expired).unwrap();
+    let mut server = Server::with_args(&store, None, None, &flags);
+    trusting(&mut server, &fs::read(&trust).unwrap(), &[]);
+    let ready = format!("{}/readyz", server.git);
+    assert_eq!(server.http.get(ready).send().unwrap().status(), 200);
+}
+
+#[test]
+fn a_directly_trusted_certificate_can_cover_a_wildcard() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let flags = [
+        "--tls-generate",
+        "--tls-self-signed",
+        "--tls-host",
+        "*.example.invalid",
+    ];
+    for _ in 0..2 {
+        let mut server = Server::with_args(tmp.path(), None, None, &flags);
+        let trust = fs::read(tmp.path().join("azforge-leaf.pem")).unwrap();
+        trusting(&mut server, &trust, &["any.example.invalid"]);
+        let url = server.git.replace("127.0.0.1", "any.example.invalid");
+        let ready = server.http.get(format!("{url}/readyz")).send().unwrap();
+        assert_eq!(ready.status(), 200);
+    }
+}
