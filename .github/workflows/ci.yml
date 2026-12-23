@@ -48,10 +48,14 @@ jobs:
           $env:CARGO_TARGET_DIR="$pwd\target"
           foreach ($side in 'baseline','candidate') {
             git -C $side rev-parse HEAD
+            cargo clean --release -p azforge --manifest-path "$side\Cargo.toml"
+            if ($LASTEXITCODE -ne 0) {exit 1}
             cargo build --locked --release --manifest-path "$side\Cargo.toml"
             if ($LASTEXITCODE -ne 0) {exit 1}
             Copy-Item target\release\azforge.exe "$side.exe"
           }
+          Get-FileHash baseline.exe,candidate.exe
+          if ((Get-FileHash baseline.exe).Hash -eq (Get-FileHash candidate.exe).Hash) {throw "Identical builds"}
           foreach ($case in 'ordinary','3000-packed','3000-loose','10000-packed','10000-loose') {
             $env:REFCASE = $case
             Write-Host "MEASURE $case"
