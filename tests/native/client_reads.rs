@@ -514,4 +514,16 @@ fn a_history_page_that_takes_too_much_memory_says_what_to_do() {
         assert!(message.contains("per_page"), "{message}");
     }
     assert_eq!(get("per_page=1").status(), 200);
+    let tip = git(
+        &dir.path().join("gh-docs"),
+        "",
+        &["rev-parse", "wordy"],
+        true,
+    );
+    let page = format!(
+        "{}/explorer/repos/gh-docs/commits?sha={}",
+        app.admin,
+        tip.trim()
+    );
+    assert_eq!(app.http.get(page).send().unwrap().status(), 422);
 }

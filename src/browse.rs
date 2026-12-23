@@ -53,7 +53,7 @@ impl History {
             walks: Mutex::default(),
             // An unfiltered page must not queue behind unrelated path searches.
             plain: Semaphore::new(4),
-            // These last as long as their client reads, so keep them apart.
+            // These wait for their clients to read, so keep them apart.
             whole: Arc::new(Semaphore::new(4)),
             // Native walks spend part of their lifetime starting Git and
             // waiting on pipes. Allow overlap without unbounded processes.
@@ -298,10 +298,10 @@ async fn whole(
 ) -> Result<impl Stream<Item = io::Result<Commit>> + Send + use<>, S> {
     let slot = repo.history.whole.clone().acquire_owned().await;
     let slot = slot.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-    let records = Records::new(repo.stream_from(args, input).await?);
+    let records = Records::new(repo.stream_from(args, input, Some(slot)).await?);
     Ok(futures_util::stream::try_unfold(
-        (records, 0, filter, slot),
-        |(mut records, mut matches, filter, slot)| async move {
+        (records, 0, filter),
+        |(mut records, mut matches, filter)| async move {
             let mut record = Vec::new();
             loop {
                 if let Some((_, skip, size)) = &filter
@@ -332,7 +332,7 @@ async fn whole(
                     .ok()
                     .and_then(|mut rows| rows.pop())
                     .ok_or_else(|| io::Error::other("invalid commit"))?;
-                return Ok(Some((commit, (records, matches, filter, slot))));
+                return Ok(Some((commit, (records, matches, filter))));
             }
         },
     ))
@@ -714,7 +714,11 @@ pub async fn admin(State(app): State<Shared>, req: Request) -> Reply {
                 start.try_into().map_err(|_| S::BAD_REQUEST)?,
                 None,
             )
-            .await?;
+            .await
+            .map_err(|status| match status {
+                TOO_LARGE => S::UNPROCESSABLE_ENTITY,
+                status => status,
+            })?;
             let next = (rows.len() > 50).then_some(start + 50);
             rows.truncate(50);
             let rows: Vec<_> = rows

@@ -19,7 +19,7 @@ use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout, Command},
-    sync::{RwLock, mpsc},
+    sync::{OwnedSemaphorePermit, RwLock, mpsc},
 };
 
 #[cfg(windows)]
@@ -670,7 +670,7 @@ async fn run_up_to(limit: u64, dir: &Path, args: &[&str], input: &[u8]) -> io::R
         async {
             let read = stdout.read_to_end(&mut result).await?;
             if read as u64 > limit {
-                return Err(io::ErrorKind::FileTooLarge.into());
+                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
             }
             Ok(())
         }
@@ -960,15 +960,23 @@ impl Repo {
     }
 
     pub async fn stream(&self, args: &[&str]) -> Result<Body, S> {
-        self.stream_from(args, Vec::new()).await
+        self.stream_from(args, Vec::new(), None).await
     }
 
-    pub async fn stream_from(&self, args: &[&str], input: Vec<u8>) -> Result<Body, S> {
+    /// Gives `slot` back when Git ends. A client that stops reading keeps the
+    /// reply open for longer, but Git is stopped after `IDLE`.
+    pub async fn stream_from(
+        &self,
+        args: &[&str],
+        input: Vec<u8>,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> Result<Body, S> {
         let (mut child, mut stdin, stdout) = spawn(&self.dir, args, None, false)
             .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         let (tx, rx) = mpsc::channel(1);
         let task = exec::spawn(async move {
+            let _slot = slot;
             let io = async {
                 tokio::try_join!(
                     async {
