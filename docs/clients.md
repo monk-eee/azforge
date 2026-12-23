@@ -52,8 +52,8 @@ differ only in case are duplicates and prevent startup.
 `azforge-app`, `azforge-writer` and `azforge-reader` are public names, not
 secrets. They also work on your own repositories unless you say otherwise.
 Any program on this PC or its container network that can reach the port can
-use them to read and push. Set `sample_logins` in each `[[github]]` and
-`[[azure]]` section:
+use them to read, and to push where the repository's permissions allow it. Set
+`sample_logins` in each `[[github]]` and `[[azure]]` section:
 
 | Setting | What happens |
 | --- | --- |
@@ -62,10 +62,12 @@ use them to read and push. Set `sample_logins` in each `[[github]]` and
 | `false` | They don't work there, and GitHub tokens made with them stop working. |
 
 With `--import`, use `--sample-logins true` or `false`, or set
-`AZFORGE_SAMPLE_LOGINS`. If `false` would leave a provider with no login at
-all, Azforge doesn't start. Give it a [GitHub App key](#signed-app-requests)
-or an [Azure token issuer](#signed-azure-requests) first. Signed logins
-replace the sample ones for that whole provider.
+`AZFORGE_SAMPLE_LOGINS`. If `false` leaves GitHub or Azure Repos with no login
+at all, Azforge says so when it starts; if nobody could log in to anything, it
+doesn't start. To open a provider again, add a
+[GitHub App key](#signed-app-requests) or an
+[Azure token issuer](#signed-azure-requests). Signed logins replace the sample
+ones for that whole provider.
 
 ### Start with a folder
 

@@ -65,68 +65,95 @@ pub struct Import {
     sample_logins: Option<bool>,
 }
 
-/// Refuses repositories nobody could log in to, and returns a warning when
-/// the public logins are on and the user hasn't said that's fine.
+fn list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).into(),
+        [one, two] => format!("{one} and {two}"),
+        [one, rest @ ..] => format!("{one} and {} more", rest.len()),
+    }
+}
+
+/// Refuses a configuration nobody could log in to. Otherwise returns a warning
+/// for a provider that is closed to everybody, and one when the public logins
+/// are on and the user hasn't said that's fine.
 pub fn check_logins(
     defs: &[Definition],
     imported: bool,
     github_signed: bool,
     azure_signed: bool,
-) -> io::Result<Option<String>> {
-    let mut open = Vec::new();
+) -> io::Result<Vec<String>> {
+    use crate::auth::Access;
+    let setting = if imported {
+        "--sample-logins"
+    } else {
+        "sample_logins"
+    };
+    let (mut closed, mut working) = (Vec::new(), false);
+    let (mut push, mut read) = (Vec::new(), Vec::new());
     for (github, signed) in [(true, github_signed), (false, azure_signed)] {
+        let mine: Vec<_> = defs
+            .iter()
+            .filter(|def| def.project.is_none() == github)
+            .collect();
         // Signed logins replace the sample ones for the whole provider.
-        if signed {
+        if mine.is_empty() || signed {
+            working |= signed;
             continue;
         }
-        let mine = || {
-            defs.iter()
-                .filter(|def| !def.sample && def.project.is_none() == github)
-        };
-        if let Some(first) = mine().next()
-            && !mine().any(Definition::has_sample_logins)
-        {
-            let (provider, name) = if github {
-                ("GitHub", &first.owner)
-            } else {
-                ("Azure Repos", &first.scope)
-            };
-            let signed = match (github, imported) {
-                (true, true) => "--github-app-issuer and --github-app-public-key",
-                (true, false) => "app_issuer and app_public_key to its [[github]] section",
-                (false, _) => "--azure-issuer, --azure-jwks and --azure-member",
-            };
-            let setting = if imported {
-                "--sample-logins"
-            } else {
-                "sample_logins"
-            };
-            return Err(io::Error::other(format!(
-                "{provider} has no working login, because {setting} is false for {name}. Add {signed}, or set {setting} to true"
-            )));
+        if !mine.iter().any(|def| def.has_sample_logins()) {
+            closed.push(match (github, imported) {
+                (true, true) => {
+                    "GitHub has no working login: add --github-app-issuer and --github-app-public-key"
+                }
+                (true, false) => {
+                    "GitHub has no working login: add app_issuer and app_public_key to each [[github]] section"
+                }
+                (false, _) => {
+                    "Azure Repos has no working login: add --azure-issuer, --azure-jwks and --azure-member"
+                }
+            });
+            continue;
         }
-        for def in mine().filter(|def| def.sample_logins.is_none()) {
-            let name = if github { &def.owner } else { &def.scope };
-            if !open.contains(&name) {
-                open.push(name);
+        working = true;
+        for def in mine {
+            if def.sample || def.sample_logins.is_some() {
+                continue;
+            }
+            let (name, allowed) = if github {
+                (&def.owner, def.permissions.get("contents").copied())
+            } else {
+                (&def.scope, Some(Access::Write))
+            };
+            let names = match allowed {
+                Some(Access::Write) => &mut push,
+                Some(_) => &mut read,
+                None => continue,
+            };
+            if !names.contains(&name.as_str()) {
+                names.push(name);
             }
         }
     }
-    let [first, rest @ ..] = open.as_slice() else {
-        return Ok(None);
-    };
-    let more = match rest.len() {
-        0 => String::new(),
-        n => format!(" and {n} more"),
-    };
-    let setting = if imported {
-        "--sample-logins true or false"
-    } else {
-        "sample_logins = true or false"
-    };
-    Ok(Some(format!(
-        "The public sample logins are on for {first}{more}: anyone who can reach this port can read and push. Set {setting} to choose and hide this message."
-    )))
+    let mut warnings: Vec<_> = closed
+        .iter()
+        .map(|reason| format!("{reason}, or set {setting} to true"))
+        .collect();
+    if !working && !closed.is_empty() {
+        return Err(io::Error::other(warnings.join(". ")));
+    }
+    let allowed = [("read and push to", &push), ("read", &read)]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(verb, names)| format!("{verb} {}", list(names)))
+        .collect::<Vec<_>>();
+    if !allowed.is_empty() {
+        warnings.push(format!(
+            "The public sample logins are on: anyone who can reach this port can {}. Set {setting} to true or false to choose and hide this message.",
+            allowed.join(", and ")
+        ));
+    }
+    Ok(warnings)
 }
 
 impl Import {

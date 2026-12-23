@@ -22,13 +22,19 @@ Your data and configuration files work as they are.
   or `AZFORGE_ALLOWED_HOST=git.example.com`. You don't need to if the name is in
   a public URL, `--tls-host` or your certificate, or ends in `.internal`,
   `.local`, `.localhost`, `.invalid` or `.test`.
-- A web page on another site that calls Azforge from the browser needs its host
-  in the same setting.
+- If you serve a web page through your own HTTPS proxy in front of Azforge, add
+  the proxy's name the same way: Azforge sees plain HTTP and would refuse the
+  page's requests. This doesn't open Azforge to other sites. It sends no CORS
+  headers, so their pages still can't read its replies.
+- Two rare HTTPS setups also need `--allowed-host`: your own certificate that has
+  only a Common Name, and a saved `--tls-self-signed` certificate if you restart
+  without its `--tls-host` names.
 - Hand-written clients: an HTTP request without `Host` now gets `400`, and a Git
   `POST` without Git's content type gets `415`. Git and the SDKs send both.
-- With your own repositories, one new line at start-up says that the sample
-  logins work. Setting every project of a provider to `sample_logins = false`
-  without another login now stops the start; before, nobody could log in.
+- With your own repositories, a new line at start-up says what the sample logins
+  can do. If `sample_logins = false` leaves nobody able to log in to anything,
+  Azforge now stops with an explanation. If only GitHub or only Azure Repos is
+  closed, it starts as before and says which.
 
 ## 0.1.0
 

@@ -360,7 +360,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         .load(clock.clone())
         .await
         .map_err(|e| io::Error::other(format!("Azure identity: {e}")))?;
-    if let Some(warning) = config::check_logins(
+    for warning in config::check_logins(
         &definitions,
         imported,
         !app_keys.is_empty(),

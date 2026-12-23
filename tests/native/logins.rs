@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-const WARNING: &str = "The public sample logins are on for";
+const WARNING: &str = "The public sample logins are on:";
 
 // A file that v0.1.0 accepts, with one project closed to everybody.
 const V010: &str = r#"
@@ -91,7 +91,7 @@ fn a_v010_configuration_behaves_the_same_and_warns_once() {
         let text = fs::read_to_string(log).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
-            text.starts_with(WARNING) && text.contains("fern and 1 more"),
+            text.starts_with(WARNING) && text.contains("can read and push to fern and garden/web."),
             "{text}"
         );
     }
@@ -129,34 +129,94 @@ fn samples_do_not_warn() {
 }
 
 #[test]
-fn a_provider_without_any_login_is_refused_by_name() {
+fn the_warning_says_what_the_permissions_allow() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let config = format!(
+        "{}\n{}",
+        V010.replace("contents = \"write\"", "contents = \"read\""),
+        "[[github]]\nowner = \"moss\"\ninstallation = 18\npermissions = { issues = \"read\" }\nrepositories = [{ name = \"guide\" }]\n"
+    );
+    let Run { app, log } = start(dir.path(), &config, &[]);
+    drop(app);
+    let text = fs::read_to_string(log).unwrap();
+    // Nobody can read files in moss, so it isn't mentioned.
+    assert!(
+        text.contains("can read and push to garden/web, and read fern."),
+        "{text}"
+    );
+}
+
+/// `V010` with sample logins off for GitHub, for Azure Repos, or for both.
+fn closing(github: bool, azure: bool) -> String {
+    let mut config = V010.to_owned();
+    if github {
+        config = config.replace(
+            "installation = 17",
+            "installation = 17\nsample_logins = false",
+        );
+    }
+    if azure {
+        config = config.replace(
+            "project = \"web\"",
+            "project = \"web\"\nsample_logins = false",
+        );
+    }
+    config
+}
+
+#[test]
+fn one_closed_provider_warns_and_the_other_keeps_working() {
+    for (github, reason) in [
+        (true, "GitHub has no working login"),
+        (false, "Azure Repos has no working login"),
+    ] {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let Run { app, log } = start(dir.path(), &closing(github, !github), &[]);
+        let (app_status, azure) = if github { (401, 200) } else { (201, 403) };
+        assert_eq!(issue(&app, 17, "azforge-app").status(), app_status);
+        let path = "/garden/web/_git/guide/info/refs?service=git-upload-pack";
+        let status = app
+            .http
+            .get(format!("{}{path}", app.git))
+            .bearer_auth("azforge-writer")
+            .send()
+            .unwrap()
+            .status();
+        assert_eq!(status, azure);
+        drop(app);
+        let text = fs::read_to_string(log).unwrap();
+        let named: Vec<_> = text
+            .lines()
+            .filter(|l| l.contains("no working login"))
+            .collect();
+        assert!(
+            named.len() == 1 && named[0].starts_with(reason) && named[0].contains("sample_logins"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_configuration_without_any_login_is_refused_by_name() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let root = dir.path();
-    let (github, azure) = V010.split_once("[[azure]]").unwrap();
-    let github = github.replace(
-        "installation = 17",
-        "installation = 17\nsample_logins = false",
-    );
-    let azure = azure.split_once("[[azure]]").unwrap().1;
-    fs::write(root.join("github.toml"), github).unwrap();
-    fs::write(root.join("azure.toml"), format!("[[azure]]{azure}")).unwrap();
-    let message = refusal(root, &["--config", "github.toml"]);
-    for part in [
-        "GitHub",
-        "fern",
-        "app_issuer and app_public_key",
-        "sample_logins",
+    let both = closing(true, true);
+    fs::write(root.join("both.toml"), &both).unwrap();
+    fs::write(
+        root.join("github.toml"),
+        both.split_once("[[azure]]").unwrap().0,
+    )
+    .unwrap();
+    for (file, providers) in [
+        ("both.toml", &["GitHub", "Azure Repos"][..]),
+        ("github.toml", &["GitHub"]),
     ] {
-        assert!(message.contains(part), "{part}: {message}");
-    }
-    let message = refusal(root, &["--config", "azure.toml"]);
-    for part in [
-        "Azure Repos",
-        "garden/closed",
-        "--azure-issuer",
-        "sample_logins",
-    ] {
-        assert!(message.contains(part), "{part}: {message}");
+        let message = refusal(root, &["--config", file]);
+        assert!(message.contains("sample_logins"), "{message}");
+        for provider in ["GitHub", "Azure Repos"] {
+            let named = message.contains(&format!("{provider} has no working login"));
+            assert_eq!(named, providers.contains(&provider), "{message}");
+        }
     }
     fs::create_dir(root.join("pages")).unwrap();
     fs::write(root.join("pages/README.md"), "# Fern\n").unwrap();
