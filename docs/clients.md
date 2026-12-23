@@ -232,6 +232,19 @@ docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0
 This deletes replaced commits for good. Never do it while Azforge is running: a
 push at the same moment could lose data.
 
+A push can be as large as you like. To refuse large ones, start with
+`--max-push-size 2g` or set `AZFORGE_MAX_PUSH_SIZE=2g`. It counts what the client
+sends in one push, so the repository itself can grow larger. Git shows the client
+why it refused. The client still sends the whole push before it sees that, but
+Azforge doesn't store the rest.
+
+**On a server that several people share, give the container a memory limit**, for
+example `docker run --memory 4g`. Azforge and Git then can't take the memory that
+other programs on the machine need. If they reach it, Linux stops Git or Azforge,
+so the request fails or the container stops. Git needs most of it for tidying up
+and for cloning large repositories, so try your largest one before you choose a
+limit.
+
 On GitHub lists, follow the `Link` header with `rel="next"` or `rel="last"`. Branches
 and commits default to 30 entries. Use `per_page` (up to 100) and `page`
 to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
