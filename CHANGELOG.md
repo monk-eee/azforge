@@ -2,32 +2,19 @@
 
 ## Unreleased
 
-- On Windows, killing Azforge while Git starts no longer leaves a suspended
-  `git.exe` holding the server's output pipes open.
-- The Git and REST port now answers only to names it knows. IP addresses,
-  `localhost`, container names and your configured names still work. Add
-  others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
-- Both ports refuse requests sent by web pages from other sites.
-- `--tls-replace` makes a new generated certificate and trust file and keeps
-  your repositories and tokens. Use it to change the names on a directly
-  trusted certificate or replace an expired one. Running clients need the new
-  trust file. On 0.1.0, [delete two files instead](https://github.com/monk-eee/azforge/blob/main/docs/clients.md#replace-a-generated-certificate).
-- `--tls-self-signed` accepts wildcard names such as
-  `--tls-host '*.example.com'`. If you pass more than 64 `--tls-host` names,
-  the error suggests a wildcard.
-- `--tls-cert` and `--tls-key` can be links or sit in a linked folder, such as
-  `/tmp` on macOS.
-- On Linux and macOS, Azforge warns at startup if other users can read the
-  HTTPS key you supply.
-- Azforge says when the public sample logins work on your own repositories. Set
-  `sample_logins` for either provider, or `--sample-logins` with `--import`, to
-  keep them without the message or turn them off.
-- Files that Git leaves unfinished when it is killed are removed at the next
-  start. Your repositories are not affected. Don't start Azforge while you run
-  your own Git command on its data directory: it could remove that command's
-  unfinished files too.
-- Azforge no longer stops answering when nothing reads its stderr. Imports log
-  one line in total instead of two for each repository.
+- On Windows, a clone or fetch no longer fails, or misses a branch or tag, while
+  Git is packing refs. If the list still isn't complete after a few retries, the
+  client gets `503` and can try again.
+- Issuing or revoking a GitHub installation token no longer slows down when
+  thousands are live. To go back to an older version afterwards, stop Azforge
+  normally first. If it was killed, an older version may refuse to start; start
+  this version once more and stop it normally.
+
+## 0.1.1
+
+This release limits who can talk to Azforge, lets you replace an HTTPS
+certificate without losing repositories, and fixes hangs and leftovers after a
+kill.
 
 ### Upgrading from 0.1.0
 
@@ -54,6 +41,57 @@ Your data and configuration files work as they are.
   can do. If `sample_logins = false` leaves nobody able to log in to anything,
   Azforge now stops with an explanation. If only GitHub or only Azure Repos is
   closed, it starts as before and says which.
+- Recursive GitHub tree listings now come back in GitHub's order: a folder's
+  contents follow the folder itself. The entries are the same, but if a listing
+  has several pages, each page can hold different ones than on 0.1.0.
+- If you run the container with `--network host` and your own `serve` arguments, it now listens on every address. Add `-e AZFORGE_BIND=127.0.0.1` to keep it on this computer.
+
+The FSTOP pack hasn't been tested with 0.1.1 yet.
+
+### Access
+
+- The Git and REST port now answers only to names it knows. IP addresses,
+  `localhost`, container names and your configured names still work. Add
+  others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
+- Both ports refuse requests sent by web pages from other sites.
+- Azforge says when the public sample logins work on your own repositories. Set
+  `sample_logins` for either provider, or `--sample-logins` with `--import`, to
+  keep them without the message or turn them off.
+
+### HTTPS
+
+- `--tls-replace` makes a new generated certificate and trust file and keeps
+  your repositories and tokens. Use it to change the names on a directly
+  trusted certificate or replace an expired one. Running clients need the new
+  trust file. On 0.1.0, [delete two files instead](https://github.com/monk-eee/azforge/blob/v0.1.1/docs/clients.md#replace-a-generated-certificate).
+- `--tls-self-signed` accepts wildcard names such as
+  `--tls-host '*.example.com'`. If you pass more than 64 `--tls-host` names,
+  the error suggests a wildcard.
+- `--tls-cert` and `--tls-key` can be links or sit in a linked folder, such as
+  `/tmp` on macOS.
+- On Linux and macOS, Azforge warns at startup if other users can read the
+  HTTPS key you supply.
+
+### Fixes
+
+- Azforge no longer stops answering when nothing reads its stderr. Imports log
+  one line in total instead of two for each repository.
+- Starting again right after Azforge is killed now works on Linux and macOS. Git
+  may still be finishing a push, so Azforge waits up to 30 seconds and says why.
+  Starting a second Azforge on the same data directory still fails, now with a
+  clear message.
+- Listing every file in a large GitHub repository no longer holds up other
+  requests.
+- Files that Git leaves unfinished when it is killed are removed at the next
+  start. Your repositories are not affected. Don't start Azforge while you run
+  your own Git command on its data directory: it could remove that command's
+  unfinished files too.
+- On Windows, killing Azforge while Git starts no longer leaves a suspended
+  `git.exe` holding the server's output pipes open.
+- The container image keeps listening on its published port when you pass your
+  own `serve` arguments, and a new named volume on `/data` works with Docker.
+- A bare repository you add later is imported with all your cores, even if the
+  others were imported before.
 
 ## 0.1.0
 

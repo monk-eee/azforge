@@ -2,7 +2,10 @@ use crate::{
     Reply,
     api::{Params, json_response},
 };
-use axum::http::{HeaderValue, StatusCode as S};
+use axum::{
+    http::{HeaderValue, StatusCode as S},
+    response::Response,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::digest::{SHA256, digest};
 use serde_json::Value;
@@ -39,7 +42,10 @@ impl Github {
     }
 
     pub fn reply(&self, base: &str, q: &Params, value: Value, total: usize) -> Reply {
-        let mut response = json_response(value)?;
+        self.links(base, q, json_response(value)?, total)
+    }
+
+    pub fn links(&self, base: &str, q: &Params, mut response: Response, total: usize) -> Reply {
         let mut links = Vec::new();
         let mut add = |page: u32, relation: &str| -> Result<(), S> {
             let mut url = reqwest::Url::parse(base).map_err(|_| S::BAD_REQUEST)?;

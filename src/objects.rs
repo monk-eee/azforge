@@ -3,7 +3,7 @@ use axum::http::StatusCode as S;
 use azuniverse_runtime::exec;
 use gix::refs::{file::loose::Reference, packed::Buffer};
 use gix::{ObjectId, Repository, object::Kind};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -150,6 +150,30 @@ fn changed() -> gix::Error {
 }
 
 impl PackedRefs {
+    fn stable_walk<T>(
+        &self,
+        db: &Repository,
+        walk: impl Fn(Option<&Buffer>) -> gix::Result<T>,
+    ) -> Result<T, ReadError> {
+        #[cfg(windows)]
+        let pauses = walk_pauses(db);
+        #[cfg(not(windows))]
+        let pauses = [0; 3].into_iter();
+        retry_with_pauses(pauses, || {
+            let before = self.current(db)?;
+            let result = walk(before.as_deref())?;
+            // Loose files may have been packed and pruned during the walk.
+            // Discard the entire result, including any cursor hash.
+            let after = self.current(db)?;
+            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
+            {
+                return Err(changed());
+            }
+            Ok(result)
+        })
+    }
+
     // File IDs can be reused, and some drives don't have stable ones, so two
     // files written within one timestamp tick can share a stamp. Read the file
     // each time until its stamp has outlived a tick; any later file then differs.
@@ -177,20 +201,80 @@ impl PackedRefs {
     }
 }
 
+// Git removes a branch's folder too once it is empty, and until that is done
+// Windows may refuse to open it. Skip what can't be read: at worst the count
+// stops falling, and the walk gives up as it would without counting.
+#[cfg(windows)]
+fn loose_count(mut dirs: Vec<PathBuf>) -> usize {
+    let mut remaining = 0;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.map_while(Result::ok) {
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(meta) if !crate::import::plain(&meta) => {}
+                Ok(meta) if meta.is_dir() => dirs.push(path),
+                Ok(_) if path.extension().is_none_or(|ext| ext != "lock") => remaining += 1,
+                _ => {}
+            }
+        }
+    }
+    remaining
+}
+
+// How long one walk may wait for Git outside Azforge to finish packing. While
+// clients fetched, packing 10,000 loose refs took up to 8 seconds on a hosted
+// Windows disk, so this leaves about twice that for a slower one. Without an
+// end, branches that come and go could keep a reader waiting for ever.
+#[cfg(windows)]
+const PACKING_WAIT: Duration = Duration::from_secs(15);
+
+// Git removes the packed loose files one at a time. After the fixed pauses,
+// wait on only while fewer are left; never use the count to check a listing.
+#[cfg(windows)]
+fn walk_pauses(db: &Repository) -> impl Iterator<Item = u64> {
+    const PAUSE: u64 = 800;
+    let start = Instant::now();
+    let mut previous = usize::MAX;
+    [1, 10, 50, 100, 200, 400]
+        .into_iter()
+        .chain(std::iter::from_fn(move || {
+            let remaining = loose_count(vec![db.git_dir().join("refs")]);
+            if remaining >= previous
+                || start.elapsed() + Duration::from_millis(PAUSE) > PACKING_WAIT
+            {
+                return None;
+            }
+            previous = remaining;
+            Some(PAUSE)
+        }))
+}
+
 fn retry<T>(read: impl Fn() -> gix::Result<T>) -> Result<T, ReadError> {
-    for pause in [1, 10, 50, 0] {
+    retry_with_pauses([1, 10, 50].into_iter(), read)
+}
+
+fn retry_with_pauses<T>(
+    mut pauses: impl Iterator<Item = u64>,
+    read: impl Fn() -> gix::Result<T>,
+) -> Result<T, ReadError> {
+    loop {
         let error = match read() {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
         match error.downcast_any_ref::<io::Error>().map(io::Error::kind) {
             Some(io::ErrorKind::NotFound | io::ErrorKind::Interrupted) => {}
-            // Windows won't open a deleted file until its last reader is done.
-            // Without a pause every attempt can land in that same moment.
-            Some(io::ErrorKind::PermissionDenied) if cfg!(windows) => {
-                std::thread::sleep(Duration::from_millis(pause));
-            }
+            Some(io::ErrorKind::PermissionDenied) if cfg!(windows) => {}
             _ => return Err(error.into()),
+        }
+        let Some(pause) = pauses.next() else {
+            break;
+        };
+        if cfg!(windows) {
+            std::thread::sleep(Duration::from_millis(pause));
         }
     }
     crate::log::line("Git references kept changing during a read");
@@ -261,6 +345,37 @@ fn packed_ref(db: &Repository, packed: &PackedRefs, exact: &str) -> gix::Result<
         .try_find(exact)?
         .filter(|r| r.name.as_bstr() == exact)
         .map(|r| r.target()))
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+fn a_large_walk_extends_its_backoff_only_while_files_disappear() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let db = gix::init_bare(temp.path()).unwrap();
+    let path = temp.path().join("refs/heads/topic");
+    std::fs::create_dir_all(&path).unwrap();
+    let team = temp.path().join("refs/heads/team-1");
+    std::fs::create_dir_all(&team).unwrap();
+    std::fs::write(team.join("first"), "1".repeat(40)).unwrap();
+    std::fs::write(path.join("second"), "2".repeat(40)).unwrap();
+    // Windows refuses to open this one, as it may while Git removes a folder.
+    let closed = temp.path().join("refs/heads/closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    let _held = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS opens a folder.
+        .open(&closed)
+        .unwrap();
+    assert!(std::fs::read_dir(&closed).is_err());
+    let mut retries = walk_pauses(&db);
+    assert!(retries.nth(6).is_some());
+    std::fs::remove_dir_all(&team).unwrap();
+    assert_eq!(loose_count(vec![path, team]), 1);
+    assert!(retries.next().is_some());
+    assert!(retries.next().is_none());
 }
 
 #[cfg(windows)]
@@ -409,6 +524,52 @@ pub struct RefPage {
     pub total: usize,
 }
 
+#[cfg(windows)]
+pub(crate) async fn advertised_names(
+    repo: &Repo,
+    include: impl Fn(&[u8]) -> bool + Send + 'static,
+) -> Result<std::collections::HashSet<Vec<u8>>, S> {
+    use gix::prelude::ReferenceExt;
+    let cache = repo.packed_refs.clone();
+    let default = format!("refs/heads/{}", repo.default_branch);
+    repo.read(move |db| {
+        cache.stable_walk(db, |packed| {
+            let mut names = std::collections::HashSet::new();
+            for row in db
+                .refs
+                .iter_packed(packed)
+                .map_err(gix::Error::from_error)?
+            {
+                let mut row = row?.attach(db);
+                let name = row.name().as_bstr();
+                let head = name == default.as_bytes() && include(b"HEAD");
+                let listed = include(name);
+                if !head && !listed {
+                    continue;
+                }
+                let original = name.to_vec();
+                // Git omits dangling symrefs. A read error is not a dangling ref.
+                if row.try_id().is_none()
+                    && let Err(error) = row.follow_to_object_packed(packed)
+                {
+                    if error.is_not_found() {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if listed {
+                    names.insert(original);
+                }
+                if head {
+                    names.insert(b"HEAD".to_vec());
+                }
+            }
+            Ok(names)
+        })
+    })
+    .await
+}
+
 pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Result<RefPage, S> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use ring::digest::{Context, SHA256};
@@ -418,10 +579,8 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
     let guard = repo.ref_files.clone().read_owned().await;
     repo.read(move |db| {
         let _guard = &guard;
-        retry(|| {
+        cache.stable_walk(db, |packed| {
             use gix::prelude::ReferenceExt;
-            let before = cache.current(db)?;
-            let packed = before.as_deref();
             let mut rows = Vec::new();
             let mut index = 0;
             let mut hash = Context::new(&SHA256);
@@ -453,14 +612,6 @@ pub async fn refs(repo: &Repo, prefix: &str, start: usize, take: usize) -> Resul
                     rows.push((name, sha.to_string()));
                 }
                 index += 1;
-            }
-            // Loose files may have been packed and pruned during the walk.
-            // Discard the page, including its cursor hash.
-            let after = cache.current(db)?;
-            if before.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
-                != after.as_deref().map(<_ as AsRef<[u8]>>::as_ref)
-            {
-                return Err(changed());
             }
             Ok(RefPage {
                 rows,
@@ -494,6 +645,123 @@ pub async fn entry(repo: &Repo, sha: &str, path: &str) -> Result<(String, &'stat
     .await
 }
 
+#[derive(serde::Serialize)]
+struct Entry<'a> {
+    kind: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lossy: bool,
+    mode: &'a str,
+    name: &'a str,
+    path: &'a str,
+    sha: String,
+    r#type: &'a str,
+}
+
+/// A directory being read, and how far.
+#[derive(Clone)]
+struct Level {
+    prefix: Arc<str>,
+    lossy: bool,
+    data: Arc<Vec<u8>>,
+    read: usize,
+}
+
+/// Lists entries in Git's order, which GitHub also uses: what a directory
+/// contains comes straight after it. It remembers only the directories it is
+/// inside, so a copy stays small however many entries are left.
+#[derive(Clone)]
+struct Walk {
+    base: String,
+    recursive: bool,
+    skip: usize,
+    take: usize,
+    total: usize,
+    taken: usize,
+    enter: Option<(Arc<str>, ObjectId, bool)>,
+    levels: Vec<Level>,
+}
+
+impl Walk {
+    fn new(root: ObjectId, base: &str, recursive: bool, skip: usize, take: usize) -> Self {
+        Self {
+            base: base.to_owned(),
+            recursive,
+            skip,
+            take,
+            total: 0,
+            taken: 0,
+            enter: Some(("".into(), root, false)),
+            levels: Vec::new(),
+        }
+    }
+
+    /// Visits one entry. Returns false when none are left.
+    fn step(
+        &mut self,
+        db: &Repository,
+        mut row: impl FnMut(&Entry<'_>) -> serde_json::Result<()>,
+    ) -> Result<bool, ReadError> {
+        if let Some((prefix, oid, lossy)) = self.enter.take() {
+            let tree = db
+                .try_find_object(oid)?
+                .ok_or(ReadError::ObjectMissing)?
+                .peel_to_tree()?;
+            self.levels.push(Level {
+                prefix,
+                lossy,
+                data: Arc::new(tree.detach().data),
+                read: 0,
+            });
+        }
+        let Some(level) = self.levels.last_mut() else {
+            return Ok(false);
+        };
+        let rest = &level.data[level.read..];
+        let mut entries = gix::objs::TreeRefIter::from_bytes(rest, db.object_hash());
+        let Some(entry) = entries.next() else {
+            self.levels.pop();
+            return Ok(true);
+        };
+        let entry = entry?;
+        level.read += rest.len() - entries.remaining_bytes().len();
+        self.total += 1;
+        let wanted = self.total > self.skip && self.taken < self.take;
+        if !self.recursive && !wanted {
+            return Ok(true);
+        }
+        let mode = entry.mode;
+        let filename = String::from_utf8_lossy(entry.filename);
+        let lossy = level.lossy || matches!(filename, std::borrow::Cow::Owned(_));
+        let name = format!("{}{filename}", level.prefix);
+        if self.recursive && mode.is_tree() {
+            self.enter = Some((format!("{name}/").into(), entry.oid.to_owned(), lossy));
+        }
+        if !wanted {
+            return Ok(true);
+        }
+        let (kind, object) = if mode.is_tree() {
+            ("dir", "tree")
+        } else if mode.is_commit() {
+            ("submodule", "commit")
+        } else {
+            ("file", "blob")
+        };
+        let full = (!self.base.is_empty()).then(|| format!("{}/{name}", self.base));
+        row(&Entry {
+            kind,
+            lossy,
+            mode: &format!("{:0>6}", mode.as_bytes(&mut [0; 6]).to_string()),
+            name: &name,
+            path: full.as_deref().unwrap_or(&name),
+            sha: entry.oid.to_string(),
+            r#type: object,
+        })
+        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        self.taken += 1;
+        Ok(true)
+    }
+}
+
 pub async fn tree(
     repo: &Repo,
     root: &str,
@@ -502,35 +770,61 @@ pub async fn tree(
     skip: usize,
     take: usize,
 ) -> Result<(Vec<Value>, usize), S> {
-    let oid = id(root)?;
-    let path = path.to_owned();
-    repo.read(move |db|{
-        let mut total=0;
-        let mut items=Vec::new();
-        let mut pending=vec![(String::new(),oid,false)];
-        while let Some((prefix,oid,parent_lossy))=pending.pop() {
-            let tree=db.try_find_object(oid)?.ok_or(ReadError::ObjectMissing)?.peel_to_tree()?;
-            let mut children=Vec::new();
-            for entry in tree.iter(){
-                let entry=entry?;
-                total+=1;
-                if !recursive && (total<=skip || items.len()==take){continue;}
-                let mode=entry.mode();
-                let filename=String::from_utf8_lossy(entry.filename());
-                let lossy=parent_lossy || matches!(filename,std::borrow::Cow::Owned(_));
-                let name=format!("{prefix}{filename}");
-                let full=if path.is_empty(){name.clone()}else{format!("{path}/{name}")};
-                let dir=mode.is_tree();
-                if recursive && dir {children.push((format!("{name}/"),entry.object_id(),lossy));}
-                if total<=skip || items.len()==take{continue;}
-                let (kind,object)=if dir {("dir","tree")}else if mode.is_commit(){("submodule","commit")}else{("file","blob")};
-                let mode=format!("{:0>6}",mode.as_bytes(&mut [0;6]).to_string());
-                let mut item=json!({"path":full,"name":name,"kind":kind,"type":object,"mode":mode,"sha":entry.id().to_string()});
-                if lossy{item["lossy"]=true.into();}
-                items.push(item);
-            }
-            pending.extend(children.into_iter().rev());
+    let start = Walk::new(id(root)?, path, recursive, skip, take);
+    repo.read(move |db| {
+        let mut walk = start.clone();
+        let mut items = Vec::new();
+        while walk.step(db, |entry| {
+            items.push(serde_json::to_value(entry)?);
+            Ok(())
+        })? {}
+        Ok((items, walk.total))
+    })
+    .await
+}
+
+// Long enough that a turn costs far more than starting it.
+const TURN: Duration = Duration::from_millis(2);
+
+/// The same rows as JSON text, separated by commas. Async workers would hold
+/// up every other request while they turn thousands of rows into text, so do
+/// that here too. Take turns, because one blocking thread can be all there is.
+pub async fn tree_json(
+    repo: &Repo,
+    root: &str,
+    recursive: bool,
+    skip: usize,
+    take: usize,
+    mut body: Vec<u8>,
+) -> Result<(Vec<u8>, usize), S> {
+    let mut walk = Walk::new(id(root)?, "", recursive, skip, take);
+    loop {
+        let start = walk;
+        let (next, rows, more) = repo
+            .read(move |db| {
+                // A failed attempt is repeated from here, without its rows.
+                let (mut walk, mut rows) = (start.clone(), Vec::new());
+                let begun = Instant::now();
+                // Always get somewhere, however slow the machine is.
+                let more = loop {
+                    let first = walk.taken == 0;
+                    let more = walk.step(db, |entry| {
+                        if !first {
+                            rows.push(b',');
+                        }
+                        serde_json::to_writer(&mut rows, entry)
+                    })?;
+                    if !more || begun.elapsed() >= TURN {
+                        break more;
+                    }
+                };
+                Ok((walk, rows, more))
+            })
+            .await?;
+        body.extend_from_slice(&rows);
+        if !more {
+            return Ok((body, next.total));
         }
-        Ok((items,total))
-    }).await
+        walk = next;
+    }
 }

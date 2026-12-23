@@ -1,6 +1,6 @@
 [package]
 name = "azforge"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Local GitHub and Azure Repos emulation backed by Git"
 repository = "https://github.com/monk-eee/azforge"

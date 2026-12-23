@@ -22,6 +22,9 @@ use tokio::{
     sync::{RwLock, mpsc},
 };
 
+#[cfg(windows)]
+mod advertisement;
+
 #[derive(Clone)]
 pub struct Repo {
     definition: crate::catalog::Definition,
@@ -29,7 +32,7 @@ pub struct Repo {
     pub(crate) objects: Arc<gix::ThreadSafeRepository>,
     pub(crate) ref_files: Arc<RwLock<()>>,
     pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
-    store_lock: Arc<std::fs::File>,
+    store_lock: Arc<StoreLock>,
     push: Arc<RwLock<()>>,
     transfers: Arc<RwLock<()>>,
     uploads: Arc<RwLock<()>>,
@@ -69,12 +72,54 @@ data 10
 done
 ";
 
-fn lock_store(root: &Path) -> io::Result<std::fs::File> {
-    use std::fs;
-    if !fs::symlink_metadata(root)?.is_dir() {
+// Git writers inherit `writers`, so they keep it after the server is killed.
+// They never get `_server`: if that one is held, an Azforge is running.
+struct StoreLock {
+    writers: std::fs::File,
+    _server: std::fs::File,
+}
+
+// A kill leaves Git finishing its current push or maintenance, usually for a
+// few seconds.
+const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+// Long enough for a server that is already exiting to let go.
+const SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn lock_store(root: &Path, limit: std::time::Duration) -> io::Result<StoreLock> {
+    const HOLDER: &str =
+        "Git finishing its work after Azforge was killed, or by a running Azforge 0.1.0";
+    if !std::fs::symlink_metadata(root)?.is_dir() {
         return Err(io::Error::other("expected a dedicated data directory"));
     }
-    let path = root.join(".azforge-lock");
+    let server = lock_file(root, ".azforge-server-lock")?;
+    if !lock_within(&server, SERVER_WAIT, || ())? {
+        return Err(io::Error::other(
+            "another Azforge is using it. Stop that one or choose a different directory",
+        ));
+    }
+    let writers = lock_file(root, ".azforge-lock")?;
+    let seconds = limit.as_secs();
+    let waiting = || {
+        crate::log::line(format!(
+            "data directory {} is in use by {HOLDER}; waiting up to {seconds} seconds",
+            root.display()
+        ));
+    };
+    if !lock_within(&writers, limit, waiting)? {
+        return Err(io::Error::other(format!(
+            "still in use by {HOLDER}, after waiting {seconds} seconds. Stop that Azforge, or try again shortly"
+        )));
+    }
+    crate::import::recover(root)?;
+    Ok(StoreLock {
+        writers,
+        _server: server,
+    })
+}
+
+fn lock_file(root: &Path, name: &str) -> io::Result<std::fs::File> {
+    use std::fs;
+    let path = root.join(name);
     if let Err(e) = fs::File::create_new(&path)
         && e.kind() != io::ErrorKind::AlreadyExists
     {
@@ -83,10 +128,29 @@ fn lock_store(root: &Path) -> io::Result<std::fs::File> {
     if !fs::symlink_metadata(&path)?.is_file() {
         return Err(io::Error::other("invalid data lock"));
     }
-    let file = fs::File::open(path)?;
-    file.try_lock()?;
-    crate::import::recover(root)?;
-    Ok(file)
+    fs::File::open(path)
+}
+
+fn lock_within(
+    file: &std::fs::File,
+    limit: std::time::Duration,
+    waiting: impl FnOnce(),
+) -> io::Result<bool> {
+    use std::{fs::TryLockError, time::Instant};
+    let deadline = Instant::now() + limit;
+    let mut waiting = Some(waiting);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Ok(false),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if let Some(waiting) = waiting.take() {
+            waiting();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 // Share the cores between imports that run together. One thread each is as
@@ -121,7 +185,7 @@ pub async fn seed(
     let bare = ids(|source| matches!(source, crate::import::Source::Bare(_)));
     let (store_lock, new, imports) = exec::spawn_blocking(move || {
         // Locking also clears away imports that never finished.
-        let lock = lock_store(&path)?;
+        let lock = lock_store(&path, STORE_WAIT)?;
         let new = not_imported(&path, &every);
         Ok::<_, io::Error>((lock, new, not_imported(&path, &bare)))
     })
@@ -163,7 +227,7 @@ pub async fn seed(
 async fn open(
     root: &Path,
     mut definition: crate::catalog::Definition,
-    store_lock: Arc<std::fs::File>,
+    store_lock: Arc<StoreLock>,
     threads: usize,
 ) -> io::Result<Repo> {
     let id = &definition.id;
@@ -200,7 +264,7 @@ async fn open(
                     "--quiet",
                     "--done",
                 ],
-                Some(&store_lock),
+                Some(&store_lock.writers),
                 false,
             )
             .await?;
@@ -217,7 +281,7 @@ async fn open(
             }
         }
         if let Some(crate::import::Source::Bare(path)) = &definition.source {
-            let branch = crate::bare::import(path, staging.path(), &store_lock, threads)
+            let branch = crate::bare::import(path, staging.path(), &store_lock.writers, threads)
                 .await
                 .map_err(crate::import::at(path))?;
             fs::write(
@@ -225,6 +289,10 @@ async fn open(
                 format!("ref: refs/heads/{branch}\n"),
             )
             .await?;
+            // Pruning thousands of imported loose refs can take seconds on
+            // Windows. Do it on the staged copy, before readers need the lock.
+            #[cfg(windows)]
+            run(staging.path(), &["pack-refs", "--all"], &[]).await?;
         }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
         publish(staging.path(), &dir).await?;
@@ -735,6 +803,16 @@ async fn response_body(
     Ok(Body::from_stream(stream))
 }
 
+// A queued writer blocks later readers. Listings normally take well under a
+// second, so after three one has stalled: let new ones in and leave packing to
+// the next push.
+#[cfg(windows)]
+async fn packing_turn(lock: &RwLock<()>) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), lock.write())
+        .await
+        .ok()
+}
+
 impl Repo {
     async fn clean_abandoned(&self) -> io::Result<()> {
         use std::sync::atomic::Ordering;
@@ -765,7 +843,7 @@ impl Repo {
 
     async fn maintenance(&self, args: &[&str]) -> io::Result<()> {
         let (mut child, stdin, mut stdout) =
-            spawn(&self.dir, args, Some(&self.store_lock), false).await?;
+            spawn(&self.dir, args, Some(&self.store_lock.writers), false).await?;
         drop(stdin);
         let status = tokio::select! {
             () = self.background_stop.wait() => {
@@ -799,7 +877,16 @@ impl Repo {
                 // A ref walk opens packed-refs before the loose files. Don't
                 // let pack-refs remove a loose file halfway through that walk.
                 // Normal pushes, blob reads and object repacking stay concurrent.
-                if let Ok(_exclusive) = repo.ref_files.try_write() {
+                // Queue behind existing Windows listings, rather than skipping
+                // packing indefinitely while new fetches keep arriving.
+                #[cfg(windows)]
+                let turn = tokio::select! {
+                    () = repo.background_stop.wait() => return Ok(()),
+                    guard = packing_turn(&repo.ref_files) => guard,
+                };
+                #[cfg(not(windows))]
+                let turn = repo.ref_files.try_write().ok();
+                if let Some(_exclusive) = turn {
                     repo.maintenance(&["maintenance", "run", "--auto", "--task=pack-refs"])
                         .await?;
                 }
@@ -942,6 +1029,23 @@ impl Repo {
             ("cache-control", "no-store".into()),
         ];
         let writer = write && !advertise;
+        #[cfg(windows)]
+        let mut input = input;
+        #[cfg(windows)]
+        if !write && advertise != v2 {
+            let request = if advertise {
+                Some(Vec::new())
+            } else {
+                tokio::time::timeout(IDLE, input.take_listing())
+                    .await
+                    .map_err(|_| S::REQUEST_TIMEOUT)??
+            };
+            if let Some(request) = request {
+                crate::auth::authorize(&app, self, &token, false).await?;
+                let body = advertisement::checked(self, &args, request, output).await?;
+                return Ok((headers, body).into_response());
+            }
+        }
         // This guard tracks detached tasks only for shutdown, never recovery.
         let transfer = self.transfers.clone().read_owned().await;
         let upload = if writer {
@@ -959,7 +1063,7 @@ impl Repo {
             let (mut child, stdin, stdout) = spawn(
                 &repo.dir,
                 &args,
-                writer.then_some(repo.store_lock.as_ref()),
+                writer.then_some(&repo.store_lock.writers),
                 v2,
             )
             .await
@@ -1057,6 +1161,34 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_listing_does_not_block_later_readers_behind_packing() {
+        let lock = RwLock::new(());
+        let _stalled = lock.read().await;
+        let start = tokio::time::Instant::now();
+        let (turn, _later) = tokio::join!(biased; packing_turn(&lock), lock.read());
+        assert!(turn.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_store_that_stays_locked_says_what_may_hold_it() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let held = std::fs::File::create(dir.path().join(".azforge-lock"))?;
+        held.try_lock()?;
+        let error = lock_store(dir.path(), Duration::ZERO)
+            .err()
+            .ok_or_else(|| io::Error::other("took a held lock"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("still in use by Git finishing its work")
+        );
+        drop(held);
+        lock_store(dir.path(), Duration::ZERO).map(drop)
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_reader_keeps_streaming_but_a_full_channel_times_out() -> io::Result<()> {

@@ -1,0 +1,57 @@
+name: Mac alert
+
+# Pull requests skip the Mac checks, so a Mac failure first shows up on main.
+on:
+  workflow_run:
+    workflows: [Repository checks]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  checks: read
+  issues: write
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Open or update an issue if the Mac job didn't pass on main
+        run: |
+          set -euo pipefail
+          read -r id result url < <(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "Rust (macos-15-intel)") | "\(.id) \(.conclusion) \(.html_url)"') ||
+            { echo "::error::Run $RUN_ID has no Mac job. Was it renamed?"; exit 1; }
+          title="Mac checks failed on main"
+          case "$result" in
+            success) exit 0 ;;
+            cancelled)
+              # GitHub also records a hang and a missing Mac as cancelled. Only the annotation differs.
+              why=$(gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message')
+              case "$why" in
+                *"run was canceled by"*) echo "Cancelled by hand"; exit 0 ;;
+                *"exceeded the maximum execution time"*) what="ran over its time limit, so something probably hung" ;;
+                *"not acquired by Runner"*)
+                  title="Mac checks didn't run on main"
+                  what="never started, because GitHub had no Mac free. Run \`gh run rerun $RUN_ID --failed\` to try again" ;;
+                *) what="was cancelled, and GitHub doesn't say why" ;;
+              esac ;;
+            *) what="ended with: $result" ;;
+          esac
+          body="The Mac job for $COMMIT on main $what. $url"
+          issue=$(gh issue list --state open --author "app/github-actions" --limit 100 --json number,title |
+            jq --arg title "$title" '[.[] | select(.title == $title)][0].number // empty')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --assignee "$GITHUB_REPOSITORY_OWNER" --body "$body
+
+          Pull requests skip the Mac checks, so main is where problems show up. A release can't be published until they pass on its commit. Close this issue once they pass on main again."
+          fi

@@ -35,6 +35,10 @@ even when the filesystem isn't, and a different Unicode form or a trailing
 dot is a different name. If Git replaces refs during a read, Azforge tries
 up to four times, then returns `503` rather than an older value.
 
+Only one Azforge can use a data directory at a time. If you kill Azforge on
+Linux or macOS during a push, Git keeps the directory until it finishes. The
+next start waits up to 30 seconds for it, then stops with an explanation.
+
 On Windows, Azforge needs Git for Windows 2.48.1 or newer on its `PATH` and
 won't start with an older one. Older versions can't tidy up a repository
 while Azforge has it open. This applies only to the Git that Azforge runs,
@@ -42,6 +46,20 @@ not to the Git that clones and pushes. We recommend a local NTFS drive for
 the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
+
+On Windows, Git can leave a branch or tag out of its list, or list it with an
+all-zero ID, while another Git process packs refs. Azforge checks each list
+before sending it, so a client can't delete its copy of a branch because of an
+incomplete answer. If a list is wrong, Azforge asks Git once more, then returns
+`503`. Try again. Branches that come and go during the check are fine, and so
+are empty repositories. The list isn't a snapshot of one moment.
+
+Azforge packs refs after a push, and lets running lists finish first. If it
+can't start within three seconds, it leaves packing to the next push. If your
+own Git command is packing the data directory, a list can wait up to 15 seconds
+each time it reads the refs, as long as packing makes progress. A Git v2 request
+for the list can be at most 1 MiB, which is about 20,000 branch names. Fetches
+and pushes have no such limit.
 
 On Windows, Azforge starts in its own job so its Git processes exit even
 if you forcibly stop the server during a Git launch. A launcher can put
@@ -135,9 +153,10 @@ docker run --rm -p 127.0.0.1:10070:10070 \
   -e AZFORGE_CONFIG=/seed/azforge.toml "$AZFORGE_IMAGE"
 ```
 
-This discards pushes when the container exits. To keep them, mount a
-separate directory writable by UID 65534 at `/data` and add
-`-e AZFORGE_DATA_DIR=/data`. Never use the input mount for data.
+This discards pushes when the container exits. To keep them, add
+`-v azforge-data:/data -e AZFORGE_DATA_DIR=/data`. If you mount a folder
+instead of a named volume, UID 65534 must be able to write to it. Never use
+the input mount for data.
 For a fixed startup command without a mount, use the
 [FSTOP image example](../fstop/README.md#bring-your-own-repositories).
 
@@ -334,8 +353,9 @@ docker run --rm --network isolated-fixtures -p 127.0.0.1:10070:10070 \
   azforge:local
 ```
 
-An image that explicitly starts `serve --bind 0.0.0.0` overrides
-`AZFORGE_BIND`. Keep admin on its private listener. To require signed
+The image sets `AZFORGE_BIND=0.0.0.0`, because a published port can't reach a
+server on the container's loopback address. The native binary listens on
+`127.0.0.1` unless you say otherwise. Keep admin on its private listener. To require signed
 GitHub App requests, mount only the synthetic public key and set both
 `AZFORGE_GITHUB_APP_PUBLIC_KEY` and `AZFORGE_GITHUB_APP_ISSUER`.
 
@@ -571,7 +591,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.0
+## Unsupported in 0.1.1
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery
