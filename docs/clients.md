@@ -214,7 +214,7 @@ to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
 For Azure commits, use `$skip` and `$top`.
 A page of commits can hold up to 64 MiB of text. Ordinary ones are far smaller:
 1,000 commits of the Linux kernel have under 2 MiB. Above the limit you get `422`
-and a hint to ask for fewer. The server needs several times that size while it
+and a hint to ask for fewer. The server needs about twice that size while it
 prepares a page. Azure batches of more than 1,000 commits are sent as Git finds
 them and have no such limit in total.
 GitHub `/git/refs/heads` and `/git/matching-refs/{ref}` return the whole

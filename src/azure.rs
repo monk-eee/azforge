@@ -64,8 +64,10 @@ fn metadata(app: &Forge, repo: &Repo) -> Value {
 pub fn repository_url(app: &Forge, repo: &Repo) -> String {
     format!("{}{}", app.azure_public_url, repo.route)
 }
-pub fn list(values: Vec<Value>) -> Reply {
-    json_response(json!({"count":values.len(),"value":values}))
+pub fn list(values: impl IntoIterator<Item = Value, IntoIter: ExactSizeIterator>) -> Reply {
+    let rows = values.into_iter();
+    let start = format!("{{\"count\":{},\"value\":[", rows.len());
+    crate::api::json_rows(&start, rows, "]}")
 }
 
 async fn tree_list(
@@ -158,11 +160,13 @@ pub async fn locations(app: &Forge, path: &str, token: &str) -> Reply {
         ),
         ("fb93c0db-47ed-4a31-8c20-47552878fb44", "items", "items", 1),
     ];
-    list(resources.into_iter().map(|(id, name, suffix, version)| json!({
-        "id":id, "area":"git", "resourceName":name, "resourceVersion":version,
-        "minVersion":"7.1", "maxVersion":"7.1", "releasedVersion":"7.1",
-        "routeTemplate":format!("{{project}}/_apis/git/repositories/{{repositoryId}}/{suffix}")
-    })).collect())
+    list(resources.into_iter().map(|(id, name, suffix, version)| {
+        json!({
+            "id":id, "area":"git", "resourceName":name, "resourceVersion":version,
+            "minVersion":"7.1", "maxVersion":"7.1", "releasedVersion":"7.1",
+            "routeTemplate":format!("{{project}}/_apis/git/repositories/{{repositoryId}}/{suffix}")
+        })
+    }))
 }
 
 pub async fn read(
@@ -223,11 +227,11 @@ pub async fn read(
                     .into_iter()
                     .filter(|r| seen.insert(&r.project_id))
                     .map(project)
-                    .collect(),
+                    .collect::<Vec<_>>(),
             );
         }
         ["git", "repositories"] => {
-            return list(visible.into_iter().map(|r| metadata(app, r)).collect());
+            return list(visible.into_iter().map(|r| metadata(app, r)));
         }
         ["git", "repositories", _, rest @ ..] => rest,
         _ => return Err(S::NOT_FOUND),
@@ -300,8 +304,7 @@ pub async fn read(
             let mut response = list(
                 page.rows
                     .into_iter()
-                    .map(|(name, sha)| json!({"name":name,"objectId":sha}))
-                    .collect(),
+                    .map(|(name, sha)| json!({"name":name,"objectId":sha})),
             )?;
             if page.more {
                 let fingerprint = page.snapshot;
@@ -424,7 +427,7 @@ pub async fn read(
             let commits =
                 browse::filtered(repo, &sha, top, skip, filter("itemPath")?, &filters).await?;
             let url = repository_url(app, repo);
-            list(commits.iter().map(|c| c.azure(&url)).collect())
+            list(commits.into_iter().map(|c| c.azure(&url)))
         }
         _ => Err(S::NOT_FOUND),
     }

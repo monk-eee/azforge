@@ -440,7 +440,7 @@ pub async fn batch(app: &crate::Forge, repo: &Repo, q: &Params, b: Batch) -> Rep
         browse::filtered(repo, &sha, top, skip, path, &filters).await?
     };
     let url = azure::repository_url(app, repo);
-    azure::list(commits.iter().map(|c| c.azure(&url)).collect())
+    azure::list(commits.into_iter().map(|c| c.azure(&url)))
 }
 
 async fn whole(
