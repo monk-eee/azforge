@@ -666,6 +666,40 @@ struct Level {
     read: usize,
 }
 
+/// Directories that a listing has read. Many can be identical, and reading each
+/// of them from disk again is slow, most of all outside a pack.
+#[derive(Default)]
+struct Seen {
+    trees: gix::hashtable::HashMap<ObjectId, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl Seen {
+    // Room for a few thousand small directories. More would slow down a listing
+    // in which every directory is different. When it is full, start again.
+    const LIMIT: usize = 256 * 1024;
+
+    fn read(&mut self, db: &Repository, oid: ObjectId) -> Result<Arc<Vec<u8>>, ReadError> {
+        if let Some(data) = self.trees.get(&oid) {
+            return Ok(data.clone());
+        }
+        let tree = db
+            .try_find_object(oid)?
+            .ok_or(ReadError::ObjectMissing)?
+            .peel_to_tree()?;
+        let data = Arc::new(tree.detach().data);
+        let cost = data.len() + size_of::<(ObjectId, Vec<u8>)>();
+        if cost <= Self::LIMIT {
+            if self.bytes + cost > Self::LIMIT {
+                *self = Self::default();
+            }
+            self.bytes += cost;
+            self.trees.insert(oid, data.clone());
+        }
+        Ok(data)
+    }
+}
+
 /// Lists entries in Git's order, which GitHub also uses: what a directory
 /// contains comes straight after it. It remembers only the directories it is
 /// inside, so a copy stays small however many entries are left.
@@ -679,6 +713,7 @@ struct Walk {
     taken: usize,
     enter: Option<(Arc<str>, ObjectId, bool)>,
     levels: Vec<Level>,
+    seen: Arc<Mutex<Seen>>,
 }
 
 impl Walk {
@@ -692,6 +727,7 @@ impl Walk {
             taken: 0,
             enter: Some(("".into(), root, false)),
             levels: Vec::new(),
+            seen: Arc::default(),
         }
     }
 
@@ -702,14 +738,12 @@ impl Walk {
         mut row: impl FnMut(&Entry<'_>) -> serde_json::Result<()>,
     ) -> Result<bool, ReadError> {
         if let Some((prefix, oid, lossy)) = self.enter.take() {
-            let tree = db
-                .try_find_object(oid)?
-                .ok_or(ReadError::ObjectMissing)?
-                .peel_to_tree()?;
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let data = seen.read(db, oid)?;
             self.levels.push(Level {
                 prefix,
                 lossy,
-                data: Arc::new(tree.detach().data),
+                data,
                 read: 0,
             });
         }
