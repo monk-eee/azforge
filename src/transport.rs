@@ -134,25 +134,6 @@ impl Publication {
     }
 }
 
-pub async fn local_admin(req: Request, next: Next) -> Result<Response, S> {
-    let mut hosts = req.headers().get_all("host").iter();
-    let host = hosts
-        .next()
-        .and_then(|h| h.to_str().ok())
-        .ok_or(S::FORBIDDEN)?;
-    let authority = host
-        .parse::<axum::http::uri::Authority>()
-        .map_err(|_| S::FORBIDDEN)?;
-    if hosts.next().is_some()
-        || host.contains('@')
-        || !(authority.host().eq_ignore_ascii_case("localhost")
-            || matches!(authority.host(), "127.0.0.1" | "[::1]"))
-    {
-        return Err(S::FORBIDDEN);
-    }
-    Ok(next.run(req).await)
-}
-
 async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut() -> F) -> T {
     loop {
         match next().await {
@@ -292,6 +273,14 @@ pub struct Input {
     body: Body,
     gzip: bool,
     pub publication: Publication,
+}
+
+/// Git's own HTTP server also insists on this, and web forms can't send it.
+pub fn is_git(headers: &HeaderMap, service: &str) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|kind| kind.to_str().ok()?.strip_prefix("application/x-git-"))
+        .is_some_and(|kind| kind.strip_suffix("-request") == service.strip_prefix("git-"))
 }
 
 pub fn git_body(headers: &HeaderMap, body: Body, publication: Publication) -> Result<Input, S> {

@@ -10,6 +10,7 @@ mod changes;
 mod config;
 mod directory;
 mod git;
+mod hosts;
 mod identity;
 mod import;
 mod objects;
@@ -63,6 +64,9 @@ enum Cli {
         /// Azure Repos clone origin, overriding --public-url
         #[arg(long,value_parser=transport::public_origin)]
         azure_public_url: Option<String>,
+        /// Another host name clients use for this server (repeatable)
+        #[arg(long, value_delimiter = ',', value_parser = hosts::parse)]
+        allowed_host: Vec<String>,
         #[arg(long, alias = "location")]
         data_dir: Option<PathBuf>,
         #[arg(long, conflicts_with = "data_dir")]
@@ -167,6 +171,7 @@ struct Forge {
     github_public_url: String,
     github_api_public_url: String,
     azure_public_url: String,
+    hosts: hosts::Names,
     repos: catalog::Catalog,
     tokens: Arc<RwLock<auth::Tokens>>,
     token_writer: Arc<Mutex<()>>,
@@ -176,17 +181,22 @@ type Shared = Arc<Forge>;
 type Reply = Result<Response, StatusCode>;
 
 async fn data(State(app): State<Shared>, req: Request) -> Response {
-    let azure = azure::route(req.uri().path());
+    let path = req.uri().path().to_owned();
+    match api::handle(&app, req).await {
+        Ok(response) => response,
+        Err(status) => problem(&path, status, None),
+    }
+}
+
+/// An error in the shape the client for this path expects.
+fn problem(path: &str, status: StatusCode, detail: Option<&str>) -> Response {
+    let azure = azure::route(path);
     let git = ["/info/refs", "/git-upload-pack", "/git-receive-pack"]
         .iter()
-        .any(|s| req.uri().path().ends_with(s))
-        && !req.uri().path().starts_with("/repos/")
-        && !req.uri().path().contains("/_apis/");
-    let status = match api::handle(&app, req).await {
-        Ok(r) => return r,
-        Err(s) => s,
-    };
-    let message = status.canonical_reason().unwrap_or("Request failed");
+        .any(|s| path.ends_with(s))
+        && !path.starts_with("/repos/")
+        && !path.contains("/_apis/");
+    let message = detail.unwrap_or(status.canonical_reason().unwrap_or("Request failed"));
     let body = if azure {
         json!({"$id":"1","innerException":null,"message":message,"typeKey":"VssServiceException","typeName":"Microsoft.VisualStudio.Services.Common.VssServiceException","errorCode":0,"eventId":0})
     } else {
@@ -194,6 +204,7 @@ async fn data(State(app): State<Shared>, req: Request) -> Response {
     };
     let mut response = if git {
         let reason = match (azure, status) {
+            _ if detail.is_some() => message,
             (true, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
                 "TF401019: The Git repository does not exist or you do not have permissions for the operation you are attempting."
             }
@@ -315,6 +326,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         config,
         import,
         tls,
+        allowed_host,
         data_dir,
         ..
     } = cli;
@@ -352,7 +364,8 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     let repos = git::seed(&root, definitions, catalog)
         .await
         .map_err(store_error)?;
-    let tls = tls.prepare(root, clock.now()).await?;
+    let tls_hosts = tls.hosts().to_vec();
+    let mut tls = tls.prepare(root, clock.now()).await?;
     let token_file = data_dir.map(|dir| dir.join(".azforge-grants"));
     let tokens = auth::load(
         token_file.as_deref(),
@@ -380,17 +393,30 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     let admin = format!("http://{}", admin_listener.local_addr()?);
     let fallback = public_url.unwrap_or_else(|| git.clone());
     let stop = Shutdown::new();
+    let github_public_url = github_public_url.unwrap_or_else(|| fallback.clone());
+    let github_api_public_url = github_api_public_url.unwrap_or_else(|| github_public_url.clone());
+    let azure_public_url = azure_public_url.unwrap_or(fallback);
     let app = Arc::new(Forge {
         stop: stop.clone(),
         app_keys,
         clock,
         identity,
         ttl: token_ttl_seconds,
+        hosts: hosts::Names::new(
+            allowed_host,
+            &tls_hosts,
+            [
+                &git,
+                &github_public_url,
+                &github_api_public_url,
+                &azure_public_url,
+            ],
+            tls.as_mut().and_then(|t| t.supplied.take()),
+        ),
         git: git.clone(),
-        github_api_public_url: github_api_public_url
-            .unwrap_or_else(|| github_public_url.as_ref().unwrap_or(&fallback).clone()),
-        github_public_url: github_public_url.unwrap_or_else(|| fallback.clone()),
-        azure_public_url: azure_public_url.unwrap_or(fallback),
+        github_api_public_url,
+        github_public_url,
+        azure_public_url,
         repos,
         tokens: Arc::new(RwLock::new(tokens)),
         token_writer: Default::default(),
@@ -408,7 +434,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
             }),
         )
         .fallback(browse::admin)
-        .layer(axum::middleware::from_fn(transport::local_admin))
+        .layer(axum::middleware::from_fn(hosts::local_admin))
         .with_state(app.clone());
     let service = Router::new().fallback(data).with_state(app.clone());
     let mut addresses = json!({"admin":admin,"git":git});

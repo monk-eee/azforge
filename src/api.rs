@@ -83,10 +83,9 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
     }
     let (parts, body) = req.into_parts();
     let tls = parts.extensions.get::<transport::TlsName>();
-    let host = if tls.is_some() || crate::azure::route(parts.uri.path()) {
-        crate::azure::host(&parts.headers)?
-    } else {
-        String::new()
+    let host = match crate::hosts::admit(app, &parts) {
+        Ok(host) => host,
+        Err((status, message)) => return Ok(crate::problem(parts.uri.path(), status, message)),
     };
     let canonical = crate::azure::canonical_path(app, parts.uri.path(), &host)?;
     // Octokit.NET treats a custom API host as GitHub Enterprise. Keep the
@@ -101,7 +100,7 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
             || crate::azure::route(path),
             |(repo, _)| repo.project.is_some(),
         );
-        crate::tls::check_host(app, name, &host, azure)?;
+        crate::hosts::check_provider(app, name, &host, azure)?;
     }
     let repository = path.strip_prefix("/repos/").and_then(|s| {
         let (owner, rest) = s.split_once('/')?;
@@ -138,6 +137,9 @@ pub async fn handle(app: &crate::Shared, req: Request) -> Reply {
                 );
             }
             result => result?,
+        }
+        if !advertise && !transport::is_git(&parts.headers, service) {
+            return Err(S::UNSUPPORTED_MEDIA_TYPE);
         }
         let input = transport::git_body(
             &parts.headers,

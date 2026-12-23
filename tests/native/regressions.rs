@@ -163,7 +163,7 @@ fn cumulative_pack_size_does_not_break_clone() {
     let work = dir.path().join("writer");
     let mut upload = stalled(
         &app.git,
-        "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nExpect: 100-continue\r\nContent-Length: 50000\r\n\r\n",
+        "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-git-receive-pack-request\r\nAuthorization: Bearer azforge-writer\r\nExpect: 100-continue\r\nContent-Length: 50000\r\n\r\n",
     );
     let mut interim = [0; 25];
     upload.read_exact(&mut interim).unwrap();
@@ -172,6 +172,7 @@ fn cumulative_pack_size_does_not_break_clone() {
     let failed = app
         .http
         .post(format!("{url}/git-receive-pack"))
+        .header("content-type", "application/x-git-receive-pack-request")
         .bearer_auth(token)
         .timeout(Duration::from_secs(15))
         .body("zzzz")
@@ -280,7 +281,7 @@ exec "{}" "$@"
     let urls: Value = serde_json::from_str(&line).unwrap();
     let _request = stalled(
         urls["git"].as_str().unwrap(),
-        "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nContent-Length: 4\r\n\r\n0000",
+        "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-git-receive-pack-request\r\nAuthorization: Bearer azforge-writer\r\nContent-Length: 4\r\n\r\n0000",
     );
     let repo = store.join("az-site");
     let lock = repo.join("refs/heads/main.lock");
@@ -365,7 +366,7 @@ fn interrupted_packs_release_disk_without_restart() {
         let mut peer = stalled(
             &app.git,
             &format!(
-                "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-git-receive-pack-request\r\nAuthorization: Bearer azforge-writer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len() + 1
             ),
         );
@@ -513,7 +514,7 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
         let mut s = stalled(
             &app.git,
             &format!(
-                "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-git-receive-pack-request\r\nAuthorization: Bearer azforge-writer\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             ),
         );
@@ -558,7 +559,7 @@ fn disconnected_pushes_finish_and_leave_every_ref_writable() {
     let mut cut = stalled(
         &app.git,
         &format!(
-            "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer azforge-writer\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            "POST /acme/site/_git/docs/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-git-receive-pack-request\r\nAuthorization: Bearer azforge-writer\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
             payload.len()
         ),
     );
@@ -1101,6 +1102,7 @@ fn clone_large_negotiation_with_small_post_buffer() {
     let response = app
         .http
         .post(format!("{url}/git-upload-pack"))
+        .header("content-type", "application/x-git-upload-pack-request")
         .bearer_auth("azforge-reader")
         .body("0000")
         .send()
@@ -1298,6 +1300,7 @@ fn accepts_single_gzip_member_and_rejects_trailing_data() {
         let response = app
             .http
             .post(&url)
+            .header("content-type", "application/x-git-upload-pack-request")
             .bearer_auth("azforge-reader")
             .header("Content-Encoding", "gzip")
             .body(encoded)
@@ -1316,6 +1319,7 @@ fn accepts_single_gzip_member_and_rejects_trailing_data() {
         let response = app
             .http
             .post(&url)
+            .header("content-type", "application/x-git-upload-pack-request")
             .bearer_auth("azforge-reader")
             .header("Content-Encoding", encoding)
             .body(body.clone())

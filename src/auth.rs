@@ -519,6 +519,7 @@ mod tests {
             token_file: None,
             clock: clock.clone(),
             ttl: 1,
+            hosts: Default::default(),
             git: "http://127.0.0.1".into(),
             github_public_url: "http://127.0.0.1".into(),
             github_api_public_url: "http://127.0.0.1".into(),
@@ -573,6 +574,7 @@ mod tests {
         let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let request = |path: &str| {
             Request::builder()
+                .header("host", "localhost")
                 .uri(path)
                 .header(
                     "authorization",
@@ -582,11 +584,8 @@ mod tests {
                 .unwrap()
         };
         clock.advance(std::time::Duration::from_millis(999));
-        assert!(
-            crate::api::handle(&app, request("/repos/octo/docs"))
-                .await
-                .is_ok()
-        );
+        let current = crate::api::handle(&app, request("/repos/octo/docs")).await;
+        assert_eq!(current.unwrap().status(), S::OK);
         clock.advance(std::time::Duration::from_millis(1));
         for path in [
             "/repos/octo/docs",

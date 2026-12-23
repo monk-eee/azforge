@@ -6,7 +6,7 @@ use crate::{
     git::Repo,
     identity,
 };
-use axum::http::{HeaderMap, StatusCode as S, uri::Authority};
+use axum::http::{HeaderMap, StatusCode as S};
 use serde_json::{Value, json};
 
 pub fn route(path: &str) -> bool {
@@ -19,20 +19,6 @@ pub fn route(path: &str) -> bool {
 
 fn marker(part: &str) -> bool {
     part.eq_ignore_ascii_case("_git") || part.eq_ignore_ascii_case("_apis")
-}
-
-pub fn host(headers: &HeaderMap) -> Result<String, S> {
-    let mut hosts = headers.get_all("host").iter();
-    let authority = hosts
-        .next()
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<Authority>().ok())
-        .ok_or(S::BAD_REQUEST)?;
-    let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
-    if hosts.next().is_some() || authority.as_str().contains('@') {
-        return Err(S::FORBIDDEN);
-    }
-    Ok(host)
 }
 
 pub fn canonical_path<'a>(
