@@ -43,6 +43,11 @@ the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
 
+On Windows, Azforge starts in its own job so its Git processes exit even
+if you forcibly stop the server during a Git launch. A launcher can put
+Azforge in another job as long as it permits nested jobs. If Windows
+refuses the private job, Azforge stops before starting Git.
+
 Changing only the capitalization of an owner, organization, project or
 repository keeps the same data and IDs. Two `[[github]]` owners that
 differ only in case are duplicates and prevent startup.

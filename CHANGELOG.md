@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On Windows, killing Azforge while Git starts no longer leaves a suspended
+  `git.exe` holding the server's output pipes open.
 - The Git and REST port now answers only to names it knows. IP addresses,
   `localhost`, container names and your configured names still work. Add
   others with `--allowed-host` or `AZFORGE_ALLOWED_HOST`.
