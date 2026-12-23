@@ -50,6 +50,16 @@ fn bare_import_keeps_history_packed_and_loose_refs_without_source_settings() {
     fs::create_dir_all(bare.join("hooks")).unwrap();
     fs::write(bare.join("hooks/pre-receive"), "#!/bin/sh\nexit 1\n").unwrap();
     let app = import::serve(root, "--bare", &bare);
+    #[cfg(windows)]
+    {
+        let imported = fs::read_dir(root.join("data"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join("azforge-fixture").is_file())
+            .unwrap();
+        assert!(!imported.join("refs/heads/loose").exists());
+        assert!(bare.join("refs/heads/loose").is_file());
+    }
     assert_eq!(import::clone_into(&app, root, "copy"), sha);
     let work = root.join("copy");
     let run = |args: &[&str]| git(&work, "azforge-writer", args, true);

@@ -22,6 +22,9 @@ use tokio::{
     sync::{RwLock, mpsc},
 };
 
+#[cfg(windows)]
+mod advertisement;
+
 #[derive(Clone)]
 pub struct Repo {
     definition: crate::catalog::Definition,
@@ -286,6 +289,10 @@ async fn open(
                 format!("ref: refs/heads/{branch}\n"),
             )
             .await?;
+            // Pruning thousands of imported loose refs can take seconds on
+            // Windows. Do it on the staged copy, before readers need the lock.
+            #[cfg(windows)]
+            run(staging.path(), &["pack-refs", "--all"], &[]).await?;
         }
         fs::write(staging.path().join("azforge-fixture"), id).await?;
         publish(staging.path(), &dir).await?;
@@ -791,6 +798,16 @@ async fn response_body(
     Ok(Body::from_stream(stream))
 }
 
+// A queued writer blocks later readers. Listings normally take well under a
+// second, so after three one has stalled: let new ones in and leave packing to
+// the next push.
+#[cfg(windows)]
+async fn packing_turn(lock: &RwLock<()>) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), lock.write())
+        .await
+        .ok()
+}
+
 impl Repo {
     async fn clean_abandoned(&self) -> io::Result<()> {
         use std::sync::atomic::Ordering;
@@ -855,7 +872,16 @@ impl Repo {
                 // A ref walk opens packed-refs before the loose files. Don't
                 // let pack-refs remove a loose file halfway through that walk.
                 // Normal pushes, blob reads and object repacking stay concurrent.
-                if let Ok(_exclusive) = repo.ref_files.try_write() {
+                // Queue behind existing Windows listings, rather than skipping
+                // packing indefinitely while new fetches keep arriving.
+                #[cfg(windows)]
+                let turn = tokio::select! {
+                    () = repo.background_stop.wait() => return Ok(()),
+                    guard = packing_turn(&repo.ref_files) => guard,
+                };
+                #[cfg(not(windows))]
+                let turn = repo.ref_files.try_write().ok();
+                if let Some(_exclusive) = turn {
                     repo.maintenance(&["maintenance", "run", "--auto", "--task=pack-refs"])
                         .await?;
                 }
@@ -998,6 +1024,23 @@ impl Repo {
             ("cache-control", "no-store".into()),
         ];
         let writer = write && !advertise;
+        #[cfg(windows)]
+        let mut input = input;
+        #[cfg(windows)]
+        if !write && advertise != v2 {
+            let request = if advertise {
+                Some(Vec::new())
+            } else {
+                tokio::time::timeout(IDLE, input.take_listing())
+                    .await
+                    .map_err(|_| S::REQUEST_TIMEOUT)??
+            };
+            if let Some(request) = request {
+                crate::auth::authorize(&app, self, &token, false).await?;
+                let body = advertisement::checked(self, &args, request, output).await?;
+                return Ok((headers, body).into_response());
+            }
+        }
         // This guard tracks detached tasks only for shutdown, never recovery.
         let transfer = self.transfers.clone().read_owned().await;
         let upload = if writer {
@@ -1113,6 +1156,17 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_listing_does_not_block_later_readers_behind_packing() {
+        let lock = RwLock::new(());
+        let _stalled = lock.read().await;
+        let start = tokio::time::Instant::now();
+        let (turn, _later) = tokio::join!(biased; packing_turn(&lock), lock.read());
+        assert!(turn.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
 
     #[test]
     fn a_store_that_stays_locked_says_what_may_hold_it() -> io::Result<()> {

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- On Windows, a clone or fetch no longer fails, or misses a branch or tag, while
+  Git is packing refs. If the list still isn't complete after a few retries, the
+  client gets `503` and can try again.
+
 ## 0.1.1
 
 This release limits who can talk to Azforge, lets you replace an HTTPS

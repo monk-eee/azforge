@@ -47,6 +47,20 @@ the data directory; other drive types aren't fully tested.
 On a network drive Azforge ran with Git 2.48.1 but didn't start with 2.56.1,
 which refuses to open repositories there.
 
+On Windows, Git can leave a branch or tag out of its list, or list it with an
+all-zero ID, while another Git process packs refs. Azforge checks each list
+before sending it, so a client can't delete its copy of a branch because of an
+incomplete answer. If a list is wrong, Azforge asks Git once more, then returns
+`503`. Try again. Branches that come and go during the check are fine, and so
+are empty repositories. The list isn't a snapshot of one moment.
+
+Azforge packs refs after a push, and lets running lists finish first. If it
+can't start within three seconds, it leaves packing to the next push. If your
+own Git command is packing the data directory, a list can wait up to 15 seconds
+each time it reads the refs, as long as packing makes progress. A Git v2 request
+for the list can be at most 1 MiB, which is about 20,000 branch names. Fetches
+and pushes have no such limit.
+
 On Windows, Azforge starts in its own job so its Git processes exit even
 if you forcibly stop the server during a Git launch. A launcher can put
 Azforge in another job as long as it permits nested jobs. If Windows
