@@ -22,6 +22,21 @@ pub(crate) fn options() -> gix::open::Options {
     gix::open::Options::isolated().config_overrides(["gitoxide.objects.allocLimit=256m"])
 }
 
+/// Whether that limit stopped a read. If memory really ran out, it's a failure.
+pub(crate) fn over_limit(error: &gix::Error) -> bool {
+    use gix::error::{Class, ResourceExhaustionKind::AllocationLimit};
+    error
+        .classify()
+        .has(Class::ResourceExhaustion(AllocationLimit))
+}
+
+#[test]
+fn only_our_own_limit_counts_as_too_large() {
+    let error = || gix::error::Message::new("too large");
+    assert!(over_limit(&error().allocation_limit_error()));
+    assert!(!over_limit(&error().allocation_failure_error()));
+}
+
 fn missing<T>(_: T) -> S {
     S::NOT_FOUND
 }
@@ -89,7 +104,7 @@ impl Repo {
             result.map_err(|error| match error {
                 ReadError::ObjectMissing => S::NOT_FOUND,
                 ReadError::Request(status) => status,
-                ReadError::Git(e) if e.is_resource_exhausted() => NEEDS_MEMORY,
+                ReadError::Git(e) if over_limit(&e) => NEEDS_MEMORY,
                 ReadError::Git(e) => failure(e),
             })
         })

@@ -32,7 +32,7 @@ pub async fn open(repo: &Repo, sha: &str) -> Result<(u64, Body), S> {
             let data = if h.size() <= INLINE as u64 {
                 match db.find_object(oid) {
                     Ok(object) => Some(crate::objects::keep(object)),
-                    Err(e) if e.is_resource_exhausted() => None,
+                    Err(e) if crate::objects::over_limit(&e) => None,
                     Err(e) => return Err(e.into()),
                 }
             } else {
