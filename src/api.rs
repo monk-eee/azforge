@@ -430,21 +430,19 @@ async fn github(app: &Forge, repo: &Repo, op: &str, q: &Params, prefix: &str) ->
             browse::resolve(repo, &reference).await?
         };
         let page = crate::pages::Github::new(q, 100_000)?;
-        let (items, more) = browse::tree(
+        let start = format!("{{\"sha\":\"{tree}\",\"tree\":[").into_bytes();
+        let (mut body, total) = crate::objects::tree_json(
             repo,
             &tree,
-            "",
             q.contains_key("recursive"),
             page.skip as usize,
             page.size as usize,
+            start,
         )
         .await?;
-        return page.reply(
-            &url,
-            q,
-            json!({"sha":tree,"tree":items,"truncated":page.more(more)}),
-            more,
-        );
+        body.extend_from_slice(format!("],\"truncated\":{}}}", page.more(total)).as_bytes());
+        let response = ([("content-type", "application/json")], body).into_response();
+        return page.links(&url, q, response, total);
     }
     if op == "branches" {
         let branches =

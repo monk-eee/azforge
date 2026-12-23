@@ -351,3 +351,85 @@ fn gitlinks_are_metadata_not_blobs_or_trees() {
     let tree = app.admin(&format!("/explorer/repos/gh-docs/tree?sha={sha}"));
     assert_eq!(find(&tree["entries"], "path")["kind"], "submodule");
 }
+
+#[test]
+fn whole_trees_match_git_in_order_and_across_pages() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let repo = dir.path().join("gh-docs");
+    let mut data = b"commit refs/heads/many\ncommitter Val <val@example.invalid> 1700000000 +0000\ndata 1\nx\n".to_vec();
+    for i in 0..3000 {
+        let path = format!("part-{}/deep-{}/{i}.md", i % 40, i % 7);
+        data.extend(format!("M 100644 inline {path}\ndata 1\nx\n").as_bytes());
+    }
+    data.extend(
+        b"M 100644 inline odd\xff/name\ndata 1\nx\nM 100755 inline a'\xc3\xa9b\ndata 1\nx\n",
+    );
+    load(&repo, &data);
+    let token = app.token(json!({}));
+    let rows = |query: &str| {
+        let tree = app.get(
+            &format!("/repos/octo/docs/git/trees/many?{query}"),
+            &token,
+            200,
+        );
+        let rows = tree["tree"].as_array().unwrap().clone();
+        let list = rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row["name"], row["path"]);
+                ["mode", "type", "sha", "path"].map(|key| row[key].as_str().unwrap().to_owned())
+            })
+            .collect::<Vec<_>>();
+        (list, tree["truncated"].clone(), rows)
+    };
+    let output = std::process::Command::new("git")
+        .args(["--git-dir=.", "ls-tree", "-r", "-t", "-z", "many"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let wanted = String::from_utf8_lossy(&output.stdout)
+        .split_terminator('\0')
+        .map(|line| {
+            let (head, path) = line.split_once('\t').unwrap();
+            let mut head = head.split(' ').map(str::to_owned);
+            [(); 3]
+                .map(|()| head.next().unwrap())
+                .into_iter()
+                .chain([path.to_owned()])
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let (all, truncated, raw) = rows("recursive=1");
+    assert_eq!(all.len(), 3000 + 40 + 280 + 3);
+    let found = all.iter().map(|row| row.to_vec()).collect::<Vec<_>>();
+    assert!(found == wanted);
+    assert_eq!(truncated, false);
+    assert_eq!(raw.iter().filter(|row| row["lossy"] == true).count(), 2);
+    assert_eq!(
+        rows("recursive=1&per_page=100&page=2"),
+        (all[100..200].to_vec(), json!(true), raw[100..200].to_vec())
+    );
+    assert_eq!(
+        rows("recursive=1&per_page=100&page=99"),
+        (vec![], json!(false), vec![])
+    );
+    assert_eq!(rows("").0.len(), 42);
+}
+
+#[test]
+fn listing_finishes_with_a_hundred_thousand_folders_side_by_side() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let mut data = b"blob\nmark :1\ndata 1\nx\ncommit refs/heads/wide\ncommitter Val <val@example.invalid> 1700000000 +0000\ndata 1\nx\n".to_vec();
+    for i in 0..100_000 {
+        data.extend(format!("M 100644 :1 {i:06}/a\n").as_bytes());
+    }
+    load(&dir.path().join("gh-docs"), &data);
+    let token = app.token(json!({}));
+    let tree = app.get("/repos/octo/docs/git/trees/wide?recursive=1", &token, 200);
+    let rows = tree["tree"].as_array().unwrap();
+    assert_eq!((rows.len(), &tree["truncated"]), (100_000, &json!(true)));
+    assert_eq!(rows[99_998]["path"], "049999");
+    assert_eq!(rows[99_999]["path"], "049999/a");
+}
