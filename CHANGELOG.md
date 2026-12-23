@@ -28,6 +28,8 @@
   unfinished files too.
 - Azforge no longer stops answering when nothing reads its stderr. Imports log
   one line in total instead of two for each repository.
+- The container image keeps listening on its published port when you pass your
+  own `serve` arguments, and a new named volume on `/data` works with Docker.
 
 ### Upgrading from 0.1.0
 

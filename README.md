@@ -16,6 +16,14 @@ to start the server:
 docker run --rm --name azforge-demo -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.0
 ```
 
+To keep your repositories when the container goes away, give it a named volume.
+Use environment variables for settings instead of replacing the command:
+
+```sh
+docker run --rm --name azforge -p 127.0.0.1:10070:10070 \
+  -v azforge-data:/data -e AZFORGE_DATA_DIR=/data ghcr.io/monk-eee/azforge:0.1.0
+```
+
 Or unpack a [native download](https://github.com/monk-eee/azforge/releases/tag/v0.1.0).
 Put `azforge` and Git on your `PATH`. The server needs:
 

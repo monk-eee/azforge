@@ -135,9 +135,9 @@ docker run --rm -p 127.0.0.1:10070:10070 \
   -e AZFORGE_CONFIG=/seed/azforge.toml "$AZFORGE_IMAGE"
 ```
 
-This discards pushes when the container exits. To keep them, mount a
-separate directory writable by UID 65534 at `/data` and add
-`-e AZFORGE_DATA_DIR=/data`. Never use the input mount for data.
+This discards pushes when the container exits. To keep them, add
+`-v azforge-data:/data -e AZFORGE_DATA_DIR=/data`. If you mount a folder
+instead of a named volume, UID 65534 must be able to write to it. Never use the input mount for data.
 For a fixed startup command without a mount, use the
 [FSTOP image example](../fstop/README.md#bring-your-own-repositories).
 
@@ -334,8 +334,9 @@ docker run --rm --network isolated-fixtures -p 127.0.0.1:10070:10070 \
   azforge:local
 ```
 
-An image that explicitly starts `serve --bind 0.0.0.0` overrides
-`AZFORGE_BIND`. Keep admin on its private listener. To require signed
+The image sets `AZFORGE_BIND=0.0.0.0`, because a published port can't reach a
+server on the container's loopback address. The native binary listens on
+`127.0.0.1` unless you say otherwise. Keep admin on its private listener. To require signed
 GitHub App requests, mount only the synthetic public key and set both
 `AZFORGE_GITHUB_APP_PUBLIC_KEY` and `AZFORGE_GITHUB_APP_ISSUER`.
 
