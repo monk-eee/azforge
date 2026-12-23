@@ -23,9 +23,9 @@ Most setups need no change. Check these if they apply to you:
 - **Clones on Windows can get `503`** if the list of branches still isn't
   complete after a few retries. Run the command again. Before, the clone could
   fail or miss a branch without saying so.
-- **Going back to an older version.** Stop Azforge normally first. If it was
-  killed, an older version may refuse to start. Then start 0.1.3 once more, stop
-  it normally and try again.
+- **Going back to an older version.** Stop Azforge normally first. After a kill,
+  an older version can refuse to start, with an error about a GitHub
+  installation. Then start 0.1.3 once more, stop it normally and try again.
 
 ### Upgrading from 0.1.1 or 0.1.2
 
