@@ -6,10 +6,37 @@ use gix::{ObjectId, Repository, object::Kind};
 use serde_json::Value;
 use std::{
     io,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
+
+/// Marks an object that `options` keeps gix from reading. Clients see 422.
+pub(crate) const NEEDS_MEMORY: S = S::NOT_EXTENDED;
+
+/// An object can be stored as a change to a much larger one, which gix then
+/// holds in memory too. This is far more than ordinary folders, commits and the
+/// small files we read this way need, so it stops only what could use up the
+/// server's memory. Git reads those files instead.
+pub(crate) fn options() -> gix::open::Options {
+    gix::open::Options::isolated().config_overrides(["gitoxide.objects.allocLimit=256m"])
+}
+
+/// Whether that limit stopped a read. If memory really ran out, it's a failure.
+pub(crate) fn over_limit(error: &gix::Error) -> bool {
+    use gix::error::{Class, ResourceExhaustionKind::AllocationLimit};
+    error
+        .classify()
+        .has(Class::ResourceExhaustion(AllocationLimit))
+}
+
+#[test]
+fn only_our_own_limit_counts_as_too_large() {
+    let error = || gix::error::Message::new("too large");
+    assert!(over_limit(&error().allocation_limit_error()));
+    assert!(!over_limit(&error().allocation_failure_error()));
+}
 
 fn missing<T>(_: T) -> S {
     S::NOT_FOUND
@@ -30,12 +57,13 @@ pub(crate) enum ReadError {
     Request(S),
     ObjectMissing,
     Git(gix::Error),
+    Panic,
 }
 
 impl ReadError {
     fn needs_fresh_pack_list(&self) -> bool {
         match self {
-            Self::ObjectMissing => true,
+            Self::ObjectMissing | Self::Panic => true,
             Self::Git(e) => {
                 e.is_not_found()
                     || e.downcast_any_ref::<std::io::Error>().is_some_and(|err| {
@@ -64,28 +92,66 @@ impl Repo {
         &self,
         f: impl Fn(&Repository) -> Result<T, ReadError> + Send + 'static,
     ) -> Result<T, S> {
-        let repo = self.objects.clone();
+        let shared = self.objects.clone();
         exec::spawn_blocking(move || {
-            let db = repo.to_thread_local();
-            let mut result = f(&db);
+            let current = || shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let db = current().to_thread_local();
+            // When packs are replaced, gix 0.91 can panic, or lose sight of a
+            // new pack for good (GitoxideLabs/gitoxide#3179). What it changes
+            // before a panic belongs to `db`'s pack list, which is replaced.
+            let mut result =
+                panic::catch_unwind(AssertUnwindSafe(|| f(&db))).unwrap_or(Err(ReadError::Panic));
             // A repack can race gix's own pack refresh. It can report either
             // a missing object or a failed open (delete-pending on Windows).
             // Confirm misses against an independent ODB before returning 404.
             if result.as_ref().is_err_and(ReadError::needs_fresh_pack_list) {
-                let fresh = gix::open::Options::isolated()
-                    .open(db.git_dir())
-                    .map_err(failure)?;
+                let fresh = options().open(db.git_dir()).map_err(failure)?;
                 result = f(&fresh);
+                if result.is_ok() {
+                    *current() = fresh.into_sync();
+                }
             }
             result.map_err(|error| match error {
                 ReadError::ObjectMissing => S::NOT_FOUND,
                 ReadError::Request(status) => status,
+                ReadError::Git(e) if over_limit(&e) => NEEDS_MEMORY,
                 ReadError::Git(e) => failure(e),
+                ReadError::Panic => S::INTERNAL_SERVER_ERROR,
             })
         })
         .await
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?
     }
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+async fn a_panic_while_reading_is_answered_from_a_fresh_repository() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir_in(".").unwrap();
+    let definitions = crate::catalog::samples();
+    let catalog = crate::catalog::Catalog::index(&definitions).unwrap();
+    let repos = crate::git::seed(root.path(), definitions, catalog)
+        .await
+        .unwrap();
+    let repo = repos.by_id("gh-docs").unwrap();
+    let store = || repo.objects.lock().unwrap().objects.clone();
+    let before = store();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let count = tries.clone();
+    let read = repo.read(move |db| {
+        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+            panic!("as gix does when packs are replaced");
+        }
+        Ok(db.git_dir().exists())
+    });
+    assert_eq!(read.await, Ok(true));
+    assert_eq!(tries.load(Ordering::Relaxed), 2);
+    // Later reads don't use the one that lost track.
+    let after = store();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(repo.read(|db| Ok(db.git_dir().exists())).await, Ok(true));
+    assert!(Arc::ptr_eq(&after, &store()));
 }
 
 fn id(hex: &str) -> Result<ObjectId, S> {

@@ -13,7 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     fs,
@@ -29,7 +29,7 @@ mod advertisement;
 pub struct Repo {
     definition: crate::catalog::Definition,
     dir: PathBuf,
-    pub(crate) objects: Arc<gix::ThreadSafeRepository>,
+    pub(crate) objects: Arc<Mutex<gix::ThreadSafeRepository>>,
     pub(crate) ref_files: Arc<RwLock<()>>,
     pub(crate) packed_refs: Arc<crate::objects::PackedRefs>,
     store_lock: Arc<StoreLock>,
@@ -47,6 +47,22 @@ impl std::ops::Deref for Repo {
     fn deref(&self) -> &Self::Target {
         &self.definition
     }
+}
+
+/// Reads a size the way Git's settings do, such as 500m.
+pub fn size(text: &str) -> Result<u64, &'static str> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match text[digits.len()..].to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => return Err("unknown unit"),
+    };
+    let size = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit));
+    // Git counts in signed 64-bit numbers, and takes 0 for no limit.
+    size.filter(|size| (1..=i64::MAX as u64).contains(size))
+        .ok_or("size out of range")
 }
 
 const IMPORT: &[u8] = b"commit refs/heads/main
@@ -324,7 +340,7 @@ async fn open(
     let path = dir.clone();
     let (objects, indexed) = exec::spawn_blocking(move || {
         let indexed = has_path_index(&path);
-        gix::ThreadSafeRepository::open_opts(path, gix::open::Options::isolated())
+        gix::ThreadSafeRepository::open_opts(path, crate::objects::options())
             .map(|objects| (objects, indexed))
     })
     .await
@@ -333,7 +349,7 @@ async fn open(
     Ok(Repo {
         definition,
         dir,
-        objects: Arc::new(objects),
+        objects: Arc::new(Mutex::new(objects)),
         ref_files: Arc::default(),
         packed_refs: Arc::default(),
         store_lock,
@@ -612,6 +628,13 @@ pub(crate) fn git_command(dir: &Path) -> Command {
             "receive.denyDeleteCurrent=true",
             "-c",
             "receive.fsckObjects=true",
+            // Each of Git's threads compares a file with ten others, all in
+            // memory. With large text files that took 2 GB and three times as
+            // long, for a pack of the same size. Don't lower
+            // core.bigFileThreshold as well: it stops Git from storing or
+            // sending just the changes to such files.
+            "-c",
+            "pack.windowMemory=64m",
         ]);
     cmd
 }
@@ -1085,6 +1108,13 @@ impl Repo {
         let (tx, rx) = mpsc::channel(4);
         let task = exec::spawn(async move {
             let _transfer = transfer;
+            let limit = app
+                .max_push_size
+                .map(|size| format!("receive.maxInputSize={size}"));
+            let mut args = args;
+            if writer && let Some(limit) = &limit {
+                args.splice(0..0, ["-c", limit]);
+            }
             // Start Git here so the guards above outlive it even if the
             // request goes away first.
             let (mut child, stdin, stdout) = spawn(
@@ -1106,6 +1136,10 @@ impl Repo {
                             let tail = input.prefix(&mut stdin).await?;
                             crate::auth::authorize(&app, &repo, &token, write).await?;
                             if writer {
+                                // Without the end of the pack, Git changes nothing.
+                                if tail.is_none() {
+                                    return Ok(None);
+                                }
                                 guard = Some(repo.push.read().await);
                                 input_publish.start();
                                 if app.stop.is_triggered() {
@@ -1119,7 +1153,9 @@ impl Repo {
                             () = app.stop.wait() => return Err(S::SERVICE_UNAVAILABLE),
                             tail = prepare => tail?,
                         };
-                        stdin.write_all(&tail).await.map_err(|_| S::BAD_REQUEST)
+                        // If Git has stopped reading, its own answer says why.
+                        let _ = stdin.write_all(&tail.unwrap_or_default()).await;
+                        Ok(())
                     },
                     async {
                         pump(&mut stdout, &tx, writer)

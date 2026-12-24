@@ -84,6 +84,9 @@ enum Cli {
         shutdown_on_stdin_eof: bool,
         #[arg(long,default_value_t=3600,value_parser=clap::value_parser!(u32).range(1..=3600))]
         token_ttl_seconds: u32,
+        /// Refuse a push that sends more than this, for example 500m or 2g (no limit by default)
+        #[arg(long, value_name = "SIZE", value_parser = git::size)]
+        max_push_size: Option<u64>,
         /// Local synthetic App RSA public key (SPKI PEM); replaces fixture App auth
         #[arg(long, requires = "github_app_issuer")]
         github_app_public_key: Option<PathBuf>,
@@ -185,6 +188,7 @@ struct Forge {
     app_keys: app_jwt::Keys,
     clock: Arc<dyn azuniverse_clock::Clock>,
     ttl: u32,
+    max_push_size: Option<u64>,
     git: String,
     github_public_url: String,
     github_api_public_url: String,
@@ -208,6 +212,11 @@ async fn data(State(app): State<Shared>, req: Request) -> Response {
             Some(
                 "These commits take more than 64 MiB, or one of them is that large. Ask for fewer at a time, with per_page or $top.",
             ),
+        ),
+        Err(objects::NEEDS_MEMORY) => problem(
+            &path,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("Reading this needs more than 256 MiB of memory. Clone the repository to see it."),
         ),
         Err(status) => problem(&path, status, None),
     }
@@ -355,6 +364,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         azure_public_url,
         shutdown_on_stdin_eof,
         token_ttl_seconds,
+        max_push_size,
         github_app_public_key,
         github_app_issuer,
         mut azure,
@@ -446,6 +456,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         clock,
         identity,
         ttl: token_ttl_seconds,
+        max_push_size,
         hosts: hosts::Names::new(
             allowed_host,
             &tls_hosts,

@@ -207,6 +207,44 @@ request for a large negotiation. Git transfers stream in both directions.
 A client that stops sending or receiving data for five minutes can time
 out. Set a filesystem quota if you need to limit disk use.
 
+**Force pushes take disk space for at least two weeks.** Git keeps the commits they
+replace for at least two weeks, so that you can still get them back. A later
+automatic clean-up then removes them. If branches are rewritten all day, plan for
+at least two weeks of that data.
+
+To free the space sooner, stop Azforge and delete the data directory if you don't
+need it any more. To keep your current branches and tags, stop Azforge and run
+this in its data directory. On Windows, use Git Bash:
+
+```sh
+for repo in */; do
+  if [ -f "$repo/HEAD" ]; then git --git-dir="$repo" gc --prune=now; fi
+done
+```
+
+For a container, stop it and do the same in its volume:
+
+```sh
+docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.3 -c \
+  'for repo in /data/*/; do if [ -f "$repo/HEAD" ]; then git --git-dir="$repo" gc --prune=now; fi; done'
+```
+
+This deletes replaced commits for good. Never do it while Azforge is running: a
+push at the same moment could lose data.
+
+A push can be as large as you like. To refuse large ones, start with
+`--max-push-size 2g` or set `AZFORGE_MAX_PUSH_SIZE=2g`. It counts what the client
+sends in one push, so the repository itself can grow larger. Git shows the client
+why it refused. The client still sends the whole push before it sees that, but
+Azforge doesn't store the rest.
+
+**On a server that several people share, give the container a memory limit**, for
+example `docker run --memory 4g`. Azforge and Git then can't take the memory that
+other programs on the machine need. If they reach it, Linux stops Git or Azforge,
+so the request fails or the container stops. Git needs most of it for tidying up
+and for cloning large repositories, so try your largest one before you choose a
+limit.
+
 On GitHub lists, follow the `Link` header with `rel="next"` or `rel="last"`. Branches
 and commits default to 30 entries. Use `per_page` (up to 100) and `page`
 to choose a page. For Azure refs, pass `x-ms-continuationtoken` back as
@@ -218,6 +256,8 @@ and a hint to ask for fewer. The server needs about twice that size while it
 prepares a page. After several large pages it can keep more than that for a
 while. Azure batches of more than 1,000 commits are sent as Git finds them and
 have no such limit in total.
+A folder that needs more than 256 MiB of memory to read also gets `422`. Ordinary
+ones need far less. You can still clone the repository.
 GitHub `/git/refs/heads` and `/git/matching-refs/{ref}` return the whole
 matching set, not a page. GitHub directory contents default to 1,000 children;
 use Git trees for larger directories. Check `truncated` on recursive trees.
@@ -598,7 +638,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.1
+## Unsupported in 0.1.3
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery

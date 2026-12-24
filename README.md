@@ -13,7 +13,7 @@ The Docker image includes Git. You don't need to install anything else
 to start the server:
 
 ```sh
-docker run --rm --name azforge-demo -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.1
+docker run --rm --name azforge-demo -p 127.0.0.1:10070:10070 ghcr.io/monk-eee/azforge:0.1.3
 ```
 
 To keep your repositories when the container goes away, give it a named volume.
@@ -21,10 +21,10 @@ Use environment variables for settings instead of replacing the command:
 
 ```sh
 docker run --rm --name azforge -p 127.0.0.1:10070:10070 \
-  -v azforge-data:/data -e AZFORGE_DATA_DIR=/data ghcr.io/monk-eee/azforge:0.1.1
+  -v azforge-data:/data -e AZFORGE_DATA_DIR=/data ghcr.io/monk-eee/azforge:0.1.3
 ```
 
-Or unpack a [native download](https://github.com/monk-eee/azforge/releases/tag/v0.1.1).
+Or unpack a [native download](https://github.com/monk-eee/azforge/releases/tag/v0.1.3).
 Put `azforge` and Git on your `PATH`. The server needs:
 
 - Git for Windows 2.48.1 or newer. Use a local NTFS drive for `--data-dir`.
@@ -123,9 +123,9 @@ See [HTTPS](docs/clients.md#https) for multiple host names or your own key.
 
 ## What else works?
 
-See [client support](https://github.com/monk-eee/azforge/blob/v0.1.1/docs/compatibility.md),
-[API limits](docs/clients.md#unsupported-in-011), the [Azuniverse explorer](docs/explorer.md)
-and [FSTOP setup](https://github.com/monk-eee/azforge/blob/v0.1.1/fstop/README.md).
+See [client support](https://github.com/monk-eee/azforge/blob/v0.1.3/docs/compatibility.md),
+[API limits](docs/clients.md#unsupported-in-013), the [Azuniverse explorer](docs/explorer.md)
+and [FSTOP setup](https://github.com/monk-eee/azforge/blob/v0.1.3/fstop/README.md).
 Use Git for writes. There's no SSH, Git LFS, pull requests or webhooks.
 A full documentation service hasn't been proven against Azforge yet.
 

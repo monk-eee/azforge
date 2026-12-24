@@ -572,3 +572,192 @@ fn a_history_page_needs_only_a_few_times_its_size() {
     // The page has 48 MiB of text, which is held at most twice.
     assert!(used < 48 * 3, "{used} MiB");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_clone_limits_the_memory_git_packs_with() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let repo = dir.path().join("az-site").canonicalize().unwrap();
+    // Too much to wait in pipes and sockets, so Git can't finish until it is read.
+    let mut seed = 1_u64;
+    let noise = (0..4 << 20).flat_map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed.to_le_bytes()
+    });
+    let mut data = b"commit refs/heads/noise\ncommitter Val <val@example.invalid> 1700000000 +0000\ndata 1\nx\nM 100644 inline noise\ndata 33554432\n".to_vec();
+    data.extend(noise);
+    data.push(b'\n');
+    load(&repo, &data);
+    let tip = git(&repo, "", &["rev-parse", "noise"], true);
+    let want = format!("want {}\n", tip.trim());
+    let unread = app
+        .http
+        .post(format!("{}/acme/site/_git/docs/git-upload-pack", app.git))
+        .bearer_auth("azforge-reader")
+        .header("content-type", "application/x-git-upload-pack-request")
+        .body(format!("{:04x}{want}00000009done\n", want.len() + 4))
+        .send()
+        .unwrap();
+    assert_eq!(unread.status(), 200);
+    let settings = || {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .find_map(|process| {
+                let read = |name| {
+                    let bytes = std::fs::read(process.path().join(name)).ok()?;
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                };
+                let here = process.path().join("cwd").read_link().ok()? == repo;
+                (here && read("cmdline")?.contains("pack-objects")).then(|| read("environ"))?
+            })
+    };
+    let started = std::time::Instant::now();
+    let settings = loop {
+        if let Some(settings) = settings() {
+            break settings.to_ascii_lowercase();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no pack-objects"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(unread);
+    assert!(settings.contains("pack.windowmemory"), "{settings}");
+}
+
+/// Adds a small object that is stored as a change to one of 257 MiB.
+fn load_change_to_huge(repo: &Path, kind: &str, small: &[u8]) -> String {
+    let git = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new("git")
+            .current_dir(repo)
+            .args(["-c", "core.compression=1"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        output.stdout
+    };
+    const HUGE: usize = 257 << 20;
+    let write = ["hash-object", "-w", "--literally", "-t", kind, "--stdin"];
+    let huge = git(&write, &vec![0; HUGE]);
+    let mut pack = git(&["pack-objects", "--quiet", "--stdout"], &huge);
+    // Replace the checksum with a second object and count it.
+    pack.truncate(pack.len() - 20);
+    pack[11] = 2;
+    let varint = |mut size: usize| {
+        let mut bytes = Vec::new();
+        while size >= 0x80 {
+            bytes.push(size as u8 | 0x80);
+            size >>= 7;
+        }
+        bytes.push(size as u8);
+        bytes
+    };
+    // The change keeps nothing: it only inserts the new content.
+    let mut delta = [varint(HUGE), varint(small.len())].concat();
+    delta.push(small.len() as u8);
+    delta.extend(small);
+    assert!(small.len() < 0x80 && (0x10..0x800).contains(&delta.len()));
+    let mut distance = pack.len() - 12;
+    pack.extend([0xe0 | (delta.len() & 0xf) as u8, (delta.len() >> 4) as u8]);
+    let mut offset = vec![(distance & 0x7f) as u8];
+    while distance >= 0x80 {
+        distance = (distance >> 7) - 1;
+        offset.push(0x80 | (distance & 0x7f) as u8);
+    }
+    pack.extend(offset.iter().rev());
+    let mut zlib = flate2::write::ZlibEncoder::new(pack, flate2::Compression::fast());
+    zlib.write_all(&delta).unwrap();
+    let mut pack = zlib.finish().unwrap();
+    let checksum = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &pack);
+    pack.extend(checksum.as_ref());
+    git(&["index-pack", "--stdin"], &pack);
+    let id = git(
+        &["hash-object", "--literally", "-t", kind, "--stdin"],
+        small,
+    );
+    String::from_utf8(id).unwrap().trim().to_owned()
+}
+
+#[test]
+fn small_objects_stored_as_changes_to_huge_ones_do_not_fill_the_memory() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let repo = dir.path().join("gh-docs");
+    let commit = |branch: &str, tree: &str| {
+        let id = git(
+            &repo,
+            "",
+            &[
+                "-c",
+                "user.name=Val",
+                "-c",
+                "user.email=val@example.invalid",
+                "commit-tree",
+                "-m",
+                "x",
+                tree,
+            ],
+            true,
+        );
+        git(
+            &repo,
+            "",
+            &["update-ref", &format!("refs/heads/{branch}"), id.trim()],
+            true,
+        );
+        id.trim().to_owned()
+    };
+    let file = load_change_to_huge(&repo, "blob", b"a small file\n");
+    let mut row = b"100644 note\0".to_vec();
+    row.extend((0..20).map(|i| u8::from_str_radix(&file[2 * i..2 * i + 2], 16).unwrap()));
+    let mut hash = Command::new("git")
+        .current_dir(&repo)
+        .args(["hash-object", "-w", "-t", "tree", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hash.stdin.take().unwrap().write_all(&row).unwrap();
+    let plain = String::from_utf8(hash.wait_with_output().unwrap().stdout).unwrap();
+    commit("file", plain.trim());
+    row[7..11].copy_from_slice(b"page");
+    let folder = commit("folder", &load_change_to_huge(&repo, "tree", &row));
+
+    let token = app.token(json!({}));
+    let note = app.get("/repos/octo/docs/contents/note?ref=file", &token, 200);
+    assert_eq!(note["content"], STANDARD.encode("a small file\n"));
+    let reply = app
+        .http
+        .get(format!("{}/repos/octo/docs/contents/?ref=folder", app.git))
+        .bearer_auth(&token)
+        .send()
+        .unwrap();
+    assert_eq!(reply.status(), 422);
+    let error: Value = reply.json().unwrap();
+    assert!(
+        error["message"].as_str().unwrap().contains("256 MiB"),
+        "{error}"
+    );
+    let page = format!("{}/explorer/repos/gh-docs/tree?sha={folder}", app.admin);
+    assert_eq!(app.http.get(page).send().unwrap().status(), 422);
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", app.child.id())).unwrap();
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .unwrap();
+        let kib: usize = peak.trim().trim_end_matches(" kB").parse().unwrap();
+        assert!(kib < 128 * 1024, "{kib} KiB");
+    }
+}
