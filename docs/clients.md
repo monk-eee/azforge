@@ -225,7 +225,7 @@ done
 For a container, stop it and do the same in its volume:
 
 ```sh
-docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.3 -c \
+docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.4 -c \
   'for repo in /data/*/; do if [ -f "$repo/HEAD" ]; then git --git-dir="$repo" gc --prune=now; fi; done'
 ```
 
@@ -666,7 +666,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.3
+## Unsupported in 0.1.4
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery

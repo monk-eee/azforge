@@ -2,7 +2,7 @@
 
 ## 0.1.4
 
-RELEASE BLOCKER: DATE
+Released on 24 December 2026.
 
 **Update if other people use the same computer.** Azforge didn't set permissions on
 its data directory.
@@ -50,6 +50,13 @@ sign them out or restart the computer before the first start.
 
 If others could change your data directory, make a new certificate with
 `--tls-replace`, because they may have copied its key.
+
+If you go back to 0.1.3, your data works as it is. On Linux and macOS, other users
+can then read the repositories that it adds. On Windows, the data directory stays
+closed, unless it also holds other files. Then other users may be able to read and
+change new repositories and tokens.
+
+The FSTOP pack hasn't been tested with 0.1.4 yet.
 
 ## 0.1.3
 
