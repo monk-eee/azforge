@@ -15,7 +15,7 @@ azuniverse-discovery = "=0.3.9"
 azuniverse-clock = "=0.3.9"
 azuniverse-identity = "=0.3.9"
 azuniverse-tls = "=0.3.9"
-base64 = "0.22"
+base64 = "0.23"
 futures-util = "0.3"
 gix = { version = "0.91", default-features = false, features = ["sha1", "parallel"] }
 hyper = { version = "1", features = ["server", "http1"] }
