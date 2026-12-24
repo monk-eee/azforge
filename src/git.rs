@@ -1121,14 +1121,17 @@ impl Repo {
             }
             // Start Git here so the guards above outlive it even if the
             // request goes away first.
-            let (mut child, stdin, stdout) = spawn(
+            let start = spawn(
                 &repo.dir,
                 &args,
                 writer.then_some(&repo.store_lock.writers),
                 v2,
-            )
-            .await
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            );
+            let (mut child, stdin, stdout) = crate::log::GUARD
+                .run(start)
+                .await
+                .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
             let mut guard = None;
             let mut stdout = stdout;
             let input_publish = input.publication.clone();
