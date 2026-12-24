@@ -66,6 +66,13 @@ impl Peer {
     }
 }
 
+/// Answers a request that panicked. Without this, its connection would close.
+async fn survive(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let result = crate::log::GUARD.run(next.run(req)).await;
+    result.unwrap_or_else(|_| crate::problem(&path, S::INTERNAL_SERVER_ERROR, None))
+}
+
 async fn history(req: Request, next: Next) -> Response {
     let history = req
         .uri()
@@ -177,7 +184,9 @@ pub async fn serve(
     stop: Shutdown,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> std::io::Result<()> {
-    let router = router.layer(axum::middleware::from_fn(history));
+    let router = router
+        .layer(axum::middleware::from_fn(history))
+        .layer(axum::middleware::from_fn(survive));
     let (drain, open) = watch::channel(());
     let mut listener = match tls {
         Some(tls) => Listener::Tls(TlsListener::new(listener, tls)),
@@ -192,7 +201,7 @@ pub async fn serve(
                 let guard = open.clone();
                 drop(exec::spawn_balanced(async move {
                     let _guard = guard;
-                    match incoming {
+                    let connection = async move { match incoming {
                         Incoming::Plain(stream) => {
                             let (read, write) = stream.into_split();
                             connection(Peer::Tcp(Arc::new(read)), write, router, stopping).await;
@@ -203,7 +212,9 @@ pub async fn serve(
                             let peer = Peer::Tls(Arc::new(Mutex::new(BufReader::with_capacity(1, read))));
                             connection(peer, write, router.layer(axum::Extension(name)), stopping).await;
                         }
-                    }
+                    } };
+                    // A panic is already in the log, and the connection is closed.
+                    let _ = crate::log::GUARD.run(connection).await;
                 }));
             }
         }
@@ -596,6 +607,116 @@ mod tests {
             server.await.unwrap().unwrap();
         })
         .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "A failed connection fails this test")]
+    fn a_panic_ends_only_its_own_request() {
+        use azuniverse_runtime::{BootOptions, boot};
+        async fn broken() -> String {
+            panic!("in a request")
+        }
+        boot::block_on_with(&BootOptions::new("panic-test"), |_| async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Shutdown::new();
+            let router = Router::new()
+                .route("/fine", axum::routing::get(|| async { "fine" }))
+                .route("/panic", axum::routing::get(broken))
+                .route(
+                    "/halfway",
+                    axum::routing::get(|| async {
+                        let rows = futures_util::stream::iter(0..2);
+                        Body::from_stream(rows.then(|row| async move {
+                            if row > 0 {
+                                // The first part is on its way by then.
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                panic!("in an answer");
+                            }
+                            Ok::<_, io::Error>("half")
+                        }))
+                    }),
+                );
+            let server = exec::spawn(serve(listener, router, stop.clone(), None));
+            let mut early = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let ask = async |socket: &mut tokio::net::TcpStream, path: &str| {
+                let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                socket.write_all(request.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                let end = async {
+                    while socket.read_buf(&mut reply).await.unwrap() > 0 {
+                        if reply.ends_with(b"fine") || reply.ends_with(b"}") {
+                            break;
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), end)
+                    .await
+                    .unwrap();
+                String::from_utf8(reply).unwrap()
+            };
+            assert!(ask(&mut early, "/panic").await.starts_with("HTTP/1.1 500 "));
+            // The same connection goes on, and so do new ones.
+            assert!(ask(&mut early, "/fine").await.ends_with("fine"));
+            let mut other = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let cut = ask(&mut other, "/halfway").await;
+            assert!(cut.contains("half") && !cut.ends_with("0\r\n\r\n"), "{cut}");
+            assert!(ask(&mut early, "/fine").await.ends_with("fine"));
+            stop.trigger();
+            server.await.unwrap().unwrap();
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+    async fn a_panic_during_a_push_leaves_nothing_behind() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let clock = azuniverse_clock::TestClock::frozen(std::time::UNIX_EPOCH);
+        let app = crate::auth::tests::fixture(&root, Arc::new(clock)).await;
+        let repo = app.repos.by_id("az-site").unwrap().clone();
+        let objects = root.path().join("az-site").join("objects");
+        let unfinished = move || {
+            std::fs::read_dir(&objects)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains("incoming-"))
+        };
+        // A new branch, and a pack that promises 1 MiB and stops earlier.
+        let (none, new) = ("0".repeat(40), "1".repeat(40));
+        let command = format!("{none} {new} refs/heads/broken\0report-status");
+        let mut push = format!("{:04x}{command}0000PACK", command.len() + 4).into_bytes();
+        push.extend(b"\0\0\0\x02\0\0\0\x01\xb0\x80\x80\x04\x78\x01");
+        for _ in 0..4 {
+            push.extend(b"\0\xff\xff\0\0");
+            push.extend([0; 65_535]);
+        }
+        let started = unfinished.clone();
+        let body = futures_util::stream::iter([Ok::<_, io::Error>(push)]).chain(
+            futures_util::stream::once(async move {
+                for _ in 0..500 {
+                    if started() {
+                        panic!("while Git is receiving");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(io::Error::other("Git never started"))
+            }),
+        );
+        let input = Input {
+            body: Body::from_stream(body),
+            gzip: false,
+            publication: Publication(watch::channel(Phase::Idle).0),
+        };
+        let reply = repo
+            .rpc(true, false, false, input, app, "azforge-writer".into())
+            .await;
+        assert_eq!(reply.unwrap_err(), S::INTERNAL_SERVER_ERROR);
+        assert!(!unfinished());
+        // Nothing holds the repository, and it still answers.
+        let drained = tokio::time::timeout(Duration::from_secs(5), repo.drain_push()).await;
+        assert!(drained.is_ok());
+        assert!(repo.text(&["rev-parse", "main"]).await.is_ok());
     }
 
     #[test]
