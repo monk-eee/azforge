@@ -36,6 +36,8 @@ pub struct Tokens {
     dirty: bool,
     // Changes in the journal, or None when a full save has to come first.
     journal: Option<usize>,
+    // Others can open what is made in the data directory.
+    open: bool,
 }
 
 // Changes since the last full save go to a journal in the pending file, which
@@ -56,9 +58,14 @@ pub async fn load(
     directory: &crate::directory::Directory,
     keys: &crate::app_jwt::Keys,
     now: i64,
+    open: bool,
 ) -> std::io::Result<Tokens> {
+    let none = Tokens {
+        open,
+        ..Tokens::default()
+    };
     let Some(path) = path else {
-        return Ok(Tokens::default());
+        return Ok(none);
     };
     let store = path.to_owned();
     let current = azuniverse_runtime::exec::spawn_blocking(move || {
@@ -88,7 +95,7 @@ pub async fn load(
     .await
     .map_err(std::io::Error::other)??;
     let mut tokens: Tokens = match tokio::fs::symlink_metadata(&current).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Tokens::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(none),
         Err(e) => return Err(e),
         Ok(meta) if meta.is_file() => {
             let (current, snapshot) = (current.clone(), path.to_owned());
@@ -99,7 +106,7 @@ pub async fn load(
             Tokens {
                 grants,
                 journal: Some(0),
-                ..Tokens::default()
+                ..none
             }
         }
         _ => return Err(std::io::Error::other("invalid installation grant store")),
@@ -117,11 +124,20 @@ pub async fn load(
                         && allowed(&installed.permissions, &grant.permissions)
                 })
     });
-    if tokens.grants.len() != before || current != path {
+    // On Windows, someone may have opened the file before it was closed, and could
+    // still add a token to it. So always make a new one.
+    if cfg!(windows) || tokens.grants.len() != before || current != path {
         let path = path.to_owned();
         return azuniverse_runtime::exec::spawn_blocking(move || {
-            match save(&path, &tokens.grants) {
+            match save(&path, &tokens.grants, tokens.open) {
                 Ok(published) => tokens.journal = published.then_some(0),
+                Err(e) if cfg!(windows) => {
+                    return Err(std::io::Error::other(format!(
+                        "cannot replace {}: {e}. Another program may have it open. Close that \
+                         one and start again",
+                        path.display()
+                    )));
+                }
                 Err(e) => {
                     tokens.dirty = true;
                     crate::log::line(format!("could not compact installation grant store: {e}"));
@@ -217,7 +233,12 @@ fn publish(
     })
 }
 
-fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::Result<()> {
+fn append(
+    path: &std::path::Path,
+    changes: &[Change],
+    first: bool,
+    open: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut data = if first { JOURNAL.to_vec() } else { Vec::new() };
     for change in changes {
@@ -225,6 +246,11 @@ fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::R
         data.push(b'\n');
     }
     let pending = path.with_extension("next");
+    if first && open {
+        return crate::git::retry_while_held(|| {
+            azuniverse_runtime::write_new_private_file(&pending, &data)
+        });
+    }
     if first {
         let mut tmp = staged(path)?;
         tmp.write_all(&data)?;
@@ -238,19 +264,24 @@ fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::R
 }
 
 // Returns whether the snapshot took its usual name, so a journal can start.
-fn save(path: &std::path::Path, grants: &Grants) -> std::io::Result<bool> {
+fn save(path: &std::path::Path, grants: &Grants, open: bool) -> std::io::Result<bool> {
     use std::io::Write;
-    let mut tmp = staged(path)?;
-    {
-        let mut out = std::io::BufWriter::new(&mut tmp);
-        serde_json::to_writer(&mut out, grants)?;
-        out.flush()?;
-    }
-    tmp.as_file().sync_all()?;
     // Commit to one known location first. If a reader prevents replacement,
     // restart always uses this newer snapshot, never the stale one.
     let pending = path.with_extension("next");
-    publish(tmp, |tmp| tmp.persist(&pending))?;
+    if open {
+        let data = serde_json::to_vec(grants)?;
+        crate::git::retry_while_held(|| azuniverse_runtime::write_private_file(&pending, &data))?;
+    } else {
+        let mut tmp = staged(path)?;
+        {
+            let mut out = std::io::BufWriter::new(&mut tmp);
+            serde_json::to_writer(&mut out, grants)?;
+            out.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        publish(tmp, |tmp| tmp.persist(&pending))?;
+    }
     if let Err(e) = crate::git::publish_blocking(&pending, path) {
         crate::log::line(format!(
             "installation grants committed to pending snapshot: {e}"
@@ -301,7 +332,7 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
         Save(Grants),
     }
     let writer = app.token_writer.clone().lock_owned().await;
-    let (path, work) = {
+    let (path, work, open) = {
         let mut tokens = app.tokens.clone().write_owned().await;
         let changes = std::mem::take(&mut tokens.unsaved);
         let Some(path) = app.token_file.clone() else {
@@ -315,10 +346,11 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
         // the cost of each change the same however many tokens are live.
         let room = |n: &usize| n + changes.len() <= tokens.grants.len();
         match tokens.journal.filter(room) {
-            Some(n) if !tokens.dirty => (path, Work::Append(changes, n)),
+            Some(n) if !tokens.dirty => (path, Work::Append(changes, n), tokens.open),
             _ => {
                 tokens.dirty = false;
-                (path, Work::Save(tokens.downgrade().grants.clone()))
+                let open = tokens.open;
+                (path, Work::Save(tokens.downgrade().grants.clone()), open)
             }
         }
     };
@@ -327,9 +359,9 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
         let _writer = writer;
         let saved = match work {
             Work::Append(changes, n) => {
-                append(&path, &changes, n == 0).map(|()| Some(n + changes.len()))
+                append(&path, &changes, n == 0, open).map(|()| Some(n + changes.len()))
             }
-            Work::Save(grants) => save(&path, &grants).map(|published| published.then_some(0)),
+            Work::Save(grants) => save(&path, &grants, open).map(|published| published.then_some(0)),
         };
         let mut state = state.blocking_write();
         match saved {
@@ -684,9 +716,11 @@ mod tests {
                 root.path(),
                 crate::catalog::samples(),
                 crate::catalog::Catalog::index(&crate::catalog::samples()).unwrap(),
+                true,
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
             tokens: Default::default(),
             token_writer: Default::default(),
         })
@@ -745,7 +779,7 @@ mod tests {
             }
             let file = copy.path().join(".azforge-grants");
             let app = &app;
-            let loaded = load(Some(&file), &app.repos.directory, &app.app_keys, 0).await;
+            let loaded = load(Some(&file), &app.repos.directory, &app.app_keys, 0, false).await;
             assert!(!file.with_extension("next").exists() || loaded.is_err());
             loaded.map(|tokens| tokens.grants)
         };

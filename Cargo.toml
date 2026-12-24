@@ -1,6 +1,6 @@
 [package]
 name = "azforge"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Local GitHub and Azure Repos emulation backed by Git"
 repository = "https://github.com/monk-eee/azforge"
@@ -10,11 +10,11 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 axum = "0.8"
-azuniverse-runtime = { version = "=0.3.6", default-features = false, features = ["tls"] }
-azuniverse-discovery = "=0.3.6"
-azuniverse-clock = "=0.3.6"
-azuniverse-identity = "=0.3.6"
-azuniverse-tls = "=0.3.6"
+azuniverse-runtime = { version = "=0.3.9", default-features = false, features = ["tls"] }
+azuniverse-discovery = "=0.3.9"
+azuniverse-clock = "=0.3.9"
+azuniverse-identity = "=0.3.9"
+azuniverse-tls = "=0.3.9"
 base64 = "0.22"
 futures-util = "0.3"
 gix = { version = "0.91", default-features = false, features = ["sha1", "parallel"] }
@@ -36,7 +36,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
-azuniverse-seed = "=0.3.6"
+azuniverse-seed = "=0.3.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["thread"] }
