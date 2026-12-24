@@ -22,7 +22,7 @@ pub fn close(root: &Path, repositories: &[String]) -> io::Result<bool> {
     for name in ["azforge-ca.pem", "azforge-leaf.pem"] {
         let path = root.join(name);
         if exists(&path)? {
-            check_owner(&path, &trusted)?;
+            check_owner(&path, &owned_or_roots)?;
         }
     }
     let private = [
@@ -33,14 +33,12 @@ pub fn close(root: &Path, repositories: &[String]) -> io::Result<bool> {
         azuniverse_tls::SELF_SIGNED_BUNDLE_NAME,
     ];
     let mut open = Vec::new();
-    // Git refuses a repository of root's, so don't let that start.
-    let repositories = repositories.iter().map(|id| (id.as_str(), true));
-    for (name, repository) in repositories.chain(private.map(|name| (name, false))) {
+    for name in repositories.iter().map(String::as_str).chain(private) {
         let path = root.join(name);
         if !exists(&path)? {
             continue;
         }
-        check_owner(&path, if repository { &owned } else { &trusted })?;
+        check_owner(&path, &owned)?;
         match keep_private(&path) {
             #[cfg(windows)]
             Ok(()) => windows::check_contents(&path)?,
@@ -77,12 +75,17 @@ fn owned(path: &Path) -> io::Result<bool> {
     gix::sec::identity::is_path_owned_by_current_user(path)
 }
 
-/// On Unix, root can change everything anyway, so a file of root's is no sign of
-/// anything wrong. A backup restored as root leaves such files.
-fn trusted(path: &Path) -> io::Result<bool> {
+/// A public certificate may also belong to root, as after restoring a backup, if
+/// nobody else can change it. Its content is compared with ours before use. That
+/// isn't enough for tokens and keys: others may have chosen what's in root's file.
+fn owned_or_roots(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(path)?) == 0 {
-        return Ok(true);
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.uid() == 0 && meta.mode() & 0o022 == 0 {
+            return Ok(true);
+        }
     }
     owned(path)
 }

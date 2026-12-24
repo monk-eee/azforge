@@ -262,23 +262,45 @@ fn what_another_user_put_there_stops_the_start() {
 /// Needs sudo without a password. CI has it.
 #[cfg(unix)]
 #[test]
-fn a_public_certificate_of_root_does_not_stop_the_start() {
+fn of_roots_files_only_a_closed_certificate_is_accepted() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir_in(".").unwrap();
     let store = dir.path().join("store");
-    let start = || drop(Server::with_args(&store, None, None, &["--tls-generate"]));
-    start();
+    let start = || Server::with_args(&store, None, None, &["--tls-generate"]);
+    drop(start());
     let trust = store.join("azforge-ca.pem");
     let before = fs::read(&trust).unwrap();
-    let done = Command::new("sudo")
-        .args(["-n", "chown", "0:0"])
-        .arg(&trust)
-        .stdin(Stdio::null())
-        .output();
-    if !done.is_ok_and(|output| output.status.success()) {
-        assert!(std::env::var_os("CI").is_none(), "sudo failed");
+    let give_to_root = |path: &Path| {
+        let mut command = Command::new("sudo");
+        command.args(["-n", "chown", "0:0"]).arg(path);
+        let done = command.stdin(Stdio::null()).output();
+        let done = done.is_ok_and(|output| output.status.success());
+        assert!(done || std::env::var_os("CI").is_none(), "sudo failed");
+        done
+    };
+    if !give_to_root(&trust) {
         eprintln!("not tested: this needs sudo");
         return;
     }
-    start();
+    drop(start());
     assert_eq!(fs::read(&trust).unwrap(), before);
+
+    // Others could still change this one, and clients trust what is in it.
+    let refused = |name: &str| {
+        let message = startup::failure(dir.path(), &["--tls-generate"]);
+        let expected = format!("{name} belongs to another user");
+        assert!(message.contains(&expected), "{message}");
+    };
+    fs::remove_file(&trust).unwrap();
+    fs::write(&trust, &before).unwrap();
+    fs::set_permissions(&trust, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(give_to_root(&trust));
+    refused("azforge-ca.pem");
+    fs::remove_file(&trust).unwrap();
+
+    // Someone else may have chosen the tokens in this one.
+    let grants = store.join(".azforge-grants.next");
+    fs::write(&grants, "{}").unwrap();
+    assert!(give_to_root(&grants));
+    refused(".azforge-grants.next");
 }
