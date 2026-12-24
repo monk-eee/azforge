@@ -126,7 +126,6 @@ fn lock_store(root: &Path, limit: std::time::Duration) -> io::Result<StoreLock> 
             "still in use by {HOLDER}, after waiting {seconds} seconds. Stop that Azforge, or try again shortly"
         )));
     }
-    crate::import::recover(root)?;
     Ok(StoreLock {
         writers,
         _server: server,
@@ -187,7 +186,8 @@ pub async fn seed(
     root: &Path,
     definitions: Vec<crate::catalog::Definition>,
     catalog: crate::catalog::Catalog,
-) -> io::Result<crate::catalog::Catalog> {
+    disposable: bool,
+) -> io::Result<(crate::catalog::Catalog, bool)> {
     use futures_util::StreamExt;
     let path = root.to_owned();
     let ids = |wanted: fn(&crate::import::Source) -> bool| -> Vec<String> {
@@ -199,11 +199,19 @@ pub async fn seed(
     };
     let every = ids(|_| true);
     let bare = ids(|source| matches!(source, crate::import::Source::Bare(_)));
-    let (store_lock, new, imports) = exec::spawn_blocking(move || {
-        // Locking also clears away imports that never finished.
+    let all: Vec<_> = definitions.iter().map(|d| d.id.clone()).collect();
+    let (closed, store_lock, new, imports) = exec::spawn_blocking(move || {
+        // A new one is closed before anything is made in it.
+        if !path.try_exists()? {
+            azuniverse_runtime::prepare_data_dir(&path)?;
+        }
         let lock = lock_store(&path, STORE_WAIT)?;
+        // A disposable directory was closed when it was made.
+        let closed = disposable || crate::private::close(&path, &all)?;
+        // Clear away imports that never finished.
+        crate::import::recover(&path)?;
         let new = not_imported(&path, &every);
-        Ok::<_, io::Error>((lock, new, not_imported(&path, &bare)))
+        Ok::<_, io::Error>((closed, lock, new, not_imported(&path, &bare)))
     })
     .await
     .map_err(io::Error::other)??;
@@ -215,7 +223,7 @@ pub async fn seed(
             let lock = store_lock.clone();
             async move {
                 let route = definition.route.clone();
-                let result = open(root, definition, lock, threads)
+                let result = open(root, definition, lock, threads, closed)
                     .await
                     .map_err(|e| io::Error::other(format!("repository {route}: {e}")));
                 (index, result)
@@ -237,7 +245,7 @@ pub async fn seed(
         };
         crate::log::line(format!("Imported {new} {noun}"));
     }
-    Ok(catalog.attach(repos))
+    Ok((catalog.attach(repos), closed))
 }
 
 async fn open(
@@ -245,13 +253,19 @@ async fn open(
     mut definition: crate::catalog::Definition,
     store_lock: Arc<StoreLock>,
     threads: usize,
+    closed: bool,
 ) -> io::Result<Repo> {
     let id = &definition.id;
     let dir = root.join(id);
     if !fs::try_exists(&dir).await? {
         let root = root.to_owned();
         let staging = exec::spawn_blocking(move || {
-            tempfile::Builder::new().prefix(".seed-").tempdir_in(root)
+            let staging = tempfile::Builder::new().prefix(".seed-").tempdir_in(root)?;
+            if !closed {
+                // If this fails, the data directory has had a warning already.
+                let _ = azuniverse_runtime::keep_private(staging.path());
+            }
+            Ok::<_, io::Error>(staging)
         })
         .await
         .map_err(io::Error::other)??;
@@ -323,6 +337,10 @@ async fn open(
     {
         return Err(io::Error::other("not an Azforge fixture"));
     }
+    let path = dir.clone();
+    exec::spawn_blocking(move || crate::settings::check(&path))
+        .await
+        .map_err(io::Error::other)??;
     recover(&dir, true).await?;
     if definition.sample {
         run(&dir, &["rev-parse", "--verify", "HEAD^{commit}"], &[]).await?;
@@ -626,6 +644,8 @@ pub(crate) fn git_command(dir: &Path) -> Command {
             "receive.unpackLimit=1",
             "-c",
             "receive.denyDeleteCurrent=true",
+            "-c",
+            "receive.denyCurrentBranch=refuse",
             "-c",
             "receive.fsckObjects=true",
             // Each of Git's threads compares a file with ten others, all in

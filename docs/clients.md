@@ -225,7 +225,7 @@ done
 For a container, stop it and do the same in its volume:
 
 ```sh
-docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.3 -c \
+docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.4 -c \
   'for repo in /data/*/; do if [ -f "$repo/HEAD" ]; then git --git-dir="$repo" gc --prune=now; fi; done'
 ```
 
@@ -321,10 +321,9 @@ Keep verification enabled. Changing this certificate's names needs a
 [new certificate](#replace-a-generated-certificate).
 
 The private `local-ca.pem` or `local-leaf.pem` bundle lives in the
-data directory, never in the separate export directory. On Unix the
-bundle is owner-only (`0600`); on Windows it inherits the directory ACL.
-Use a private directory restricted to the service account. Never mount it
-in clients. CA mode reuses its CA but issues a new server certificate on
+data directory, never in the separate export directory. Only you can open it,
+see [Other users of the same computer](#other-users-of-the-same-computer). Never
+mount it in clients. CA mode reuses its CA but issues a new server certificate on
 startup for the requested names, valid for at most 30 days. Direct trust
 reuses the same leaf. Both persisted identities last 3,650 days and an
 expired or invalid bundle stops startup. Nothing is renewed automatically.
@@ -361,6 +360,35 @@ Version 0.1.0 doesn't have this option. Stop it and delete two files: the trust
 file, and `local-leaf.pem` in the data directory (`local-ca.pem` without
 `--tls-self-signed`). The next start makes new ones and keeps your
 repositories and tokens.
+
+## Other users of the same computer
+
+Only the account that runs Azforge can open its repositories, tokens and private
+keys. On Windows, so can administrators, the system, and accounts that the
+folder's permissions name. Azforge checks this at every start and closes what is
+open.
+
+- **On Windows** it closes the whole data directory, including the public
+  certificate. To give that to other accounts, use `--tls-export` with a path
+  outside. If the directory holds files that aren't Azforge's, it stays as it is,
+  and Azforge closes only its repositories, tokens and private keys.
+- **On Linux and macOS** the directory itself keeps its permissions, so others can
+  read `azforge-ca.pem` or `azforge-leaf.pem` in it.
+- **If something can't be closed**, for example on a drive without permissions, or
+  if others can add files to the directory, the log has a warning.
+
+If something in the data directory belongs to another user, Azforge doesn't start and
+names it, because that user could have put it there. Look at what it is before you
+move it away or make yourself its owner.
+
+Git can start programs that a repository's `config` names. Azforge writes no such
+settings and refuses to start if it finds one. The message names the file and the
+line. Remove the line if you added it. If you didn't, someone else could change
+your data directory, so check the repositories as well. Settings such as
+`gc.auto`, `pack.threads` or the address of a remote may stay.
+
+Azforge also refuses a repository that uses the objects of another one through
+`objects/info/alternates`. Imports have never allowed that.
 
 ## Environment-only containers
 
@@ -638,7 +666,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.3
+## Unsupported in 0.1.4
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery

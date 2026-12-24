@@ -22,6 +22,8 @@ mod import;
 mod log;
 mod objects;
 mod pages;
+mod private;
+mod settings;
 mod tls;
 mod transport;
 #[cfg(windows)]
@@ -318,7 +320,7 @@ static CPUS: std::sync::LazyLock<usize> =
 fn main() -> std::process::ExitCode {
     log::catch_panics();
     std::sync::LazyLock::force(&log::GUARD);
-    log::catch_accept_errors();
+    log::catch_shared_reports();
     let result = run();
     if let Err(error) = &result {
         log::line(format!("Azforge could not start: {error}"));
@@ -338,7 +340,10 @@ fn run() -> io::Result<()> {
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.
     let Cli::Serve { data_dir, .. } = &cli;
-    let disposable = data_dir.is_none().then(tempfile::tempdir).transpose()?;
+    let disposable = data_dir
+        .is_none()
+        .then(|| azuniverse_runtime::create_private_temp_dir("azforge-"))
+        .transpose()?;
     let root = data_dir
         .clone()
         .or_else(|| disposable.as_ref().map(|d| d.path().to_owned()))
@@ -413,10 +418,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
     #[cfg(windows)]
     git::require_supported().await?;
     let store_error = |e| io::Error::other(format!("data directory {}: {e}", root.display()));
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(store_error)?;
-    let repos = git::seed(&root, definitions, catalog)
+    let (repos, closed) = git::seed(&root, definitions, catalog, data_dir.is_none())
         .await
         .map_err(store_error)?;
     let tls_hosts = tls.hosts().to_vec();
@@ -427,6 +429,8 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         &repos.directory,
         &app_keys,
         time::OffsetDateTime::from(clock.now()).unix_timestamp(),
+        // On Unix, a new file is always private.
+        cfg!(windows) && !closed,
     )
     .await?;
     let listener = TcpListener::bind((bind, port))

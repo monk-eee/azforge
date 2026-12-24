@@ -131,7 +131,7 @@ async fn a_panic_while_reading_is_answered_from_a_fresh_repository() {
     let root = tempfile::tempdir_in(".").unwrap();
     let definitions = crate::catalog::samples();
     let catalog = crate::catalog::Catalog::index(&definitions).unwrap();
-    let repos = crate::git::seed(root.path(), definitions, catalog)
+    let (repos, _) = crate::git::seed(root.path(), definitions, catalog, true)
         .await
         .unwrap();
     let repo = repos.by_id("gh-docs").unwrap();

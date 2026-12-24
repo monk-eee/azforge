@@ -11,7 +11,7 @@ or the exported pack. On Linux x86-64, use Docker and Python 3.12 or newer.
 From a clean checkout:
 
 ```sh
-export AZFORGE_IMAGE=ghcr.io/monk-eee/azforge:0.1.3
+export AZFORGE_IMAGE=ghcr.io/monk-eee/azforge:0.1.4
 docker build --build-arg AZFORGE_IMAGE="$AZFORGE_IMAGE" \
   -t azforge:garden examples/garden
 python3 scripts/image-smoke.py azforge:garden --platform linux/amd64 --garden image

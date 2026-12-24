@@ -44,7 +44,7 @@ def main():
     parser.add_argument("image")
     parser.add_argument("--engine", default="docker")
     parser.add_argument("--platform", required=True, choices=("linux/amd64", "linux/arm64"))
-    parser.add_argument("--version", default="0.1.3")
+    parser.add_argument("--version", default="0.1.4")
     parser.add_argument("--garden", choices=("mount", "image"),
                         help="Check examples/garden mounted read-only or included in the image")
     args = parser.parse_args()

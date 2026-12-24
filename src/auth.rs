@@ -39,6 +39,8 @@ pub struct Tokens {
     writing: bool,
     // Changes in the journal, or None when a full save has to come first.
     journal: Option<usize>,
+    // Others can open what is made in the data directory.
+    open: bool,
 }
 
 // Changes since the last full save go to a journal in the pending file, which
@@ -59,9 +61,14 @@ pub async fn load(
     directory: &crate::directory::Directory,
     keys: &crate::app_jwt::Keys,
     now: i64,
+    open: bool,
 ) -> std::io::Result<Tokens> {
+    let none = Tokens {
+        open,
+        ..Tokens::default()
+    };
     let Some(path) = path else {
-        return Ok(Tokens::default());
+        return Ok(none);
     };
     let store = path.to_owned();
     let current = azuniverse_runtime::exec::spawn_blocking(move || {
@@ -91,7 +98,7 @@ pub async fn load(
     .await
     .map_err(std::io::Error::other)??;
     let mut tokens: Tokens = match tokio::fs::symlink_metadata(&current).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Tokens::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(none),
         Err(e) => return Err(e),
         Ok(meta) if meta.is_file() => {
             let (current, snapshot) = (current.clone(), path.to_owned());
@@ -102,7 +109,7 @@ pub async fn load(
             Tokens {
                 grants,
                 journal: Some(0),
-                ..Tokens::default()
+                ..none
             }
         }
         _ => return Err(std::io::Error::other("invalid installation grant store")),
@@ -120,11 +127,20 @@ pub async fn load(
                         && allowed(&installed.permissions, &grant.permissions)
                 })
     });
-    if tokens.grants.len() != before || current != path {
+    // On Windows, someone may have opened the file before it was closed, and could
+    // still add a token to it. So always make a new one.
+    if cfg!(windows) || tokens.grants.len() != before || current != path {
         let path = path.to_owned();
         return azuniverse_runtime::exec::spawn_blocking(move || {
-            match save(&path, &tokens.grants) {
+            match save(&path, &tokens.grants, tokens.open) {
                 Ok(published) => tokens.journal = published.then_some(0),
+                Err(e) if cfg!(windows) => {
+                    return Err(std::io::Error::other(format!(
+                        "cannot replace {}: {e}. Another program may have it open. Close that \
+                         one and start again",
+                        path.display()
+                    )));
+                }
                 Err(e) => {
                     tokens.dirty = true;
                     crate::log::line(format!("could not compact installation grant store: {e}"));
@@ -220,7 +236,12 @@ fn publish(
     })
 }
 
-fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::Result<()> {
+fn append(
+    path: &std::path::Path,
+    changes: &[Change],
+    first: bool,
+    open: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut data = if first { JOURNAL.to_vec() } else { Vec::new() };
     for change in changes {
@@ -228,6 +249,11 @@ fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::R
         data.push(b'\n');
     }
     let pending = path.with_extension("next");
+    if first && open {
+        return crate::git::retry_while_held(|| {
+            azuniverse_runtime::write_new_private_file(&pending, &data)
+        });
+    }
     if first {
         let mut tmp = staged(path)?;
         tmp.write_all(&data)?;
@@ -241,19 +267,24 @@ fn append(path: &std::path::Path, changes: &[Change], first: bool) -> std::io::R
 }
 
 // Returns whether the snapshot took its usual name, so a journal can start.
-fn save(path: &std::path::Path, grants: &Grants) -> std::io::Result<bool> {
+fn save(path: &std::path::Path, grants: &Grants, open: bool) -> std::io::Result<bool> {
     use std::io::Write;
-    let mut tmp = staged(path)?;
-    {
-        let mut out = std::io::BufWriter::new(&mut tmp);
-        serde_json::to_writer(&mut out, grants)?;
-        out.flush()?;
-    }
-    tmp.as_file().sync_all()?;
     // Commit to one known location first. If a reader prevents replacement,
     // restart always uses this newer snapshot, never the stale one.
     let pending = path.with_extension("next");
-    publish(tmp, |tmp| tmp.persist(&pending))?;
+    if open {
+        let data = serde_json::to_vec(grants)?;
+        crate::git::retry_while_held(|| azuniverse_runtime::write_private_file(&pending, &data))?;
+    } else {
+        let mut tmp = staged(path)?;
+        {
+            let mut out = std::io::BufWriter::new(&mut tmp);
+            serde_json::to_writer(&mut out, grants)?;
+            out.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        publish(tmp, |tmp| tmp.persist(&pending))?;
+    }
     if let Err(e) = crate::git::publish_blocking(&pending, path) {
         crate::log::line(format!(
             "installation grants committed to pending snapshot: {e}"
@@ -300,7 +331,7 @@ pub async fn close(app: &Forge) {
 // queue behind disk I/O; authorizations never do.
 async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
     let writer = app.token_writer.clone().lock_owned().await;
-    let (path, work, grants) = {
+    let (path, work, grants, open) = {
         let mut tokens = app.tokens.clone().write_owned().await;
         let Some(path) = app.token_file.clone() else {
             tokens.unsaved.clear();
@@ -310,17 +341,18 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
             // An earlier writer saved this request's change with its own.
             return Ok(());
         };
+        let open = tokens.open;
         let grants = matches!(work, Work::Save).then(|| tokens.downgrade().grants.clone());
-        (path, work, grants.unwrap_or_default())
+        (path, work, grants.unwrap_or_default(), open)
     };
     let state = app.tokens.clone();
     azuniverse_runtime::exec::spawn_blocking(move || {
         let _writer = writer;
         let saved = match work {
             Work::Append(changes, n) => {
-                append(&path, &changes, n == 0).map(|()| Some(n + changes.len()))
+                append(&path, &changes, n == 0, open).map(|()| Some(n + changes.len()))
             }
-            Work::Save => save(&path, &grants).map(|published| published.then_some(0)),
+            Work::Save => save(&path, &grants, open).map(|published| published.then_some(0)),
         };
         let mut state = state.blocking_write();
         match saved {
@@ -701,9 +733,11 @@ pub(crate) mod tests {
                 root.path(),
                 crate::catalog::samples(),
                 crate::catalog::Catalog::index(&crate::catalog::samples()).unwrap(),
+                true,
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
             tokens: Default::default(),
             token_writer: Default::default(),
         })
@@ -766,7 +800,7 @@ pub(crate) mod tests {
             }
         }
         let file = copy.path().join(".azforge-grants");
-        let loaded = load(Some(&file), &app.repos.directory, &app.app_keys, 0)
+        let loaded = load(Some(&file), &app.repos.directory, &app.app_keys, 0, false)
             .await
             .unwrap();
         assert_eq!(loaded.grants.len(), 2);
@@ -775,7 +809,7 @@ pub(crate) mod tests {
         app.tokens.write().await.writing = true;
         app.tokens.write().await.grants.clear();
         close(app).await;
-        let loaded = load(Some(&path), &app.repos.directory, &app.app_keys, 0).await;
+        let loaded = load(Some(&path), &app.repos.directory, &app.app_keys, 0, false).await;
         assert!(loaded.unwrap().grants.is_empty());
     }
 
@@ -807,7 +841,7 @@ pub(crate) mod tests {
             }
             let file = copy.path().join(".azforge-grants");
             let app = &app;
-            let loaded = load(Some(&file), &app.repos.directory, &app.app_keys, 0).await;
+            let loaded = load(Some(&file), &app.repos.directory, &app.app_keys, 0, false).await;
             assert!(!file.with_extension("next").exists() || loaded.is_err());
             loaded.map(|tokens| tokens.grants)
         };

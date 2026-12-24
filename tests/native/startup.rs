@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-fn failure(root: &Path, args: &[&str]) -> String {
+pub(super) fn failure(root: &Path, args: &[&str]) -> String {
     let result = Server::command()
         .current_dir(root)
         .args([
