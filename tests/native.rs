@@ -29,6 +29,8 @@ mod import;
 mod log;
 #[path = "native/logins.rs"]
 mod logins;
+#[path = "native/private.rs"]
+mod private;
 #[path = "native/providers.rs"]
 mod providers;
 #[path = "native/regressions.rs"]

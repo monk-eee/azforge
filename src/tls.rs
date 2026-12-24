@@ -20,7 +20,7 @@ use tokio_rustls::{
 
 // A new certificate waits here until its trust file is in place. If Azforge
 // stops in between, the next start finds it and finishes.
-const PENDING: &str = ".azforge-tls";
+pub(crate) const PENDING: &str = ".azforge-tls";
 // Inside PENDING from just before the trust file is replaced. Clients may then
 // have the new one, so going back to the old certificate isn't safe any more.
 const REPLACED: &str = "trust-replaced";
@@ -333,10 +333,11 @@ fn export(dir: &Path, path: &Path, pem: &[u8], marker: Option<&PathBuf>) -> io::
         }
         #[cfg(unix)]
         let _ = fs::File::open(dir).and_then(|d| d.sync_all());
-        return Ok(());
+        return only_readable(path, pem);
     }
-    match file.persist_noclobber(path) {
-        Ok(_) => Ok(()),
+    // Close it first, or it looks as if another program had it open.
+    match file.persist_noclobber(path).map(drop) {
+        Ok(()) => only_readable(path, pem),
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(path)?;
             if meta.is_file()
@@ -353,4 +354,13 @@ fn export(dir: &Path, path: &Path, pem: &[u8], marker: Option<&PathBuf>) -> io::
         }
         Err(e) => Err(e.error),
     }
+}
+
+// Clients trust whatever is in this file, so nobody else may change it. On Unix
+// its mode says so already.
+fn only_readable(path: &Path, pem: &[u8]) -> io::Result<()> {
+    if cfg!(windows) {
+        azuniverse_runtime::write_public_file(path, pem)?;
+    }
+    Ok(())
 }

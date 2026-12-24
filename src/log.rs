@@ -46,30 +46,35 @@ pub fn catch_panics() {
     }
 }
 
-/// The HTTPS listener says through `tracing` that it can't accept clients. It
-/// also reports every failed handshake, with the client's address. Those are
-/// the client's problem and would fill the log.
-struct AcceptErrors;
+/// Two parts of the shared code report through `tracing`: the HTTPS listener
+/// when it can't accept clients, and the one that keeps other users out of files
+/// when it can't. The listener also reports every failed handshake, with the
+/// client's address. Those are the client's problem and would fill the log.
+struct Shared;
 
-impl<S: Subscriber> Layer<S> for AcceptErrors {
+impl<S: Subscriber> Layer<S> for Shared {
     fn enabled(&self, event: &Metadata<'_>, _: Context<'_, S>) -> bool {
-        event.target() == "azuniverse_runtime::tls_listener"
-            && event.fields().field("peer").is_none()
+        match event.target() {
+            "azuniverse_runtime::tls_listener" => event.fields().field("peer").is_none(),
+            target => target == PRIVATE_FILES,
+        }
     }
 
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        event.record(&mut |field: &Field, value: &dyn Debug| {
-            if field.name() == "error" {
-                line(format!("listener accept failed ({value:?}); retrying"));
-            }
+        let private = event.metadata().target() == PRIVATE_FILES;
+        event.record(&mut |field: &Field, value: &dyn Debug| match field.name() {
+            "message" if private => line(format!("Warning: {value:?}")),
+            "error" if !private => line(format!("listener accept failed ({value:?}); retrying")),
+            _ => {}
         });
     }
 }
 
-pub fn catch_accept_errors() {
+const PRIVATE_FILES: &str = "azuniverse_runtime::private_files";
+
+pub fn catch_shared_reports() {
     // Fails only if this was called before.
-    let _ =
-        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(AcceptErrors));
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Shared));
 }
 
 #[cfg(test)]

@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.1.4
+
+RELEASE BLOCKER: DATE
+
+**Update if other people use the same computer.** Azforge didn't set permissions on
+its data directory.
+
+- **On Windows**, in a folder that others can write to, such as one directly on a
+  drive, they could read your repositories and certificate keys, and change files.
+  By changing a repository's settings, they could make Git run a program as you. A
+  folder in your user profile was already closed to them.
+- **On Linux and macOS**, others could read your repositories, but not change them.
+  Tokens and keys were already closed.
+
+If you can't update yet, stop Azforge and protect the data directory yourself:
+
+- **On Windows**, copy it into your user profile, use the copy and delete the old
+  one. Don't move it, because a moved folder keeps its old permissions.
+  If you don't trust the other users, start with a new, empty data directory there
+  instead, because a copy keeps anything they changed.
+- **On Linux and macOS**, run `chmod 700` on it. Other users then can't read the
+  public certificate in it either, so use `--tls-export` if they need it.
+
+### What may break
+
+- **On Windows, other accounts lose access to the data directory**, including the
+  public certificate in it. Use `--tls-export` to put that somewhere else. Accounts
+  that you gave access by name keep it.
+- **On Linux and macOS, other accounts can't read the repository folders any more**,
+  so run a backup as the account that runs Azforge, or as root. The data directory
+  itself keeps its permissions, and so does the public certificate in it.
+- **Azforge doesn't start if something it uses in the data directory belongs to
+  another user**, because they may have put it there. The message names it.
+- **Azforge doesn't start if a repository's `config` has settings that can start a
+  program**, or that it doesn't know. The message names the file and the line.
+  Azforge itself never writes such settings. The same goes for a repository that
+  uses another one's objects through `objects/info/alternates`.
+
+### Upgrading
+
+Stop Azforge, replace the binary or image and start it with the same options. The
+first start closes the data directory, which can take a few seconds. If it can't,
+Azforge says why and doesn't start. On a drive without permissions, such as many USB
+drives, it starts with a warning.
+
+Other users who are signed in may still have files open. If you don't trust them,
+sign them out or restart the computer before the first start.
+
+If others could change your data directory, make a new certificate with
+`--tls-replace`, because they may have copied its key.
+
 ## 0.1.3
 
 Released on 24 December 2026.
