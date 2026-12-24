@@ -22,7 +22,7 @@ pub fn close(root: &Path, repositories: &[String]) -> io::Result<bool> {
     for name in ["azforge-ca.pem", "azforge-leaf.pem"] {
         let path = root.join(name);
         if exists(&path)? {
-            check_owner(&path, &owned)?;
+            check_owner(&path, &trusted)?;
         }
     }
     let private = [
@@ -33,12 +33,14 @@ pub fn close(root: &Path, repositories: &[String]) -> io::Result<bool> {
         azuniverse_tls::SELF_SIGNED_BUNDLE_NAME,
     ];
     let mut open = Vec::new();
-    for name in repositories.iter().map(String::as_str).chain(private) {
+    // Git refuses a repository of root's, so don't let that start.
+    let repositories = repositories.iter().map(|id| (id.as_str(), true));
+    for (name, repository) in repositories.chain(private.map(|name| (name, false))) {
         let path = root.join(name);
         if !exists(&path)? {
             continue;
         }
-        check_owner(&path, &owned)?;
+        check_owner(&path, if repository { &owned } else { &trusted })?;
         match keep_private(&path) {
             #[cfg(windows)]
             Ok(()) => windows::check_contents(&path)?,
@@ -73,6 +75,16 @@ fn owned(path: &Path) -> io::Result<bool> {
     // Git asks the same before it trusts a repository. Administrators count as
     // the user if the user is one.
     gix::sec::identity::is_path_owned_by_current_user(path)
+}
+
+/// On Unix, root can change everything anyway, so a file of root's is no sign of
+/// anything wrong. A backup restored as root leaves such files.
+fn trusted(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(path)?) == 0 {
+        return Ok(true);
+    }
+    owned(path)
 }
 
 fn check_owner(path: &Path, owned: &dyn Fn(&Path) -> io::Result<bool>) -> io::Result<()> {

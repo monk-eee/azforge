@@ -258,3 +258,27 @@ fn what_another_user_put_there_stops_the_start() {
         assert!(message.contains("belongs to another user"), "{message}");
     }
 }
+
+/// Needs sudo without a password. CI has it.
+#[cfg(unix)]
+#[test]
+fn a_public_certificate_of_root_does_not_stop_the_start() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    let start = || drop(Server::with_args(&store, None, None, &["--tls-generate"]));
+    start();
+    let trust = store.join("azforge-ca.pem");
+    let before = fs::read(&trust).unwrap();
+    let done = Command::new("sudo")
+        .args(["-n", "chown", "0:0"])
+        .arg(&trust)
+        .stdin(Stdio::null())
+        .output();
+    if !done.is_ok_and(|output| output.status.success()) {
+        assert!(std::env::var_os("CI").is_none(), "sudo failed");
+        eprintln!("not tested: this needs sudo");
+        return;
+    }
+    start();
+    assert_eq!(fs::read(&trust).unwrap(), before);
+}
