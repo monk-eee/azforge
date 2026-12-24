@@ -1,7 +1,7 @@
 //! Log lines go to stderr on a thread of their own, so that nobody waits for a
 //! pipe that nobody reads.
 
-use azuniverse_runtime::{DroppedLines, LogWriter};
+use azuniverse_runtime::{DroppedLines, LogWriter, PanicGuard};
 use std::{
     fmt::Debug,
     io::{self, Write},
@@ -45,6 +45,11 @@ pub fn catch_panics() {
         log.catch_panics();
     }
 }
+
+/// Keeps Azforge running after a panic in one request or connection. Anywhere
+/// else, a panic still stops it.
+pub static GUARD: LazyLock<PanicGuard> =
+    LazyLock::new(|| PanicGuard::new(|panic| line(panic.to_string())));
 
 /// The HTTPS listener says through `tracing` that it can't accept clients. It
 /// also reports every failed handshake, with the client's address. Those are

@@ -325,23 +325,24 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
     let state = app.tokens.clone();
     azuniverse_runtime::exec::spawn_blocking(move || {
         let _writer = writer;
+        let mut unsaved = Unsaved {
+            state,
+            issued,
+            saved: false,
+        };
         let saved = match work {
             Work::Append(changes, n) => {
                 append(&path, &changes, n == 0).map(|()| Some(n + changes.len()))
             }
             Work::Save(grants) => save(&path, &grants).map(|published| published.then_some(0)),
         };
-        let mut state = state.blocking_write();
         match saved {
             Ok(journal) => {
-                state.journal = journal;
+                unsaved.state.blocking_write().journal = journal;
+                unsaved.saved = true;
                 Ok(())
             }
             Err(e) => {
-                state.dirty = true;
-                if let Some(key) = issued {
-                    state.grants.remove(&key);
-                }
                 crate::log::line(format!("could not save installation grants; revocations may not survive restart until retry: {e}"));
                 Err(S::INTERNAL_SERVER_ERROR)
             }
@@ -349,6 +350,26 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
     })
     .await
     .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+}
+
+/// Changes that are being written. Unless that succeeds, the next write has to
+/// save everything again. This also holds after a panic.
+struct Unsaved {
+    state: Arc<tokio::sync::RwLock<Tokens>>,
+    issued: Option<Arc<str>>,
+    saved: bool,
+}
+
+impl Drop for Unsaved {
+    fn drop(&mut self) {
+        if !self.saved {
+            let mut state = self.state.blocking_write();
+            state.dirty = true;
+            if let Some(key) = &self.issued {
+                state.grants.remove(key);
+            }
+        }
+    }
 }
 
 pub async fn revoke(app: &Forge, token: &str) -> Result<(), S> {
@@ -653,7 +674,7 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{
         body::{Body, to_bytes},
@@ -666,7 +687,7 @@ mod tests {
         clippy::unwrap_used,
         reason = "Fixture setup failures should fail this test"
     )]
-    async fn fixture(root: &tempfile::TempDir, clock: Arc<TestClock>) -> Arc<Forge> {
+    pub(crate) async fn fixture(root: &tempfile::TempDir, clock: Arc<TestClock>) -> Arc<Forge> {
         Arc::new(Forge {
             stop: azuniverse_runtime::Shutdown::new(),
             identity: None,
@@ -715,6 +736,36 @@ mod tests {
         assert!(installation(&app, &tokens[1], None).await.is_ok());
         drop(busy);
         revoke.await.unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+    fn a_panic_while_saving_leaves_the_changes_unsaved() {
+        let state = Arc::new(tokio::sync::RwLock::new(Tokens::default()));
+        let key: Arc<str> = "key".into();
+        let grant = Grant {
+            repos: Default::default(),
+            installation: 42,
+            issuer: Default::default(),
+            permissions: Default::default(),
+            expires: 1,
+        };
+        state
+            .blocking_write()
+            .grants
+            .insert(key.clone(), Arc::new(grant));
+        let unsaved = Unsaved {
+            state: state.clone(),
+            issued: Some(key),
+            saved: false,
+        };
+        let write = std::thread::spawn(move || {
+            let _unsaved = unsaved;
+            panic!("while writing");
+        });
+        assert!(write.join().is_err());
+        let state = state.blocking_read();
+        assert!(state.dirty && state.grants.is_empty());
     }
 
     #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]

@@ -429,18 +429,18 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-clock"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53c01c4edcd174a7da39a41ea5770a02f093a73e51b8d01efab305eee7c79b45"
+checksum = "6dfda73e722d9d12d2ee0b579516d4740cd249ffce12b4b12d7fe673e8f4c3e9"
 dependencies = [
  "tick",
 ]
 
 [[package]]
 name = "azuniverse-discovery"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a9133365a90a8717a6bbc0cfac518b4556bd585cbfc1ae6fa3d45de1fc38851"
+checksum = "58847e4d1b283a672620bdc19057149a608bd6a9f0abf780376f844c815cb954"
 dependencies = [
  "http",
  "serde",
@@ -448,9 +448,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-http"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31139e8e4c0be435d678c5fc2b27a3c027cf76b55d886788e76d08dfb74dfa4a"
+checksum = "f2670d357356796e27f6021399c53b8260672a4fefe427329dde7d07642cf0cb"
 dependencies = [
  "anyspawn",
  "bytesbuf",
@@ -477,9 +477,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-identity"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3792fcc4c524cc74db2493922206346365297765c3bb2078351d236c2cec6eaf"
+checksum = "64ab1a2fb48976e8ccc3d2e55b2342d05f1f56e513473236ec4f3582b577a2fc"
 dependencies = [
  "axum",
  "azuniverse-clock",
@@ -493,9 +493,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-runtime"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f242fe4722fec28669badad6671b0efbdfb34506913807b82bacddd3aed08b28"
+checksum = "9eaaf23a2091ca2639da2ae003a111b32dcc7d64ebaa004a857b35b2d000c8ad"
 dependencies = [
  "anyspawn",
  "arty",
@@ -504,6 +504,7 @@ dependencies = [
  "clap",
  "fundle",
  "hyper",
+ "many_cpus",
  "ohno",
  "rallocator",
  "seismograph 0.7.1",
@@ -517,9 +518,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-seed"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b817e6fc64449dc7812e4749ac9bc29ad252fb44e494123286a4201ac2c2702d"
+checksum = "2c0c7e0f8b58f0a2a80f36333884fb26a76130cdc5f5da20605ade693472f8c7"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -528,9 +529,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-tls"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd06dca8f7d240ccdb14f63549f941f1d5b93e38bfa57f7360256e9497dcff08"
+checksum = "d744886cbb5008b845e60ff4ebdf5a00f75df05761254c8b992a920dd06965ca"
 dependencies = [
  "base64 0.23.1",
  "p12-keystore",

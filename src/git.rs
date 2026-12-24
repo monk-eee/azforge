@@ -998,7 +998,7 @@ impl Repo {
             .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         let (tx, rx) = mpsc::channel(1);
-        let task = exec::spawn(async move {
+        let transfer = async move {
             let _slot = slot;
             let io = async {
                 tokio::try_join!(
@@ -1022,6 +1022,10 @@ impl Repo {
                 .success()
                 .then_some(())
                 .ok_or(S::NOT_FOUND)
+        };
+        let task = exec::spawn(async move {
+            let result = crate::log::GUARD.run(transfer).await;
+            result.unwrap_or(Err(S::INTERNAL_SERVER_ERROR))
         });
         response_body(rx, task, Vec::new()).await
     }
@@ -1164,6 +1168,11 @@ impl Repo {
                     }
                 )?;
                 Ok(())
+            };
+            // After a panic, clean up as after any other failure.
+            let io = async {
+                let result = crate::log::GUARD.run(io).await;
+                result.unwrap_or(Err(S::INTERNAL_SERVER_ERROR))
             };
             let result = tokio::select! {
                 () = tx.closed(), if !writer => Err(S::BAD_REQUEST),
