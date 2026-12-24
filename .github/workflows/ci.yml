@@ -1,5 +1,10 @@
 name: Published files and clients
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      ownership:
+        type: boolean
+        default: false
 permissions:
   actions: read
   contents: read
@@ -13,7 +18,21 @@ defaults:
   run:
     shell: bash
 jobs:
+  storage:
+    if: inputs.ownership
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -u scripts/volumes.py
   compare:
+    if: ${{ !inputs.ownership }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -36,6 +55,7 @@ jobs:
           echo "${DIGEST#sha256:}  blobs/sha256/${DIGEST#sha256:}" | sha256sum -c -
           jq -e --arg digest "$DIGEST" '.manifests | any(.digest==$digest)' index.json
   clients:
+    if: ${{ !inputs.ownership }}
     strategy:
       fail-fast: false
       matrix:
