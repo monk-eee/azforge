@@ -66,8 +66,19 @@ jobs:
         run: |
           npm ci --prefix scripts --ignore-scripts --no-audit --no-fund
           py=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
-          for mode in verify sdk; do
+          base=https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=python
+            curl -qfsSL --retry 3 "$base-windows-x86_64.zip" -o pandoc.zip
+            "$(cygpath -S)/tar.exe" -xf pandoc.zip
+            export PATH="$PWD/pandoc-3.6.4:$PATH"
+          else
+            curl -qfsSL --retry 3 "$base-linux-$ARCH.tar.gz" -o pandoc.tar.gz
+            tar -xzf pandoc.tar.gz
+            export PATH="$PWD/pandoc-3.6.4/bin:$PATH"
+          fi
+          pandoc --version
+          for mode in sdk verify; do
             "$py" scripts/proof.py "$mode" --binary "$VERSION/azforge${{ matrix.exe }}"
           done
       - name: Upgrade the 0.1.2 volume to the public 0.1.3 image
