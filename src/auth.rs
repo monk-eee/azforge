@@ -34,6 +34,9 @@ pub struct Tokens {
     unsaved: Vec<Change>,
     // The files may not match memory. Only a full save puts that right.
     dirty: bool,
+    // Set while changes are being written. If it still is at the next write, that
+    // one failed, or never even started, and its changes aren't saved.
+    writing: bool,
     // Changes in the journal, or None when a full save has to come first.
     journal: Option<usize>,
     // Others can open what is made in the data directory.
@@ -327,32 +330,20 @@ pub async fn close(app: &Forge) {
 // Saves every change made so far, including other requests'. Only writers
 // queue behind disk I/O; authorizations never do.
 async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
-    enum Work {
-        Append(Vec<Change>, usize),
-        Save(Grants),
-    }
     let writer = app.token_writer.clone().lock_owned().await;
-    let (path, work, open) = {
+    let (path, work, grants, open) = {
         let mut tokens = app.tokens.clone().write_owned().await;
-        let changes = std::mem::take(&mut tokens.unsaved);
         let Some(path) = app.token_file.clone() else {
+            tokens.unsaved.clear();
             return Ok(());
         };
-        if !tokens.dirty && changes.is_empty() {
+        let Some(work) = start_write(&mut tokens) else {
             // An earlier writer saved this request's change with its own.
             return Ok(());
-        }
-        // Rewriting everything once the journal is as long as the list keeps
-        // the cost of each change the same however many tokens are live.
-        let room = |n: &usize| n + changes.len() <= tokens.grants.len();
-        match tokens.journal.filter(room) {
-            Some(n) if !tokens.dirty => (path, Work::Append(changes, n), tokens.open),
-            _ => {
-                tokens.dirty = false;
-                let open = tokens.open;
-                (path, Work::Save(tokens.downgrade().grants.clone()), open)
-            }
-        }
+        };
+        let open = tokens.open;
+        let grants = matches!(work, Work::Save).then(|| tokens.downgrade().grants.clone());
+        (path, work, grants.unwrap_or_default(), open)
     };
     let state = app.tokens.clone();
     azuniverse_runtime::exec::spawn_blocking(move || {
@@ -361,16 +352,16 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
             Work::Append(changes, n) => {
                 append(&path, &changes, n == 0, open).map(|()| Some(n + changes.len()))
             }
-            Work::Save(grants) => save(&path, &grants, open).map(|published| published.then_some(0)),
+            Work::Save => save(&path, &grants, open).map(|published| published.then_some(0)),
         };
         let mut state = state.blocking_write();
         match saved {
             Ok(journal) => {
                 state.journal = journal;
+                state.writing = false;
                 Ok(())
             }
             Err(e) => {
-                state.dirty = true;
                 if let Some(key) = issued {
                     state.grants.remove(&key);
                 }
@@ -381,6 +372,32 @@ async fn persist(app: &Forge, issued: Option<Arc<str>>) -> Result<(), S> {
     })
     .await
     .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+}
+
+enum Work {
+    Append(Vec<Change>, usize),
+    Save,
+}
+
+/// Takes the changes to write, if there are any. The caller may fail or panic at
+/// any point after this. Only `writing = false` says that they were saved.
+fn start_write(tokens: &mut Tokens) -> Option<Work> {
+    tokens.dirty |= tokens.writing;
+    let changes = std::mem::take(&mut tokens.unsaved);
+    if !tokens.dirty && changes.is_empty() {
+        return None;
+    }
+    tokens.writing = true;
+    // Rewriting everything once the journal is as long as the list keeps
+    // the cost of each change the same however many tokens are live.
+    let room = |n: &usize| n + changes.len() <= tokens.grants.len();
+    match tokens.journal.filter(room) {
+        Some(n) if !tokens.dirty => Some(Work::Append(changes, n)),
+        _ => {
+            tokens.dirty = false;
+            Some(Work::Save)
+        }
+    }
 }
 
 pub async fn revoke(app: &Forge, token: &str) -> Result<(), S> {
@@ -685,7 +702,7 @@ pub async fn issue(app: &Forge, installation: u64, body: &[u8]) -> Reply {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{
         body::{Body, to_bytes},
@@ -698,7 +715,7 @@ mod tests {
         clippy::unwrap_used,
         reason = "Fixture setup failures should fail this test"
     )]
-    async fn fixture(root: &tempfile::TempDir, clock: Arc<TestClock>) -> Arc<Forge> {
+    pub(crate) async fn fixture(root: &tempfile::TempDir, clock: Arc<TestClock>) -> Arc<Forge> {
         Arc::new(Forge {
             stop: azuniverse_runtime::Shutdown::new(),
             identity: None,
@@ -749,6 +766,51 @@ mod tests {
         assert!(installation(&app, &tokens[1], None).await.is_ok());
         drop(busy);
         revoke.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+    async fn a_revocation_whose_write_never_ran_is_saved_later() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let clock = Arc::new(TestClock::frozen(std::time::UNIX_EPOCH));
+        let mut app = fixture(&root, clock).await;
+        let path = root.path().join(".azforge-grants");
+        let state = Arc::get_mut(&mut app).unwrap();
+        (state.token_file, state.ttl) = (Some(path.clone()), 60);
+        let mut tokens = Vec::new();
+        for _ in 0..4 {
+            tokens.push(grant(&app).await);
+        }
+        close(&app).await;
+        {
+            let key = crate::pages::fingerprint(tokens[0].as_bytes());
+            let mut state = app.tokens.write().await;
+            let (key, _) = state.grants.remove_entry(key.as_str()).unwrap();
+            state.unsaved.push(Change::Revoke(key));
+            // The job was dropped, for example because no thread could start.
+            assert!(matches!(start_write(&mut state), Some(Work::Append(..))));
+        }
+        // The next change doesn't mention that one, but has to save it.
+        revoke(&app, &tokens[1]).await.unwrap();
+        let app = &app;
+        let copy = tempfile::tempdir_in(".").unwrap();
+        for name in [".azforge-grants", ".azforge-grants.next"] {
+            if root.path().join(name).is_file() {
+                std::fs::copy(root.path().join(name), copy.path().join(name)).unwrap();
+            }
+        }
+        let file = copy.path().join(".azforge-grants");
+        let loaded = load(Some(&file), &app.repos.directory, &app.app_keys, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(loaded.grants.len(), 2);
+        // A clean stop alone is enough as well.
+        start_write(&mut *app.tokens.write().await);
+        app.tokens.write().await.writing = true;
+        app.tokens.write().await.grants.clear();
+        close(app).await;
+        let loaded = load(Some(&path), &app.repos.directory, &app.app_keys, 0, false).await;
+        assert!(loaded.unwrap().grants.is_empty());
     }
 
     #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
