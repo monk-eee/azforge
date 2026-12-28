@@ -390,6 +390,39 @@ your data directory, so check the repositories as well. Settings such as
 Azforge also refuses a repository that uses the objects of another one through
 `objects/info/alternates`. Imports have never allowed that.
 
+## Back up and restore
+
+Stop Azforge first. A copy made while it runs can be incomplete. Keep the backup
+private: it holds your repositories and the private key of a generated certificate.
+
+**A container's volume.** The image does both as its own user, so the files belong to
+the right one afterwards. In a Linux or macOS shell:
+
+```sh
+(umask 077; docker run --rm -v azforge-data:/data --entrypoint sh \
+  ghcr.io/monk-eee/azforge:0.1.4 -c 'tar -C /data -cf - .' > azforge-backup.tar)
+```
+
+Restore it into a new volume, and use that one from then on:
+
+```sh
+docker run --rm -i -v azforge-restored:/data --entrypoint sh \
+  ghcr.io/monk-eee/azforge:0.1.4 -c 'tar -C /data -xf -' < azforge-backup.tar
+```
+
+**If you restored it as root**, Azforge doesn't start and says that a file belongs to
+another user. Git wouldn't use such a repository either. Give everything back to the
+image's user, 65534. If you run the container with `--user`, use that number:
+
+```sh
+docker run --rm --user 0 -v azforge-data:/data --entrypoint chown \
+  ghcr.io/monk-eee/azforge:0.1.4 -R 65534:65534 /data
+```
+
+**Without a container**, copy the data directory with the account that runs Azforge,
+for example with `cp -a` or in Explorer. If you restored it as root, run
+`sudo chown -R "$(id -u):$(id -g)" data` with that account.
+
 ## Environment-only containers
 
 Every `serve` option accepts `AZFORGE_` followed by the canonical long

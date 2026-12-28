@@ -1018,7 +1018,7 @@ impl Repo {
             .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         let (tx, rx) = mpsc::channel(1);
-        let task = exec::spawn(async move {
+        let transfer = async move {
             let _slot = slot;
             let io = async {
                 tokio::try_join!(
@@ -1042,6 +1042,10 @@ impl Repo {
                 .success()
                 .then_some(())
                 .ok_or(S::NOT_FOUND)
+        };
+        let task = exec::spawn(async move {
+            let result = crate::log::GUARD.run(transfer).await;
+            result.unwrap_or(Err(S::INTERNAL_SERVER_ERROR))
         });
         response_body(rx, task, Vec::new()).await
     }
@@ -1137,14 +1141,17 @@ impl Repo {
             }
             // Start Git here so the guards above outlive it even if the
             // request goes away first.
-            let (mut child, stdin, stdout) = spawn(
+            let start = spawn(
                 &repo.dir,
                 &args,
                 writer.then_some(&repo.store_lock.writers),
                 v2,
-            )
-            .await
-            .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+            );
+            let (mut child, stdin, stdout) = crate::log::GUARD
+                .run(start)
+                .await
+                .map_err(|_| S::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
             let mut guard = None;
             let mut stdout = stdout;
             let input_publish = input.publication.clone();
@@ -1184,6 +1191,11 @@ impl Repo {
                     }
                 )?;
                 Ok(())
+            };
+            // After a panic, clean up as after any other failure.
+            let io = async {
+                let result = crate::log::GUARD.run(io).await;
+                result.unwrap_or(Err(S::INTERNAL_SERVER_ERROR))
             };
             let result = tokio::select! {
                 () = tx.closed(), if !writer => Err(S::BAD_REQUEST),
