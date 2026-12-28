@@ -319,6 +319,7 @@ static CPUS: std::sync::LazyLock<usize> =
 
 fn main() -> std::process::ExitCode {
     log::catch_panics();
+    std::sync::LazyLock::force(&log::GUARD);
     log::catch_shared_reports();
     let result = run();
     if let Err(error) = &result {
