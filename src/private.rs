@@ -22,7 +22,7 @@ pub fn close(root: &Path, repositories: &[String]) -> io::Result<bool> {
     for name in ["azforge-ca.pem", "azforge-leaf.pem"] {
         let path = root.join(name);
         if exists(&path)? {
-            check_owner(&path, &owned)?;
+            check_owner(&path, &owned_or_roots)?;
         }
     }
     let private = [
@@ -73,6 +73,21 @@ fn owned(path: &Path) -> io::Result<bool> {
     // Git asks the same before it trusts a repository. Administrators count as
     // the user if the user is one.
     gix::sec::identity::is_path_owned_by_current_user(path)
+}
+
+/// A public certificate may also belong to root, as after restoring a backup, if
+/// nobody else can change it. Its content is compared with ours before use. That
+/// isn't enough for tokens and keys: others may have chosen what's in root's file.
+fn owned_or_roots(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.uid() == 0 && meta.mode() & 0o022 == 0 {
+            return Ok(true);
+        }
+    }
+    owned(path)
 }
 
 fn check_owner(path: &Path, owned: &dyn Fn(&Path) -> io::Result<bool>) -> io::Result<()> {
