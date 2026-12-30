@@ -36,7 +36,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use azuniverse_clock::Clock;
-use azuniverse_runtime::{BootOptions, Shutdown, boot, shutdown_on_signal};
+use azuniverse_runtime::{
+    AdminToken, BootOptions, InvalidAdminToken, Shutdown, boot, shutdown_on_signal,
+};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
@@ -262,6 +264,28 @@ fn problem(path: &str, status: StatusCode, detail: Option<&str>) -> Response {
     response
 }
 
+/// The host's admin token, which `azuniverse up` passes as a value or as a file
+/// (ADR-0031). None without either, for hosts that don't ask for one.
+fn host_token(
+    value: Option<std::ffi::OsString>,
+    file: Option<std::ffi::OsString>,
+) -> Result<Option<AdminToken>, String> {
+    match (value, file) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => {
+            Err("set AZUNIVERSE_ADMIN_TOKEN or AZUNIVERSE_ADMIN_TOKEN_FILE, not both".into())
+        }
+        (Some(value), None) => value
+            .to_str()
+            .and_then(|value| AdminToken::parse(value).ok())
+            .map(Some)
+            .ok_or_else(|| format!("AZUNIVERSE_ADMIN_TOKEN: {InvalidAdminToken}")),
+        (None, Some(path)) => AdminToken::read_file(std::path::Path::new(&path))
+            .map(Some)
+            .map_err(|e| e.to_string()),
+    }
+}
+
 async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
     let Ok(url) = std::env::var("AZUNIVERSE_ADMIN_URL") else {
         return;
@@ -279,6 +303,17 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
     {
         return;
     }
+    let value = std::env::var_os("AZUNIVERSE_ADMIN_TOKEN");
+    let file = std::env::var_os("AZUNIVERSE_ADMIN_TOKEN_FILE");
+    let token =
+        match azuniverse_runtime::exec::spawn_blocking(move || host_token(value, file)).await {
+            Ok(Ok(token)) => token,
+            Ok(Err(problem)) => {
+                log::line(format!("Azforge won't register with Azuniverse: {problem}"));
+                return;
+            }
+            Err(_) => return,
+        };
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .no_proxy()
@@ -287,6 +322,10 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
     else {
         return;
     };
+    let authorized = |request: reqwest::RequestBuilder| match &token {
+        Some(token) => request.bearer_auth(token.expose()),
+        None => request,
+    };
     let endpoint = azuniverse_discovery::EndpointEntry {
         name: "git".into(),
         url: git,
@@ -294,20 +333,30 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
     };
     let body = json!({"name":"azforge","admin_url":admin,"endpoints":[endpoint]});
     let target = format!("{base}discovery/register");
+    let mut refused = false;
     loop {
-        let _ = client
-            .post(&target)
+        let sent = authorized(client.post(&target))
             .header("x-azuniverse-ui", "1")
             .json(&body)
             .send()
             .await;
+        // Say once why Azforge doesn't show up, instead of retrying silently.
+        if !refused && let Ok(response) = &sent {
+            let status = response.status();
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                refused = true;
+                log::line(format!(
+                    "Azuniverse refused to register Azforge ({status}). Start Azforge with the \
+                     host's AZUNIVERSE_ADMIN_TOKEN or AZUNIVERSE_ADMIN_TOKEN_FILE."
+                ));
+            }
+        }
         tokio::select! {
             ()=stop.wait()=>break,
             ()=tokio::time::sleep(Duration::from_secs(3))=>{}
         }
     }
-    let _ = client
-        .delete(format!("{target}/azforge"))
+    let _ = authorized(client.delete(format!("{target}/azforge")))
         .header("x-azuniverse-ui", "1")
         .send()
         .await;
@@ -523,4 +572,32 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         repo.drain_push().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_token_comes_from_one_place_and_is_never_echoed() {
+        let secret = "azadm_0123456789abcdef0123456789abcdef";
+        assert!(host_token(None, None).unwrap().is_none());
+        let token = host_token(Some(format!("{secret}\n").into()), None).unwrap();
+        assert_eq!(token.unwrap().expose(), secret);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("admin-token");
+        std::fs::write(&file, secret).unwrap();
+        let token = host_token(None, Some(file.clone().into())).unwrap();
+        assert_eq!(token.unwrap().expose(), secret);
+        for (value, path, named) in [
+            (Some(secret), Some(&file), "not both"),
+            (Some("short"), None, "AZUNIVERSE_ADMIN_TOKEN:"),
+            (None, Some(&dir.path().join("missing")), "missing"),
+        ] {
+            let problem = host_token(value.map(Into::into), path.map(Into::into)).unwrap_err();
+            assert!(problem.contains(named), "{problem}");
+            assert!(!problem.contains(secret), "{problem}");
+        }
+    }
 }
