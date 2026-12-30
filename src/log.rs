@@ -34,8 +34,12 @@ pub fn line(text: impl Into<String>) {
 /// Waits until everything logged so far is written, but not for long. Call it
 /// last: writing to stderr directly could wait for a full pipe again.
 pub fn flush() {
-    if let Some(log) = &*STDERR {
-        log.drain();
+    if let Some(log) = &*STDERR
+        && let Err(error) = log.drain()
+    {
+        // Some lines may be lost. Queue the reason behind them instead of
+        // waiting for stderr; the exit code stays the same.
+        line(error.to_string());
     }
 }
 

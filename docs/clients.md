@@ -645,7 +645,7 @@ access token as Bearer or Basic (empty username, token as password) for
 both REST and Git. The server requires RS256, the exact issuer, unexpired
 `exp`, no future `nbf`, and `aud` containing the Azure DevOps resource
 `499b84ac-1321-427f-aa17-267ca6975798` or a repeatable `--azure-audience`
-value. Identity validation uses `azuniverse-identity` 0.3.0.
+value. Identity validation uses `azuniverse-identity` 0.4.0.
 
 Each `--azure-member` maps `appid`, `oid` or `sub` to a project
 and `read` or `contribute`. Exact matches combine. A valid token without

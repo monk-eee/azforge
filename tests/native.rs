@@ -60,7 +60,10 @@ impl Drop for Server {
 impl Server {
     fn command() -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_azforge"));
-        cmd.arg("serve").env_remove("AZUNIVERSE_ADMIN_URL");
+        cmd.arg("serve")
+            .env_remove("AZUNIVERSE_ADMIN_URL")
+            .env_remove("AZUNIVERSE_ADMIN_TOKEN")
+            .env_remove("AZUNIVERSE_ADMIN_TOKEN_FILE");
         for (name, _) in std::env::vars_os() {
             if name
                 .to_string_lossy()
@@ -667,15 +670,23 @@ fn distinct_grants_rechecked_on_every_protocol() {
     assert_eq!(app.http.get(url).send().unwrap().status(), 400);
 }
 
-#[test]
-fn discovery_reannounces_after_registry_loss_and_deregisters() {
+/// A host admin API that answers `requests` requests with `status` and passes
+/// on each request's headers and body.
+fn registry(
+    status: &'static str,
+    requests: usize,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<(String, Vec<u8>)>,
+    std::thread::JoinHandle<()>,
+) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let host = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
-    let registry = std::thread::spawn(move || {
-        for stream in listener.incoming().take(3) {
+    let thread = std::thread::spawn(move || {
+        for stream in listener.incoming().take(requests) {
             let mut stream = stream.unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -699,16 +710,28 @@ fn discovery_reannounces_after_registry_loss_and_deregisters() {
             let mut bytes = vec![0; len];
             request.read_exact(&mut bytes).unwrap();
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                        .as_bytes(),
+                )
                 .unwrap();
-            tx.send((headers, bytes)).unwrap();
+            if tx.send((headers, bytes)).is_err() {
+                break;
+            }
         }
     });
+    (host, rx, thread)
+}
+
+#[test]
+fn discovery_reannounces_after_registry_loss_and_deregisters() {
+    let (host, rx, thread) = registry("200 OK", 3);
     let dir = tempfile::tempdir().unwrap();
     let app = Server::start(dir.path(), Some(&host));
     for _ in 0..2 {
         let (headers, bytes) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(headers.starts_with("POST /discovery/register HTTP"));
+        assert!(!headers.to_ascii_lowercase().contains("authorization:"));
         let info: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             info,
@@ -722,5 +745,72 @@ fn discovery_reannounces_after_registry_loss_and_deregisters() {
             .0
             .starts_with("DELETE /discovery/register/azforge HTTP")
     );
-    registry.join().unwrap();
+    thread.join().unwrap();
+}
+
+#[test]
+fn discovery_sends_the_host_token_and_says_once_when_refused() {
+    let secret = "azadm_fedcba9876543210fedcba9876543210";
+    let dir = tempfile::tempdir().unwrap();
+    // `azuniverse up` passes the host's token file when it has one.
+    let file = dir.path().join("host-admin-token");
+    std::fs::write(&file, format!("{secret}\n")).unwrap();
+    let (host, rx, thread) = registry("200 OK", 2);
+    let mut cmd = Server::command();
+    cmd.env("AZUNIVERSE_ADMIN_URL", &host)
+        .env("AZUNIVERSE_ADMIN_TOKEN_FILE", &file)
+        .args([
+            "--port",
+            "0",
+            "--admin-port",
+            "0",
+            "--shutdown-on-stdin-eof",
+        ])
+        .arg("--data-dir")
+        .arg(dir.path().join("store"));
+    let app = Server::launch(cmd);
+    let bearer = format!("authorization: bearer {secret}\r\n");
+    let (headers, _) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(headers.starts_with("POST /discovery/register HTTP"));
+    assert!(headers.to_ascii_lowercase().contains(&bearer), "{headers}");
+    drop(app);
+    let (headers, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(headers.starts_with("DELETE /discovery/register/azforge HTTP"));
+    assert!(headers.to_ascii_lowercase().contains(&bearer), "{headers}");
+    thread.join().unwrap();
+
+    // Without the token a 0.4.0 host refuses; say so once, not on every retry.
+    let (host, rx, thread) = registry("401 Unauthorized", 3);
+    let mut cmd = Server::command();
+    cmd.env("AZUNIVERSE_ADMIN_URL", &host)
+        .args([
+            "--port",
+            "0",
+            "--admin-port",
+            "0",
+            "--shutdown-on-stdin-eof",
+        ])
+        .arg("--data-dir")
+        .arg(dir.path().join("store"))
+        .stderr(Stdio::piped());
+    let mut app = Server::launch(cmd);
+    let stderr = app.child.stderr.take().unwrap();
+    for _ in 0..2 {
+        let (headers, _) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(headers.starts_with("POST /discovery/register HTTP"));
+    }
+    drop(app);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread.join().unwrap();
+    let lines: Vec<String> = BufReader::new(stderr)
+        .lines()
+        .map(Result::unwrap)
+        .filter(|line| line.contains("Azuniverse refused"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("401"), "{lines:?}");
+    assert!(
+        lines[0].contains("AZUNIVERSE_ADMIN_TOKEN_FILE"),
+        "{lines:?}"
+    );
 }
