@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.1.5
+
+Released on 30 December 2026.
+
+On Linux and macOS, 0.1.4 didn't start when the public certificate in its data
+directory belonged to root, for example after a backup was restored as root. This
+release starts again in that case and says how to back up and restore. A request that
+crashes no longer stops the whole server, and a revoked token can no longer work again
+after a restart. Azforge also shows up again in the Azuniverse workbench with an
+Azuniverse 0.4.0 host.
+
+### What may break
+
+- **A data directory that was restored completely as root still doesn't start.**
+  Only the public certificate may belong to root, and only if nobody else can write
+  to it. Token files, private keys and repositories must belong to the account that
+  runs Azforge, as in 0.1.4. The message names the file. The
+  [client guide](https://github.com/monk-eee/azforge/blob/v0.1.5/docs/clients.md#back-up-and-restore)
+  says how to give them back with `chown`.
+- **A request that crashes now gets `500`**, or a closed connection if the answer had
+  already started, instead of stopping Azforge. Everybody else's clones and pushes go
+  on. The log says where it happened, without the request's data. A crash anywhere
+  else, for example in Git maintenance, still stops Azforge.
+
+### Upgrading
+
+Stop Azforge, replace the binary or image and start it with the same options. Your
+repositories, tokens, certificate and configuration files work as they are. If 0.1.4
+refused to start because `azforge-ca.pem` belonged to root, you no longer need to
+delete it. If you still use 0.1.3 or older, read the notes for 0.1.4 as well.
+
+If you go back to 0.1.4, your data works as it is, except a certificate that belongs
+to root: delete it and 0.1.4 writes the same certificate again.
+
+The FSTOP pack hasn't been tested with 0.1.5 yet.
+
+### Tokens
+
+- If saving a token change crashed, or never started, Azforge treated the change as
+  saved. A revoked token could then work again after a restart. Now the change counts
+  as unsaved, and the next save writes everything again.
+
+### Fewer stops
+
+- A crash while handling one request ends only that request.
+- A push that crashes is cleaned up like any other failed push: Git is stopped,
+  unfinished files are removed, and later pushes to that repository work.
+
+### Data directory
+
+- On Linux and macOS, Azforge starts when the public certificate in the data
+  directory belongs to root and nobody else can write to it. It checks that the file
+  matches its own certificate before it uses it
+  ([#77](https://github.com/monk-eee/azforge/issues/77)).
+- The client guide has a new section on backing up and restoring, with and without a
+  container.
+
+### Azuniverse
+
+You only need this if you use the optional Azuniverse workbench.
+
+- An Azuniverse 0.4.0 host refused to register Azforge 0.1.4, so it didn't appear in
+  the workbench. Azforge now sends the host's admin token when it registers and
+  leaves. `azuniverse up` passes it. If you start Azforge yourself, set
+  `AZUNIVERSE_ADMIN_TOKEN_FILE` or `AZUNIVERSE_ADMIN_TOKEN`, not both. Without either,
+  Azforge registers without a token, as older hosts expect.
+- If the host refuses, or the token is missing or invalid, Azforge says so once in its
+  log and keeps serving Git. It never logs the token.
+- Azforge's own admin listener still doesn't ask for a token.
+
 ## 0.1.4
 
 Released on 24 December 2026.
