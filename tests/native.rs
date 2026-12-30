@@ -670,16 +670,15 @@ fn distinct_grants_rechecked_on_every_protocol() {
     assert_eq!(app.http.get(url).send().unwrap().status(), 400);
 }
 
+/// Each request's headers and body, as a host admin API received them.
+type Received = std::sync::mpsc::Receiver<(String, Vec<u8>)>;
+
 /// A host admin API that answers `requests` requests with `status` and passes
 /// on each request's headers and body.
 fn registry(
     status: &'static str,
     requests: usize,
-) -> (
-    String,
-    std::sync::mpsc::Receiver<(String, Vec<u8>)>,
-    std::thread::JoinHandle<()>,
-) {
+) -> (String, Received, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
