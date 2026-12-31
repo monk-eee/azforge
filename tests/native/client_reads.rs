@@ -540,12 +540,8 @@ fn a_history_page_that_takes_too_much_memory_says_what_to_do() {
         &["rev-parse", "wordy"],
         true,
     );
-    let page = format!(
-        "{}/explorer/repos/gh-docs/commits?sha={}",
-        app.admin,
-        tip.trim()
-    );
-    assert_eq!(app.http.get(page).send().unwrap().status(), 422);
+    let page = format!("/explorer/repos/gh-docs/commits?sha={}", tip.trim());
+    assert_eq!(app.admin_get(&page).send().unwrap().status(), 422);
 }
 
 #[cfg(target_os = "linux")]
@@ -748,8 +744,8 @@ fn small_objects_stored_as_changes_to_huge_ones_do_not_fill_the_memory() {
         error["message"].as_str().unwrap().contains("256 MiB"),
         "{error}"
     );
-    let page = format!("{}/explorer/repos/gh-docs/tree?sha={folder}", app.admin);
-    assert_eq!(app.http.get(page).send().unwrap().status(), 422);
+    let page = format!("/explorer/repos/gh-docs/tree?sha={folder}");
+    assert_eq!(app.admin_get(&page).send().unwrap().status(), 422);
     #[cfg(target_os = "linux")]
     {
         let status = std::fs::read_to_string(format!("/proc/{}/status", app.child.id())).unwrap();

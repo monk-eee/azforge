@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+**If something calls Azforge's admin port (`10071`), it now needs a token.** That
+includes scripts, monitors and container health checks that read `/health`,
+`/status` or `/explorer/...`. Git and the provider APIs on `10070` don't change.
+
+- Send `Authorization: Bearer <token>`. Choose the token with `AZFORGE_ADMIN_TOKEN`,
+  `AZFORGE_ADMIN_TOKEN_FILE` or `--admin-token-file`. Without any of them, Azforge
+  makes a random one in `admin-token` in the data directory and keeps it, or in a
+  temporary file with no `--data-dir`. The log names the file or the variable,
+  never the token.
+- **Health checks** use `/healthz` or `/readyz`, which need no token. `/health` now
+  needs one like every other admin path. The image's health check uses `/healthz`.
+- **Under Azuniverse:** an Azuniverse 0.4.0 local stack that sets
+  `AZFORGE_ADMIN_TOKEN` no longer stops Azforge at startup with "unknown or blank
+  environment setting" ([#81](https://github.com/monk-eee/azforge/issues/81)). When
+  Azforge registers itself with a host token, it also gives the host its own admin
+  token, so the workbench can still read repositories.
+- Setting both `AZFORGE_ADMIN_TOKEN` and `AZFORGE_ADMIN_TOKEN_FILE`, a blank value, or
+  a token that isn't 32 to 512 visible ASCII characters without spaces stops
+  startup and names the setting. An unreadable token file does too.
+
 ## 0.1.5
 
 Released on 30 December 2026.

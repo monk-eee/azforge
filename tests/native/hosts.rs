@@ -198,6 +198,7 @@ fn refused_requests_change_nothing() {
 fn admin_refuses_other_origins() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let app = Server::start(dir.path(), None);
+    let admin = format!("Authorization: Bearer {ADMIN_TOKEN}\r\n");
     for (lines, status) in [
         ("Host: localhost\r\n", 200),
         ("Host: [::1]:10071\r\n", 200),
@@ -209,9 +210,18 @@ fn admin_refuses_other_origins() {
         ("Host: localhost\r\nHost: localhost\r\n", 403),
         ("", 403),
     ] {
-        for path in ["/health", "/explorer/repos"] {
-            assert_eq!(send(&app.admin, path, lines).0, status, "{path} {lines}");
+        for path in ["/healthz", "/explorer/repos"] {
+            let with_token = format!("{lines}{admin}");
+            let got = exchange(&app.admin, &format!("GET {path}"), &with_token, b"").0;
+            assert_eq!(got, status, "{path} {lines}");
         }
+        // Other websites are refused before the token is checked.
+        let wrong = if status == 200 { 401 } else { 403 };
+        assert_eq!(
+            send(&app.admin, "/explorer/repos", lines).0,
+            wrong,
+            "{lines}"
+        );
     }
 }
 

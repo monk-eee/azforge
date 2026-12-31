@@ -26,6 +26,7 @@ pub fn close(root: &Path, repositories: &[String]) -> io::Result<bool> {
         }
     }
     let private = [
+        azuniverse_runtime::ADMIN_TOKEN_FILE,
         ".azforge-grants",
         ".azforge-grants.next",
         crate::tls::PENDING,
@@ -126,6 +127,7 @@ fn only_ours(root: &Path) -> bool {
                     // Files that were being written when it was killed.
                     || name.starts_with(".tmp")
                     || certificates.contains(&&*name)
+                    || name == azuniverse_runtime::ADMIN_TOKEN_FILE
                     || entry.path().join("azforge-fixture").exists()
             })
         })

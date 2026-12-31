@@ -155,7 +155,7 @@ def launch(args):
                 engine("start", client + "-forge")
                 mode = "--inside-derived"
             engine("exec", client, "curl", "-q", "--noproxy", "*", "--retry", "5", "--retry-connrefused",
-                   "--max-time", "3", "-fsS", "http://127.0.0.1:10071/health")
+                   "--max-time", "3", "-fsS", "http://127.0.0.1:10071/healthz")
             engine("exec", "-d", client, "python3", "/proof/tls-fixture.py")
         report = engine("exec", "-i", "--user", "65534:65534", client, "python3", "/proof/check.py", mode,
                         data=json.dumps(clients).encode())

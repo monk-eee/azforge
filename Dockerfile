@@ -22,7 +22,7 @@ USER 65534:65534
 ENV GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 EXPOSE 10070
 HEALTHCHECK --interval=5s --timeout=3s --start-period=15s --retries=3 \
-    CMD curl -q --noproxy '*' --max-time 2 -fsS http://127.0.0.1:10071/health | grep -Fxq '{"status":"ok"}'
+    CMD curl -q --noproxy '*' --max-time 2 -fsS http://127.0.0.1:10071/healthz | grep -Fxq '{"status":"ok"}'
 ENTRYPOINT ["azforge"]
 CMD ["serve"]
 
