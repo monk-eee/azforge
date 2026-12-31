@@ -72,4 +72,5 @@ is queued. A preview still needs all checks, six archives and both image tests t
    using the published downloads and image.
 
 Linux builds must run on glibc 2.35, and the workflow fails if they don't. Azforge
-isn't on crates.io or Homebrew yet.
+isn't on crates.io; Homebrew installs it from the family tap
+(`brew install monk-eee/tap/azforge`), which is updated after each release.

@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.6
+
+Released on 31 December 2026.
+
+Azforge 0.1.5 stopped at startup under an Azuniverse 0.4.0 local stack, because that stack
+gives every product an admin token in `AZFORGE_ADMIN_TOKEN` and Azforge refused the setting.
+This release accepts the token and, like the other Azuniverse 0.4.0 products, requires it on
+its admin port.
+
+### What may break
 
 **If something calls Azforge's admin port (`10071`), it now needs a token.** That
 includes scripts, monitors and container health checks that read `/health`,
@@ -21,6 +30,17 @@ includes scripts, monitors and container health checks that read `/health`,
 - Setting both `AZFORGE_ADMIN_TOKEN` and `AZFORGE_ADMIN_TOKEN_FILE`, a blank value, or
   a token that isn't 32 to 512 visible ASCII characters without spaces stops
   startup and names the setting. An unreadable token file does too.
+
+### Upgrading
+
+Stop Azforge, replace the binary or image and start it with the same options. Your
+repositories, tokens, certificate and configuration files work as they are. Anything that
+reads the admin port must now send the token, or use `/healthz` or `/readyz`. Azforge writes
+the token to `admin-token` in the data directory on first start and keeps it; a repository
+must not be named `admin-token`. If you go back to 0.1.5, your data works as it is; delete
+`admin-token` if you like.
+
+The FSTOP pack hasn't been tested with 0.1.6 yet.
 
 ## 0.1.5
 
