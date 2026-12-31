@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "azforge"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-compression",
  "axum",

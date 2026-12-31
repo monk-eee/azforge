@@ -227,7 +227,7 @@ done
 For a container, stop it and do the same in its volume:
 
 ```sh
-docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.5 -c \
+docker run --rm -v azforge-data:/data --entrypoint sh ghcr.io/monk-eee/azforge:0.1.6 -c \
   'for repo in /data/*/; do if [ -f "$repo/HEAD" ]; then git --git-dir="$repo" gc --prune=now; fi; done'
 ```
 
@@ -402,14 +402,14 @@ the right one afterwards. In a Linux or macOS shell:
 
 ```sh
 (umask 077; docker run --rm -v azforge-data:/data --entrypoint sh \
-  ghcr.io/monk-eee/azforge:0.1.5 -c 'tar -C /data -cf - .' > azforge-backup.tar)
+  ghcr.io/monk-eee/azforge:0.1.6 -c 'tar -C /data -cf - .' > azforge-backup.tar)
 ```
 
 Restore it into a new volume, and use that one from then on:
 
 ```sh
 docker run --rm -i -v azforge-restored:/data --entrypoint sh \
-  ghcr.io/monk-eee/azforge:0.1.5 -c 'tar -C /data -xf -' < azforge-backup.tar
+  ghcr.io/monk-eee/azforge:0.1.6 -c 'tar -C /data -xf -' < azforge-backup.tar
 ```
 
 **If you restored it as root**, Azforge doesn't start and says that a file belongs to
@@ -418,7 +418,7 @@ image's user, 65534. If you run the container with `--user`, use that number:
 
 ```sh
 docker run --rm --user 0 -v azforge-data:/data --entrypoint chown \
-  ghcr.io/monk-eee/azforge:0.1.5 -R 65534:65534 /data
+  ghcr.io/monk-eee/azforge:0.1.6 -R 65534:65534 /data
 ```
 
 **Without a container**, copy the data directory with the account that runs Azforge,
@@ -703,7 +703,7 @@ and Git. Repository scope and Azure authentication are unchanged.
 `cargo test --locked --test native signed_app_lookup_issue_read_and_fail_closed`
 exercises the flow without writing private signing keys to disk.
 
-## Unsupported in 0.1.5
+## Unsupported in 0.1.6
 
 Repository writes use Git only. Pull requests, issues, statuses, checks,
 hooks, REST repository writes and general Azure DevOps service discovery
