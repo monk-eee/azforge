@@ -2,7 +2,9 @@
 
 Azforge is for isolated development and CI with synthetic repositories.
 It is not a secure hosting service. Fixture identities are public. Anyone
-with access to the admin listener can read the synthetic repositories.
+with the admin token can read the synthetic repositories through the admin
+listener. Keep `admin-token` and any file named by `AZFORGE_ADMIN_TOKEN_FILE`
+private, and don't put the token in logs or images.
 The optional App key verifies test signatures; it does not make Azforge
 safe for production identities or confidential data.
 Only configure a local synthetic issuer and public test CA for

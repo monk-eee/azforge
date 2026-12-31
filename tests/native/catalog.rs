@@ -672,10 +672,8 @@ fn explorer_lists_all_pages_in_declaration_order() {
     let filtered = app.admin("/explorer/repos?q=FERN%2Fguide-102");
     assert_eq!(filtered["repos"], json!([end["repos"][2]]));
     let changed = app
-        .http
-        .get(format!(
-            "{}/explorer/repos?q=garden&cursor={}",
-            app.admin,
+        .admin_get(&format!(
+            "/explorer/repos?q=garden&cursor={}",
             first["nextCursor"].as_str().unwrap()
         ))
         .send()

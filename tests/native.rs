@@ -47,6 +47,9 @@ struct Server {
     http: Client,
 }
 
+/// The synthetic admin token that `Server::command` gives Azforge.
+const ADMIN_TOKEN: &str = "azadm_fixture_0123456789abcdef0123456789abcdef";
+
 impl Drop for Server {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
@@ -73,6 +76,7 @@ impl Server {
                 cmd.env_remove(name);
             }
         }
+        cmd.env("AZFORGE_ADMIN_TOKEN", ADMIN_TOKEN);
         cmd
     }
     fn start(dir: &Path, host: Option<&str>) -> Self {
@@ -125,12 +129,17 @@ impl Server {
                 .build()
                 .unwrap(),
         };
-        assert_eq!(server.admin("/health")["status"], "ok");
+        assert_eq!(server.admin("/healthz")["status"], "ok");
         server
     }
-    fn admin(&self, path: &str) -> Value {
+    /// A request to the admin API with the fixture's admin token.
+    fn admin_get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
         self.http
             .get(format!("{}{path}", self.admin))
+            .bearer_auth(ADMIN_TOKEN)
+    }
+    fn admin(&self, path: &str) -> Value {
+        self.admin_get(path)
             .send()
             .unwrap()
             .error_for_status()
@@ -663,11 +672,8 @@ fn distinct_grants_rechecked_on_every_protocol() {
             "az-site":["Read","Contribute"],"az-private":["No access"]
         })
     );
-    let url = format!(
-        "{}/explorer/repos/gh-docs/file?sha=main&path=README.md",
-        app.admin
-    );
-    assert_eq!(app.http.get(url).send().unwrap().status(), 400);
+    let url = "/explorer/repos/gh-docs/file?sha=main&path=README.md";
+    assert_eq!(app.admin_get(url).send().unwrap().status(), 400);
 }
 
 /// Each request's headers and body, as a host admin API received them.
@@ -769,9 +775,12 @@ fn discovery_sends_the_host_token_and_says_once_when_refused() {
         .arg(dir.path().join("store"));
     let app = Server::launch(cmd);
     let bearer = format!("authorization: bearer {secret}\r\n");
-    let (headers, _) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (headers, body) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(headers.starts_with("POST /discovery/register HTTP"));
     assert!(headers.to_ascii_lowercase().contains(&bearer), "{headers}");
+    // The host calls Azforge's admin API with Azforge's own token.
+    let info: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["admin_token"], ADMIN_TOKEN);
     drop(app);
     let (headers, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(headers.starts_with("DELETE /discovery/register/azforge HTTP"));

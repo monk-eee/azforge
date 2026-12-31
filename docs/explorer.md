@@ -6,7 +6,7 @@ loopback. Both ports accept `0` for assignment. Omit the directory for a
 disposable seed. `AZUNIVERSE_ADMIN_URL` opts into the standard Azuniverse
 registration lifecycle. Announce `azforge`, the actual admin URL and a
 `git` endpoint at the data root, never credentials. Reannounce after host
-restart and deregister on graceful shutdown. Admin `GET /health` supports
+restart and deregister on graceful shutdown. Admin `GET /healthz` supports
 fleet probing. Neither a host nor registration success is required to serve Git.
 
 Azuniverse 0.4.0 hosts require their admin token on registration (ADR-0031).
@@ -16,8 +16,19 @@ separately. Azforge sends it as `Authorization: Bearer` when it registers and
 deregisters, and never logs it. With neither, it registers without a token,
 as older hosts expect. With both, or with an invalid token, it doesn't
 register and says why. If the host refuses registration with `401` or `403`,
-Azforge says so once and keeps trying. Azforge's own admin listener doesn't
-ask for a token yet, so the registration carries none.
+Azforge says so once and keeps trying. With a host token, the registration also
+carries Azforge's own admin token, so the host can call the routes below. Without
+one, it carries no token, as older hosts expect.
+
+Azforge's admin listener follows the same contract (ADR-0031). Every admin path
+except `/healthz` and `/readyz`, including `/health`, `/status` and the explorer,
+needs `Authorization: Bearer <token>` and otherwise answers `401` with a `Bearer`
+challenge. The Host and Origin checks still answer `403` first. Set the token with
+`AZFORGE_ADMIN_TOKEN`, `AZFORGE_ADMIN_TOKEN_FILE` or `--admin-token-file` (the flag
+wins; both variables stop startup). Without any, Azforge creates a random token in
+`admin-token` in the data directory and reuses it, or in a private temporary file
+without `--data-dir`. The startup log names the file or variable, never the token.
+To rotate a generated token, stop Azforge, delete the file and start it again.
 
 The native workbench uses `GET /ui/api/explore/azforge/<path>?__endpoint=admin`
 with the following JSON resources on the separate loopback admin listener.

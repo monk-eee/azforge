@@ -37,7 +37,8 @@ use axum::{
 };
 use azuniverse_clock::Clock;
 use azuniverse_runtime::{
-    AdminToken, BootOptions, InvalidAdminToken, Shutdown, boot, shutdown_on_signal,
+    AdminAuth, AdminToken, AdminTokenSource, BootOptions, ConfigError, InvalidAdminToken,
+    ProductEnv, RuntimeArgs, RuntimeConfig, RuntimeDefaults, Shutdown, boot, shutdown_on_signal,
 };
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::json;
@@ -63,6 +64,11 @@ enum Cli {
         port: u16,
         #[arg(long, default_value_t = 10071)]
         admin_port: u16,
+        /// File holding the admin API token, instead of AZFORGE_ADMIN_TOKEN or
+        /// AZFORGE_ADMIN_TOKEN_FILE; without any, Azforge generates one into admin-token
+        /// in the data directory
+        #[arg(long, value_name = "PATH")]
+        admin_token_file: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1")]
         bind: Ipv4Addr,
         /// Origin advertised by provider APIs (does not change local discovery)
@@ -115,7 +121,10 @@ fn cli() -> Cli {
             .get_arguments()
             .filter_map(|arg| arg.get_long())
             .map(env_name)
-            .chain(["AZFORGE_LOCATION".to_owned()])
+            .chain([
+                "AZFORGE_LOCATION".to_owned(),
+                ADMIN_TOKEN_VARIABLE.to_owned(),
+            ])
             .collect::<Vec<_>>();
         for (key, value) in std::env::vars_os() {
             let key = key.to_string_lossy();
@@ -149,6 +158,11 @@ fn cli() -> Cli {
             let Some(long) = arg.get_long() else {
                 return arg;
             };
+            // The runtime reads AZFORGE_ADMIN_TOKEN_FILE itself, so that it
+            // refuses it together with AZFORGE_ADMIN_TOKEN and when it's blank.
+            if long == "admin-token-file" {
+                return arg;
+            }
             let mut env = env_name(long);
             if long == "data-dir"
                 && std::env::var_os(&env).is_none_or(|v| v.is_empty())
@@ -184,6 +198,48 @@ fn cli() -> Cli {
 
 fn env_name(long: &str) -> String {
     format!("AZFORGE_{}", long.replace('-', "_").to_ascii_uppercase())
+}
+
+const ADMIN_TOKEN_VARIABLE: &str = "AZFORGE_ADMIN_TOKEN";
+
+/// Where the admin token comes from (ADR-0031): `--admin-token-file`, then
+/// `AZFORGE_ADMIN_TOKEN` or `AZFORGE_ADMIN_TOKEN_FILE`, else a file generated in
+/// the data directory, or in a temporary one without it.
+fn admin_token_config(
+    data_dir: Option<PathBuf>,
+    file: Option<PathBuf>,
+    env: &ProductEnv,
+) -> Result<RuntimeConfig, ConfigError> {
+    let defaults = RuntimeDefaults {
+        product: "azforge",
+        admin_port: 0,
+        location: PathBuf::new(),
+    };
+    RuntimeArgs {
+        admin_token_file: file,
+        in_memory: Some(data_dir.is_none()),
+        location: data_dir,
+        ..RuntimeArgs::default()
+    }
+    .resolve_in(&defaults, env)
+}
+
+/// Lets only `/healthz`, `/readyz` and requests with the admin token through.
+async fn require_admin_token(
+    State(auth): State<AdminAuth>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match auth.check(request.uri().path(), request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err(refusal) => {
+            azuniverse_runtime::discard_body(request.into_body()).await;
+            refusal
+                .into_response()
+                .map(axum::body::Body::from)
+                .into_response()
+        }
+    }
 }
 
 struct Forge {
@@ -286,7 +342,7 @@ fn host_token(
     }
 }
 
-async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
+async fn announce(stop: Shutdown, admin: String, git: String, port: u16, own: AdminToken) {
     let Ok(url) = std::env::var("AZUNIVERSE_ADMIN_URL") else {
         return;
     };
@@ -331,7 +387,12 @@ async fn announce(stop: Shutdown, admin: String, git: String, port: u16) {
         url: git,
         port,
     };
-    let body = json!({"name":"azforge","admin_url":admin,"endpoints":[endpoint]});
+    let mut body = json!({"name":"azforge","admin_url":admin,"endpoints":[endpoint]});
+    // A host that asks for its own token calls Azforge's admin API with this one.
+    // Older hosts refuse fields they don't know, and never get either.
+    if token.is_some() {
+        body["admin_token"] = own.expose().into();
+    }
     let target = format!("{base}discovery/register");
     let mut refused = false;
     loop {
@@ -386,9 +447,24 @@ fn run() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     std::sync::LazyLock::force(&git::CORES);
     let cli = cli();
+    let Cli::Serve {
+        data_dir,
+        admin_token_file,
+        ..
+    } = &cli;
+    let admin_token = admin_token_config(
+        data_dir.clone(),
+        admin_token_file.clone(),
+        &ProductEnv::from_process("azforge"),
+    )
+    .unwrap_or_else(|error| {
+        refuse(clap::Error::raw(
+            clap::error::ErrorKind::InvalidValue,
+            format!("{error}\n"),
+        ))
+    });
     // Create and destroy the disposable directory on the caller thread,
     // outside the worker pool and only after Git and its open files close.
-    let Cli::Serve { data_dir, .. } = &cli;
     let disposable = data_dir
         .is_none()
         .then(|| azuniverse_runtime::create_private_temp_dir("azforge-"))
@@ -399,8 +475,10 @@ fn run() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("missing data directory"))?;
     boot::disable_seismograph_recording();
     let start = || {
-        boot::block_on_with(&BootOptions::new("azforge"), |_| serve(cli, root))
-            .map_err(|e| io::Error::other(e.to_string()))?
+        boot::block_on_with(&BootOptions::new("azforge"), |_| {
+            serve(cli, root, admin_token)
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?
     };
     #[cfg(windows)]
     return windows_job::run(start);
@@ -408,7 +486,7 @@ fn run() -> io::Result<()> {
     start()
 }
 
-async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
+async fn serve(cli: Cli, root: PathBuf, admin_token: RuntimeConfig) -> io::Result<()> {
     let Cli::Serve {
         port,
         admin_port,
@@ -482,6 +560,17 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         cfg!(windows) && !closed,
     )
     .await?;
+    // After the repositories, which decide how to keep a new data directory private.
+    let generated = matches!(admin_token.admin_token, AdminTokenSource::Generated);
+    let admin_auth =
+        azuniverse_runtime::exec::spawn_blocking(move || admin_token.load_admin_token())
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    // Say where a generated token is, never the token. A chosen one needs no line.
+    if generated && let Some(path) = admin_auth.file() {
+        log::line(format!("The admin API token is in {}", path.display()));
+    }
     let listener = TcpListener::bind((bind, port))
         .await
         .map_err(|e| io::Error::other(format!("cannot listen on {bind}:{port}: {e}")))?;
@@ -543,6 +632,10 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
             }),
         )
         .fallback(browse::admin)
+        .layer(axum::middleware::from_fn_with_state(
+            admin_auth.clone(),
+            require_admin_token,
+        ))
         .layer(axum::middleware::from_fn(hosts::local_admin))
         .with_state(app.clone());
     let service = Router::new().fallback(data).with_state(app.clone());
@@ -558,7 +651,7 @@ async fn serve(cli: Cli, root: PathBuf) -> io::Result<()> {
         shutdown_on_signal(stop.clone(), shutdown_on_stdin_eof),
         auth::reap(&app, stop.clone()),
         async {
-            announce(stop.clone(), admin, git, port).await;
+            announce(stop.clone(), admin, git, port, admin_auth.token().clone()).await;
             Ok(())
         },
         transport::serve(listener, service, stop.clone(), tls.map(|t| t.acceptor)),

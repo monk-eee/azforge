@@ -165,7 +165,9 @@ For a fixed startup command without a mount, use the
 Run `azforge serve --port 0 --admin-port 0 --data-dir DIR` (defaults
 10070/10071; omit DIR flag for disposable state). First stdout line is JSON:
 `{"git":"http://127.0.0.1:1234","admin":"http://127.0.0.1:5678"}`.
-Admin `GET /health` returns 200 when ready. A container startup probe may
+Admin `GET /healthz` returns 200 when ready, without a token. Every other admin
+path needs `Authorization: Bearer <token>`; see the
+[admin token](explorer.md) contract. A container startup probe may
 use data `GET /readyz` without credentials (200, empty body); this does
 not expose admin health details or grant repository access. For isolated containers only,
 `--bind 0.0.0.0` exposes the data listener; admin stays loopback.
@@ -432,6 +434,8 @@ flag in uppercase with hyphens changed to underscores. For example,
 fallback. `azforge serve --help` lists the
 names. Blank identity or TLS settings and unknown or incorrectly capitalized
 `AZFORGE_` names stop startup. Other blank settings are ignored.
+The admin token is the exception: `AZFORGE_ADMIN_TOKEN` has no flag, and a blank
+`AZFORGE_ADMIN_TOKEN` or `AZFORGE_ADMIN_TOKEN_FILE`, or both together, stop startup.
 A command-line flag overrides the
 corresponding environment setting, including the entire list for a
 repeatable flag. Separate `AZFORGE_AZURE_AUDIENCE` and `AZFORGE_AZURE_MEMBER`

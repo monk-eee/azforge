@@ -105,6 +105,223 @@ fn missing_config_names_the_file() {
     );
 }
 
+fn admin_status(app: &Server, path: &str, token: Option<&str>) -> reqwest::blocking::Response {
+    let request = app.http.get(format!("{}{path}", app.admin));
+    match token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    }
+    .send()
+    .unwrap()
+}
+
+/// Reads Azforge's log until the line that says where the admin token is.
+fn token_line(stderr: &mut impl BufRead) -> String {
+    let mut line = String::new();
+    while !line.contains("admin API token") {
+        line.clear();
+        assert_ne!(
+            stderr.read_line(&mut line).unwrap(),
+            0,
+            "no admin token line"
+        );
+    }
+    line.trim_end().to_owned()
+}
+
+#[test]
+fn the_admin_api_needs_the_token_from_azforge_admin_token() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let mut cmd = Server::command();
+    cmd.args([
+        "--port",
+        "0",
+        "--admin-port",
+        "0",
+        "--shutdown-on-stdin-eof",
+    ])
+    .arg("--data-dir")
+    .arg(dir.path().join("store"))
+    .stderr(Stdio::piped());
+    let mut app = Server::launch(cmd);
+    let stderr = app.child.stderr.take().unwrap();
+    assert!(!dir.path().join("store/admin-token").exists());
+    for path in ["/healthz", "/readyz"] {
+        assert_eq!(admin_status(&app, path, None).status(), 200, "{path}");
+    }
+    let wrong = "azadm_wrong_0123456789abcdef0123456789abcdef";
+    for path in ["/health", "/status", "/explorer/repos", "/missing"] {
+        let refused = admin_status(&app, path, None);
+        assert_eq!(refused.status(), 401, "{path}");
+        let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
+        assert_eq!(challenge, r#"Bearer realm="azforge admin""#, "{path}");
+        let refused = admin_status(&app, path, Some(wrong));
+        assert_eq!(refused.status(), 401, "{path}");
+        let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
+        assert!(challenge.contains(r#"error="invalid_token""#), "{path}");
+        let body = refused.text().unwrap();
+        assert!(body.contains("AZFORGE_ADMIN_TOKEN") && !body.contains(ADMIN_TOKEN));
+    }
+    for path in ["/health", "/status", "/explorer/repos"] {
+        assert_eq!(admin_status(&app, path, Some(ADMIN_TOKEN)).status(), 200);
+    }
+    drop(app);
+    // A chosen token needs no line in the log, and the token never appears there.
+    let mut log = String::new();
+    std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut log).unwrap();
+    assert!(log.is_empty(), "{log}");
+}
+
+#[test]
+fn admin_token_settings_are_checked_before_serving() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = dir.path();
+    let secret = "do not print this value, which is long but has spaces";
+    let file = root.join("token");
+    fs::write(&file, format!("{ADMIN_TOKEN}\n")).unwrap();
+    let file = file.to_str().unwrap();
+    for (variables, args, code, expected) in [
+        (
+            vec![("AZFORGE_ADMIN_TOKEN", "")],
+            vec![],
+            2,
+            "AZFORGE_ADMIN_TOKEN is invalid",
+        ),
+        (
+            vec![("AZFORGE_ADMIN_TOKEN", " ")],
+            vec![],
+            2,
+            "AZFORGE_ADMIN_TOKEN is invalid",
+        ),
+        (
+            vec![("AZFORGE_ADMIN_TOKEN", secret)],
+            vec![],
+            2,
+            "AZFORGE_ADMIN_TOKEN is invalid",
+        ),
+        (
+            vec![
+                ("AZFORGE_ADMIN_TOKEN", ADMIN_TOKEN),
+                ("AZFORGE_ADMIN_TOKEN_FILE", file),
+            ],
+            vec![],
+            2,
+            "set AZFORGE_ADMIN_TOKEN or AZFORGE_ADMIN_TOKEN_FILE, not both",
+        ),
+        (
+            vec![("AZFORGE_ADMIN_TOKEN_FILE", "")],
+            vec![],
+            2,
+            "AZFORGE_ADMIN_TOKEN_FILE is invalid",
+        ),
+        (
+            vec![],
+            vec!["--admin-token-file", "missing"],
+            1,
+            "could not read the admin token",
+        ),
+    ] {
+        let mut cmd = Server::command();
+        cmd.env_remove("AZFORGE_ADMIN_TOKEN");
+        for (name, value) in &variables {
+            cmd.env(name, value);
+        }
+        let result = cmd
+            .current_dir(root)
+            .args(["--port", "0", "--admin-port", "0", "--data-dir", "store"])
+            .args(&args)
+            .arg("--shutdown-on-stdin-eof")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let msg = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(code), "{msg}");
+        assert!(result.stdout.is_empty());
+        assert!(msg.contains(expected), "{msg}");
+        assert!(!msg.contains(secret) && !msg.contains(ADMIN_TOKEN), "{msg}");
+        if code == 2 {
+            assert!(!root.join("store").exists(), "{msg}");
+        }
+    }
+}
+
+#[test]
+fn a_generated_admin_token_is_kept_in_the_data_directory() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let store = dir.path().join("store");
+    let start = || {
+        let mut cmd = Server::command();
+        cmd.env_remove("AZFORGE_ADMIN_TOKEN")
+            .args([
+                "--port",
+                "0",
+                "--admin-port",
+                "0",
+                "--shutdown-on-stdin-eof",
+            ])
+            .arg("--data-dir")
+            .arg(&store)
+            .stderr(Stdio::piped());
+        let mut app = Server::launch(cmd);
+        let mut stderr = BufReader::new(app.child.stderr.take().unwrap());
+        let line = token_line(&mut stderr);
+        let token = fs::read_to_string(store.join("admin-token")).unwrap();
+        assert!(token.starts_with("azadm_"), "a generated token");
+        assert!(
+            line.contains("admin-token") && !line.contains(&token),
+            "{line}"
+        );
+        assert_eq!(admin_status(&app, "/status", None).status(), 401);
+        assert_eq!(admin_status(&app, "/status", Some(&token)).status(), 200);
+        drop(app);
+        token
+    };
+    assert_eq!(start(), start());
+}
+
+#[test]
+fn without_a_data_directory_the_admin_token_is_temporary() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let file = dir.path().join("token");
+    fs::write(&file, ADMIN_TOKEN).unwrap();
+    let mut generated = None;
+    for chosen in [false, true] {
+        let mut cmd = Server::command();
+        cmd.env_remove("AZFORGE_ADMIN_TOKEN")
+            .args([
+                "--port",
+                "0",
+                "--admin-port",
+                "0",
+                "--shutdown-on-stdin-eof",
+            ])
+            .stderr(Stdio::piped());
+        if chosen {
+            cmd.arg("--admin-token-file").arg(&file);
+        }
+        let mut app = Server::launch(cmd);
+        let token = if chosen {
+            ADMIN_TOKEN.to_owned()
+        } else {
+            let mut stderr = BufReader::new(app.child.stderr.take().unwrap());
+            let line = token_line(&mut stderr);
+            let path = Path::new(line.split_once(" is in ").unwrap().1).to_owned();
+            let token = fs::read_to_string(&path).unwrap();
+            assert!(
+                token.starts_with("azadm_") && !line.contains(&token),
+                "{line}"
+            );
+            generated = Some(path);
+            token
+        };
+        assert_eq!(admin_status(&app, "/status", None).status(), 401);
+        assert_eq!(admin_status(&app, "/status", Some(&token)).status(), 200);
+        drop(app);
+    }
+    // The generated token goes with the instance.
+    assert!(!generated.unwrap().exists());
+}
+
 #[test]
 fn github_dot_repositories_are_not_path_segments() {
     let dir = tempfile::tempdir_in(".").unwrap();

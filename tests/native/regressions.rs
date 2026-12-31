@@ -1100,8 +1100,7 @@ fn admin_rejects_remote_host() {
         ("localhost.example.invalid", 403),
     ] {
         let res = app
-            .http
-            .get(format!("{}/explorer/repos", app.admin))
+            .admin_get("/explorer/repos")
             .header("host", host)
             .send()
             .unwrap();
@@ -1479,8 +1478,7 @@ fn clone_large_negotiation_with_small_post_buffer() {
     );
     for query in ["branch=main&tag=preview", "branch=main&cursor=stale"] {
         let response = app
-            .http
-            .get(format!("{}/explorer/repos/az-site/refs?{query}", app.admin))
+            .admin_get(&format!("/explorer/repos/az-site/refs?{query}"))
             .send()
             .unwrap();
         assert_eq!(response.status(), 400);

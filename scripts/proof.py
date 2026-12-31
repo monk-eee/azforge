@@ -353,7 +353,7 @@ def serve(root, env, binary, public=None):
                     raise RuntimeError("expected loopback endpoint")
             health = run([
                 "curl", "-q", "--noproxy", "*", "--silent", "--fail",
-                endpoints["admin"] + "/health",
+                endpoints["admin"] + "/healthz",
             ], env)
             if json.loads(health)["status"] != "ok":
                 raise RuntimeError("unexpected admin health response")
