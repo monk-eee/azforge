@@ -215,6 +215,8 @@ jobs:
           fi
           if [[ "$DRY_RUN" == "true" ]]; then
             cargo publish --registry crates-io --dry-run --locked
+            # A dry run doesn't leave the archive behind; package it to check its size.
+            cargo package --locked --no-verify
             check_archive_size
           else
             cargo package --locked --no-verify
