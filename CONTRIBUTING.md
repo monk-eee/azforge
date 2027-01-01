@@ -68,9 +68,18 @@ is queued. A preview still needs all checks, six archives and both image tests t
    `latest` never moves back to an older version. The release page links to the
    preview, because the signed provenance names the tag's run, which only fetched
    the files.
-4. From a clean directory, follow the [README](README.md) as a new user would,
-   using the published downloads and image.
+4. After the tag's **Release** run succeeds, publish the crate to crates.io from the tag:
+   `gh workflow run publish-crates.yml --ref vX.Y.Z -f dry_run=false`. It signs in with
+   crates.io Trusted Publishing (repository `monk-eee/azforge`, workflow
+   `publish-crates.yml`, environment `release`), so no token is stored. It refuses a ref
+   that isn't a `v*` tag matching `Cargo.toml` on `main` or a `release/*` branch, and a
+   tag without a successful Release run. Use `-f auth_mode=bootstrap_token` only to create
+   a crate that isn't on crates.io yet: put a short-lived `CARGO_REGISTRY_TOKEN` in the
+   `release` environment, then remove it and revoke the token. Without `-f dry_run=false`
+   the workflow runs the checks and `cargo publish --dry-run` from any branch.
+5. From a clean directory, follow the [README](README.md) as a new user would,
+   using the published downloads, image and crate.
 
-Linux builds must run on glibc 2.35, and the workflow fails if they don't. Azforge
-isn't on crates.io; Homebrew installs it from the family tap
-(`brew install monk-eee/tap/azforge`), which is updated after each release.
+Linux builds must run on glibc 2.35, and the workflow fails if they don't. Homebrew
+installs Azforge from the family tap (`brew install monk-eee/tap/azforge`), which is
+updated after each release.

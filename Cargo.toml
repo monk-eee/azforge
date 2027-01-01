@@ -1,11 +1,25 @@
 [package]
 name = "azforge"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
+rust-version = "1.100"
 description = "Local GitHub and Azure Repos emulation backed by Git"
 repository = "https://github.com/monk-eee/azforge"
-publish = false
+readme = "README.md"
+keywords = ["git", "github", "azure-devops", "emulator", "testing"]
+categories = ["development-tools::testing", "emulators"]
 license = "MIT OR Apache-2.0"
+publish = ["crates-io"]
+# Publish the server only. Tests, scripts, examples and FSTOP stay in the repository.
+include = [
+    "/src/**/*.rs",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
 
 [dependencies]
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }

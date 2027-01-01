@@ -1,0 +1,224 @@
+name: Publish crate
+
+on:
+  workflow_dispatch:
+    inputs:
+      auth_mode:
+        description: 'Authentication mode (oidc once the crate exists; bootstrap_token only to create it)'
+        type: choice
+        default: oidc
+        options:
+          - oidc
+          - bootstrap_token
+      dry_run:
+        description: 'Run the checks and cargo publish --dry-run without uploading to crates.io'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crates-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # A dry run can start from any branch, so it runs the full checks.
+  verify:
+    if: ${{ inputs.dry_run }}
+    uses: ./.github/workflows/ci.yml
+
+  # A real publish relies on the tag's own release, which only publishes what a
+  # passed preview of the same commit tested.
+  released:
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a finished release of this tag and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            echo "::error::Start a real publish from the version tag, not from $GITHUB_REF_NAME"
+            exit 1
+          fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match the Cargo.toml version $version"
+            exit 1
+          fi
+          # An annotated tag has its own ID. Runs and branches name the commit.
+          GITHUB_SHA=$(git rev-parse "$GITHUB_SHA^{commit}")
+          export GITHUB_SHA
+          # A branch can be named like a tag and edit release.yml, so the commit must
+          # be on main or on a release/* branch.
+          if [[ -z "$(git branch --remotes --list origin/main 'origin/release/*' --contains "$GITHUB_SHA")" ]]; then
+            echo "::error::$GITHUB_SHA is not on main or a release/* branch"
+            exit 1
+          fi
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&status=success&head_sha=$GITHUB_SHA" \
+            --jq '[.workflow_runs[] | select(.path == ".github/workflows/release.yml" and .event == "push" and .status == "completed" and .conclusion == "success" and .head_branch == env.GITHUB_REF_NAME and .head_sha == env.GITHUB_SHA)][0].html_url // empty')
+          if [[ -z "$run" ]]; then
+            echo "::error::No successful Release run was started by pushing $GITHUB_REF_NAME at $GITHUB_SHA. Finish that release first"
+            exit 1
+          fi
+          echo "Released and checked by $run" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [verify, released]
+    # One of the two checks is always skipped. The one for this kind of run must pass.
+    if: >-
+      ${{ !cancelled() &&
+      ((inputs.dry_run && needs.verify.result == 'success') ||
+      (!inputs.dry_run && needs.released.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - name: Authenticate with crates.io via GitHub OIDC
+        id: oidc_auth
+        if: ${{ !inputs.dry_run && inputs.auth_mode == 'oidc' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+      - name: Publish or dry-run the azforge crate
+        shell: bash
+        env:
+          AUTH_MODE: ${{ inputs.auth_mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          OIDC_TOKEN: ${{ steps.oidc_auth.outputs.token }}
+          BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          crate=azforge
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          echo "Crate version: $version (dry_run=$DRY_RUN, auth_mode=$AUTH_MODE)"
+
+          if [[ "$DRY_RUN" != "true" ]]; then
+            if [[ "$AUTH_MODE" == "oidc" ]]; then
+              if [[ -z "$OIDC_TOKEN" ]]; then
+                echo "::error::OIDC token exchange returned an empty token"
+                exit 1
+              fi
+              export CARGO_REGISTRY_TOKEN="$OIDC_TOKEN"
+            else
+              if [[ -z "$BOOTSTRAP_TOKEN" ]]; then
+                echo "::error::secrets.CARGO_REGISTRY_TOKEN is empty; put a short-lived token in the release environment only to create the crate, then remove it and revoke the token"
+                exit 1
+              fi
+              export CARGO_REGISTRY_TOKEN="$BOOTSTRAP_TOKEN"
+            fi
+          fi
+
+          is_indexed() {
+            local url="https://index.crates.io/${crate:0:2}/${crate:2:2}/${crate}"
+            curl -sfSL -A "azforge-release (https://github.com/monk-eee/azforge)" "$url" \
+              | grep -Fq "\"vers\":\"${version}\""
+          }
+
+          wait_until_indexed() {
+            for _ in $(seq 1 30); do
+              if is_indexed; then
+                echo "Indexed on crates.io: ${crate}@${version}"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::error::Timed out waiting for ${crate}@${version} to appear in crates.io sparse index"
+            exit 1
+          }
+
+          verify_archive_list() {
+            local listing
+            listing=$(cargo package --locked --no-verify --list)
+            for required in README.md LICENSE-MIT LICENSE-APACHE Cargo.toml Cargo.lock src/main.rs; do
+              if ! grep -Fxq "$required" <<<"$listing"; then
+                echo "::error::${crate} archive is missing ${required}"
+                exit 1
+              fi
+            done
+            if grep -Eq '^(tests|scripts|fstop|smokey|examples|docs|\.github)/' <<<"$listing"; then
+              echo "::error::${crate} archive includes files that should stay in the repository"
+              exit 1
+            fi
+            echo "Archive has $(wc -l <<<"$listing") files"
+          }
+
+          # crates.io refuses an archive over 10 MB.
+          check_archive_size() {
+            local archive="target/package/${crate}-${version}.crate"
+            local size
+            size=$(stat -c %s "$archive")
+            echo "Archive size: ${size} bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+            if (( size > 10 * 1024 * 1024 )); then
+              echo "::error::${archive} is over the 10 MB crates.io limit"
+              exit 1
+            fi
+          }
+
+          publish_crate() {
+            local max_attempts=6
+            local attempt=1
+            local log_file
+            log_file=$(mktemp)
+
+            while (( attempt <= max_attempts )); do
+              if is_indexed; then
+                echo "Skipping ${crate}@${version}: already present on crates.io"
+                rm -f "$log_file"
+                return 0
+              fi
+              echo "Publishing ${crate}@${version} (attempt ${attempt}/${max_attempts})"
+              if cargo publish --registry crates-io --locked >"$log_file" 2>&1; then
+                cat "$log_file"
+                rm -f "$log_file"
+                return 0
+              fi
+              cat "$log_file"
+              if ! grep -Eqi 'status 429|Too Many Requests|rate limit' "$log_file"; then
+                echo "::error::Non-rate-limit publish failure for ${crate}@${version}"
+                rm -f "$log_file"
+                return 1
+              fi
+              if (( attempt == max_attempts )); then
+                echo "::error::Exhausted ${max_attempts} rate-limit retry attempts for ${crate}@${version}"
+                rm -f "$log_file"
+                return 1
+              fi
+              sleep $((30 * attempt))
+              attempt=$((attempt + 1))
+            done
+            rm -f "$log_file"
+          }
+
+          verify_archive_list
+          if is_indexed; then
+            echo "Skipping ${crate}@${version}: already present on crates.io"
+            exit 0
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            cargo publish --registry crates-io --dry-run --locked
+            check_archive_size
+          else
+            cargo package --locked --no-verify
+            check_archive_size
+            publish_crate
+            wait_until_indexed
+          fi
