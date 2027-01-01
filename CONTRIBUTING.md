@@ -47,6 +47,16 @@ binaries from the regular checks.
 Linux and Windows archives and the image smoke tests can finish while a Mac
 is queued. A preview still needs all checks, six archives and both image tests to pass.
 
+## Replaying documented commands
+
+A `console` block whose line before the fence is `<!-- replay -->` is checked against the build. CI replays every marked block after the Rust tests on each system it checks, using Azuniverse's shared [`replay-docs.py`](https://github.com/monk-eee/azuniverse/blob/242d415a8dc68de64cd3573f4098f30339ea68f6/scripts/replay-docs.py) pinned to a commit ([Azuniverse ADR-0032](https://github.com/monk-eee/azuniverse/blob/242d415a8dc68de64cd3573f4098f30339ea68f6/docs/adr.d/0032-replay-documented-commands-in-every-product.md)). A line starting `$ ` is a command and the lines after it are its output; `[..]` matches any text within a line, a line of `...` any number of lines, and `[version]` the crate version. Only `azforge` and loopback `curl` run, without a shell, with `AZFORGE_*` settings removed from the environment. A background `serve` is compared on its stdout only, and is ready once its JSON line has announced both ports that [replay.toml](replay.toml) maps. When a block fails, correct the page, not the product. To replay locally from the repository root, with Git on `PATH`:
+
+```sh
+uv run https://raw.githubusercontent.com/monk-eee/azuniverse/242d415a8dc68de64cd3573f4098f30339ea68f6/scripts/replay-docs.py --repo-root .
+```
+
+To skip the build, pass `--binary target/debug/azforge`; otherwise the script runs `cargo build --locked`. Don't copy the script into this repository; move the pin in this section and in [ci.yml](.github/workflows/ci.yml) to take a fix.
+
 ## Releasing
 
 1. Set the version in `Cargo.toml` and write its section in `CHANGELOG.md`. The

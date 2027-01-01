@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+CI replays the README's `<!-- replay -->` blocks (`azforge --version`, `azforge --help`,
+and a disposable `serve` probed on the admin `/readyz` and `/healthz`) against the build on
+every system the Rust checks run on, with Azuniverse's shared `replay-docs.py` and a new
+[replay.toml](replay.toml); see
+[CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands) (Azuniverse ADR-0032). The
+server is unchanged.
+
 ## 0.1.7
 
 Released on 31 December 2026.
