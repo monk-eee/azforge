@@ -40,10 +40,45 @@ It still needs Git, in the versions above:
 cargo install azforge --locked
 ```
 
+Check what you installed. CI runs these against the build and compares the output ([CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands)):
+
+<!-- replay -->
+```console
+$ azforge --version
+azforge [version]
+```
+
+<!-- replay -->
+```console
+$ azforge --help
+Usage: azforge <COMMAND>
+
+Commands:
+  serve  Serve synthetic GitHub and Azure Repos fixtures
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+...
+```
+
 Start the native server:
 
 ```sh
 azforge serve
+```
+
+It prints its admin and Git addresses as one JSON line on stdout, and its
+other messages, such as where it wrote the admin token, on stderr. The admin
+API needs that token except for `/readyz` and `/healthz`:
+
+<!-- replay -->
+```console
+$ azforge serve &
+{"admin":"http://127.0.0.1:10071","git":"http://127.0.0.1:10070"}
+$ curl -s http://127.0.0.1:10071/readyz
+{"status":"ok"}
+$ curl -s http://127.0.0.1:10071/healthz
+{"status":"ok"}
 ```
 
 In another terminal, start in an empty directory. These examples use a

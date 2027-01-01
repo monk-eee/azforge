@@ -1,0 +1,20 @@
+# Replays the `<!-- replay -->` console blocks in this repository's pages against the
+# build with Azuniverse's shared scripts/replay-docs.py (Azuniverse ADR-0032).
+program = "azforge"
+package = "azforge"
+env_prefix = "AZFORGE_"
+host_subcommands = ["serve"]
+# `serve` announces both listeners on its first stdout line, for example
+# {"admin":"http://127.0.0.1:10071","git":"http://127.0.0.1:10070"}, and is ready then.
+
+# Git and the provider APIs, HTTPS with --tls-*.
+[[ports]]
+port = 10070
+announce = '^\{.*"git":"https?://[^:/"]+:(\d+)"'
+flag = "--port"
+
+# Admin, always HTTP on loopback.
+[[ports]]
+port = 10071
+announce = '^\{.*"admin":"http://[^:/"]+:(\d+)"'
+flag = "--admin-port"
