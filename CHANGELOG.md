@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.7
+
+Released on 31 December 2026.
+
+Azforge runs GitHub and Azure Repos repositories on your machine, backed by Git. It's now
+on crates.io too, so with Rust installed you can build and install it with
+`cargo install azforge --locked`. Git still needs to be installed, in the versions the
+[README](https://github.com/monk-eee/azforge/blob/v0.1.7/README.md#try-it) lists. The
+Docker image and native downloads work as before.
+
+The server behaves exactly as 0.1.6 did.
+
+### Upgrading
+
+There's nothing to do. Your repositories, tokens, certificate and configuration files
+work as they are.
+
 ## 0.1.6
 
 Released on 31 December 2026.
