@@ -33,7 +33,7 @@ Put `azforge` and Git on your `PATH`. The server needs:
 - Git 2.34.1 or newer on Linux, with glibc 2.35 or newer.
 - Git 2.39.5 or newer on macOS. Apple's command line tools include Git.
 
-Or build it from [crates.io](https://crates.io/crates/azforge) with Rust 1.100 or newer.
+Or build it from [crates.io](https://crates.io/crates/azforge) with Rust 1.101 or newer.
 It still needs Git, in the versions above:
 
 ```sh
