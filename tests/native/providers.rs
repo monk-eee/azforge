@@ -206,12 +206,57 @@ fn azure_git_sdk_discovers_scoped_operations_and_negotiates_json_version() {
     assert_eq!(options("acme", "invalid").status(), 401);
     assert_eq!(options("unknown", token).status(), 404);
     let data: Value = options("acme", token).json().unwrap();
-    assert!(
-        data["value"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["resourceName"] == "changes" && r["releasedVersion"] == "7.1")
+    let advertised: Vec<_> = data["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            assert_eq!(r["area"], "git", "{r}");
+            for field in ["minVersion", "maxVersion", "releasedVersion"] {
+                assert_eq!(r[field], "7.1", "{r}");
+            }
+            (
+                r["id"].as_str().unwrap(),
+                r["resourceName"].as_str().unwrap(),
+                r["resourceVersion"].as_u64().unwrap(),
+                r["routeTemplate"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        advertised,
+        [
+            (
+                "5bf884f5-3e07-42e9-afb8-1b872267bf16",
+                "changes",
+                1,
+                "{project}/_apis/git/repositories/{repositoryId}/commits/{commitId}/changes",
+            ),
+            (
+                "c2570c3b-5b3f-41b8-98bf-5407bfde8d58",
+                "commits",
+                2,
+                "{project}/_apis/git/repositories/{repositoryId}/commits/{commitId}",
+            ),
+            (
+                "6400dfb2-0bcb-462b-b992-5a57f8f1416c",
+                "commitsbatch",
+                2,
+                "{project}/_apis/git/repositories/{repositoryId}/commitsbatch",
+            ),
+            (
+                "615588d5-c0c7-4b88-88f8-e625306446e8",
+                "diffs",
+                1,
+                "{project}/_apis/git/repositories/{repositoryId}/diffs/commits",
+            ),
+            (
+                "fb93c0db-47ed-4a31-8c20-47552878fb44",
+                "items",
+                1,
+                "{project}/_apis/git/repositories/{repositoryId}/items",
+            ),
+        ]
     );
     let root = format!("{}/acme/site/_apis/git/repositories/docs", app.git);
     let call = |query: &str| {
@@ -224,12 +269,44 @@ fn azure_git_sdk_discovers_scoped_operations_and_negotiates_json_version() {
     };
     let diff: Value = call("diffs/commits?baseVersionType=0&baseVersion=main&targetVersionType=0&targetVersion=preview").json().unwrap();
     let sha = diff["targetCommit"].as_str().unwrap();
-    let file: Value = call(&format!(
-        "items?path=/README.md&versionDescriptor.versionType=2&versionDescriptor.version={sha}"
-    ))
-    .json()
-    .unwrap();
-    assert_eq!(file["content"], "# Preview\n");
+    // Discovery alone proves nothing: send each read to the route it advertises.
+    for (_, name, _, template) in &advertised {
+        let path = template
+            .replace("{project}", "site")
+            .replace("{repositoryId}", "docs")
+            .replace("{commitId}", sha);
+        let query = match *name {
+            "diffs" => {
+                "baseVersionType=0&baseVersion=main&targetVersionType=0&targetVersion=preview"
+                    .to_owned()
+            }
+            "items" => format!(
+                "path=/README.md&versionDescriptor.versionType=2&versionDescriptor.version={sha}"
+            ),
+            _ => String::new(),
+        };
+        let url = format!("{}/acme/{path}?{query}", app.git);
+        let request = if *name == "commitsbatch" {
+            app.http.post(url).json(&json!({"ids": [sha]}))
+        } else {
+            app.http.get(url)
+        };
+        let response = request
+            .header("accept", "application/json;api-version=7.1")
+            .bearer_auth(token)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200, "{name}");
+        let body: Value = response.json().unwrap();
+        match *name {
+            "changes" => assert!(body["changes"].is_array(), "{body}"),
+            "commits" => assert_eq!(body["commitId"], sha),
+            "commitsbatch" => assert_eq!(body["value"][0]["commitId"], sha),
+            "diffs" => assert_eq!(body["targetCommit"], sha),
+            "items" => assert_eq!(body["content"], "# Preview\n"),
+            _ => unreachable!("{name}"),
+        }
+    }
     assert_eq!(call("items?api-version=bad").status(), 400);
 }
 
