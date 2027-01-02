@@ -9,7 +9,7 @@ registration lifecycle. Announce `azforge`, the actual admin URL and a
 restart and deregister on graceful shutdown. Admin `GET /healthz` supports
 fleet probing. Neither a host nor registration success is required to serve Git.
 
-Azuniverse 0.4.0 hosts require their admin token on registration (ADR-0031).
+Azuniverse 0.4 hosts (0.4.0 and later) require their admin token on registration (ADR-0031).
 `azuniverse up` passes it to Azforge as `AZUNIVERSE_ADMIN_TOKEN_FILE` or
 `AZUNIVERSE_ADMIN_TOKEN`; set one of them yourself when you start Azforge
 separately. Azforge sends it as `Authorization: Bearer` when it registers and
