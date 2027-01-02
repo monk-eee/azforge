@@ -33,7 +33,7 @@ Put `azforge` and Git on your `PATH`. The server needs:
 - Git 2.34.1 or newer on Linux, with glibc 2.35 or newer.
 - Git 2.39.5 or newer on macOS. Apple's command line tools include Git.
 
-Or build it from [crates.io](https://crates.io/crates/azforge) with Rust 1.100 or newer.
+Or build it from [crates.io](https://crates.io/crates/azforge) with Rust 1.101 or newer.
 It still needs Git, in the versions above:
 
 ```sh
@@ -177,6 +177,21 @@ See [client support](https://github.com/monk-eee/azforge/blob/v0.1.7/docs/compat
 and [FSTOP setup](https://github.com/monk-eee/azforge/blob/v0.1.7/fstop/README.md).
 Use Git for writes. There's no SSH, Git LFS, pull requests or webhooks.
 A full documentation service hasn't been proven against Azforge yet.
+
+## The Azuniverse family
+
+| Product | Azure service | Default ports | Role |
+| --- | --- | --- | --- |
+| **[Azuniverse](https://github.com/monk-eee/azuniverse)** | — | `10010` admin/UI, `10011` identity | Optional shared host and platform libraries: local CA, `TestClock` fan-out and the Workbench `/ui` |
+| **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage | `10000`–`10004` data, `10005` admin | Emulates Blob, Queue, Table, Data Lake Storage Gen2 (DFS) and Azure Files |
+| **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault | `10020` HTTPS, `10021` admin | Emulates secrets, keys and certificates over HTTPS |
+| **[Azbus](https://github.com/monk-eee/azbus)** | Azure Service Bus | `10040` AMQP, `10041` HTTP, `10042` admin | Emulates queues, topics and subscriptions over AMQP 1.0, AtomPub and WebSockets |
+| **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID | `10050` OIDC, `10051` admin | Issues OIDC, OAuth 2.0 and managed identity tokens that the other emulators validate |
+| **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry | `10060` HTTPS, `10061` admin | Serves OCI Distribution v2 and the ACR `/acr/v1/*` APIs |
+| **Azforge** *(this repo)* | GitHub and Azure Repos | `10070` Git and APIs, `10071` admin | Serves Git smart HTTP and the GitHub and Azure Repos REST APIs |
+| **[Azredit](https://github.com/monk-eee/azredit)** | Azure Cache for Redis | `6380` TLS | A Redis 6.0.20 fork with Entra sign-in, shipped as the Linux container `ghcr.io/monk-eee/azredit` |
+
+For each product's latest release and the Azuniverse versions it pins, see the [family table](https://github.com/monk-eee/azuniverse#the-az-family).
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
