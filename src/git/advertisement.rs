@@ -1,13 +1,19 @@
-//! On Windows upload-pack can successfully list a delete-pending loose
-//! ref at zero, or omit it. Never release a partial listing to fetch --prune.
+//! Upload-pack can successfully list a loose ref at zero when its file is
+//! deleted between Git's directory scan and its read. On Windows it can also
+//! omit a delete-pending ref. Hold each listing until it's complete and never
+//! release a wrong one, because a client fetches what it lists and prunes
+//! what it doesn't.
 use super::{Body, Repo, S, spawn};
-use std::{collections::HashSet, io, time::Duration};
+use std::{io, time::Duration};
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     time::timeout,
 };
 use tokio_util::io::ReaderStream;
+
+// Hold a listing this large in memory; spill anything longer to a file.
+const HELD: usize = 256 * 1024;
 
 fn length(header: &[u8]) -> Option<usize> {
     usize::from_str_radix(std::str::from_utf8(header).ok()?, 16).ok()
@@ -15,6 +21,7 @@ fn length(header: &[u8]) -> Option<usize> {
 
 // Git applies ref-prefix to raw names, not path components. Reduce overlapping
 // prefixes so even a long request needs just one binary search per name.
+#[cfg(windows)]
 fn prefixes(mut request: &[u8]) -> Result<Vec<Vec<u8>>, S> {
     let mut filters = Vec::new();
     while !request.is_empty() {
@@ -34,11 +41,13 @@ fn prefixes(mut request: &[u8]) -> Result<Vec<Vec<u8>>, S> {
     Ok(filters)
 }
 
+#[cfg(windows)]
 fn matches(filters: &[Vec<u8>], name: &[u8]) -> bool {
     let end = filters.partition_point(|p| p.as_slice() <= name);
     end > 0 && name.starts_with(&filters[end - 1])
 }
 
+#[cfg(windows)]
 fn tracked(name: &[u8]) -> bool {
     name.starts_with(b"refs/heads/") || name.starts_with(b"refs/tags/")
 }
@@ -49,16 +58,28 @@ pub(super) async fn checked(
     request: Vec<u8>,
     prefix: Vec<u8>,
 ) -> Result<Body, S> {
+    #[cfg(windows)]
     let filters = prefixes(&request)?;
     // Keep our own pack-refs out of both walks and Git's listing between them.
+    #[cfg(windows)]
     let _guard = repo.ref_files.read().await;
     let attempt = || async {
-        let selection = filters.clone();
-        let mut missing = crate::objects::advertised_names(repo, move |name| {
-            (name == b"HEAD" || tracked(name)) && matches(&selection, name)
-        })
-        .await
-        .map_err(|_| S::SERVICE_UNAVAILABLE)?;
+        #[cfg(windows)]
+        let mut missing = {
+            let selection = filters.clone();
+            crate::objects::advertised_names(repo, move |name| {
+                (name == b"HEAD" || tracked(name)) && matches(&selection, name)
+            })
+            .await
+            .map_err(|_| S::SERVICE_UNAVAILABLE)?
+        };
+        #[cfg(windows)]
+        let listed = |name: &[u8]| {
+            missing.remove(name);
+        };
+        // Elsewhere Git lists every ref it finds, if only at zero.
+        #[cfg(not(windows))]
+        let listed = |_: &[u8]| {};
         let v2 = !request.is_empty();
         let (mut child, mut stdin, stdout) = spawn(&repo.dir, args, None, v2)
             .await
@@ -69,7 +90,7 @@ pub(super) async fn checked(
                 drop(stdin);
                 Ok(())
             },
-            inspect(stdout, prefix.clone(), &mut missing)
+            inspect(stdout, prefix.clone(), listed)
         )
         .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         let status = child.0.wait().await.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
@@ -78,6 +99,7 @@ pub(super) async fn checked(
         }
         // Only names present both before and after Git ran are mandatory.
         // New names are harmless; a complete answer needs no second walk.
+        #[cfg(windows)]
         if listing.is_some() && !missing.is_empty() {
             let still_missing =
                 crate::objects::advertised_names(repo, move |name| missing.contains(name))
@@ -100,56 +122,73 @@ pub(super) async fn checked(
         .ok_or(S::SERVICE_UNAVAILABLE)
 }
 
+/// Reads Git's whole listing, passing each ref name to `listed`. Returns None
+/// if a ref is at zero or a line isn't a ref.
 async fn inspect(
-    stdout: impl tokio::io::AsyncRead + Unpin,
+    mut stdout: impl AsyncRead + Unpin,
     mut bytes: Vec<u8>,
-    missing: &mut HashSet<Vec<u8>>,
+    mut listed: impl FnMut(&[u8]),
 ) -> io::Result<Option<Body>> {
-    let mut input = BufReader::with_capacity(65536, stdout);
     let mut file = None;
     let mut valid = true;
+    // Complete packets end here; the rest of `bytes` awaits more output.
+    let mut scan = bytes.len();
     loop {
-        let mut header = [0; 4];
-        input.read_exact(&mut header).await?;
-        bytes.extend_from_slice(&header);
-        let len = length(&header).ok_or(io::ErrorKind::InvalidData)?;
-        if len == 0 {
+        let mut end = false;
+        while let Some(header) = bytes.get(scan..scan + 4) {
+            let len = length(header).ok_or(io::ErrorKind::InvalidData)?;
+            if len == 0 {
+                scan += 4;
+                end = true;
+                break;
+            }
+            if len < 4 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let Some(packet) = bytes.get(scan + 4..scan + len) else {
+                break;
+            };
+            if packet.get(40) == Some(&b' ') {
+                let name = packet[41..]
+                    .split(|b| matches!(b, b' ' | b'\n' | 0))
+                    .next()
+                    .unwrap_or_default();
+                if packet[..40] == [b'0'; 40] {
+                    // Protocol v0 uses this pseudo-ref to advertise
+                    // capabilities when no refs exist. It isn't a branch.
+                    valid &= name == b"capabilities^{}";
+                } else {
+                    listed(name);
+                }
+            } else if !packet.starts_with(b"unborn HEAD ") {
+                valid = false;
+            }
+            scan += len;
+        }
+        if end {
+            // Git stops after the flush, as the original listing did.
+            bytes.truncate(scan);
             break;
         }
-        let start = bytes.len();
-        bytes.resize(
-            start + len.checked_sub(4).ok_or(io::ErrorKind::InvalidData)?,
-            0,
-        );
-        input.read_exact(&mut bytes[start..]).await?;
-        let packet = &bytes[start..];
-        if packet.get(40) == Some(&b' ') {
-            let name = packet[41..]
-                .split(|b| matches!(b, b' ' | b'\n' | 0))
-                .next()
-                .unwrap_or_default();
-            if packet[..40] == [b'0'; 40] {
-                // Protocol v0 uses this pseudo-ref to advertise capabilities
-                // when no refs exist. It isn't the ID of a real branch.
-                valid &= name == b"capabilities^{}";
-            } else {
-                missing.remove(name);
+        if scan >= HELD {
+            if valid {
+                if file.is_none() {
+                    file = Some(File::from_std(
+                        azuniverse_runtime::exec::spawn_blocking(tempfile::tempfile)
+                            .await
+                            .map_err(io::Error::other)??,
+                    ));
+                }
+                if let Some(file) = &mut file {
+                    file.write_all(&bytes[..scan]).await?;
+                }
             }
-        } else if !packet.starts_with(b"unborn HEAD ") {
-            valid = false;
+            bytes.drain(..scan);
+            scan = 0;
         }
-        if bytes.len() >= 256 * 1024 {
-            if file.is_none() {
-                file = Some(File::from_std(
-                    azuniverse_runtime::exec::spawn_blocking(tempfile::tempfile)
-                        .await
-                        .map_err(io::Error::other)??,
-                ));
-            }
-            if let Some(file) = &mut file {
-                file.write_all(&bytes).await?;
-                bytes.clear();
-            }
+        bytes.reserve(64 * 1024);
+        if stdout.read_buf(&mut bytes).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
     if !valid {
@@ -158,9 +197,58 @@ async fn inspect(
     let body = if let Some(mut file) = file {
         file.write_all(&bytes).await?;
         file.rewind().await?;
-        Body::from_stream(ReaderStream::new(file))
+        // Each read of a file is a trip to a blocking thread, so make few.
+        Body::from_stream(ReaderStream::with_capacity(file, HELD))
     } else {
         Body::from(bytes)
     };
     Ok(Some(body))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    fn packet(line: &str) -> String {
+        format!("{:04x}{line}", line.len() + 4)
+    }
+
+    #[tokio::test]
+    async fn zero_is_only_valid_for_the_empty_repository_marker() -> io::Result<()> {
+        for (name, valid) in [("refs/heads/gone", false), ("capabilities^{}", true)] {
+            let listing = packet(&format!("{} {name}\0multi_ack\n", "0".repeat(40))) + "0000";
+            let body = inspect(listing.as_bytes(), Vec::new(), |_| {}).await?;
+            assert_eq!(body.is_some(), valid, "{name}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_long_listing_is_held_whole_and_every_name_seen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = "1".repeat(40);
+        let mut listing = String::new();
+        let mut expected = Vec::new();
+        // Packets straddle both the 64 KiB reads and the point of spilling.
+        for i in 0..20_000 {
+            let name = format!("refs/heads/branch-{i:05}");
+            listing += &packet(&format!("{id} {name}\n"));
+            expected.push(name.into_bytes());
+        }
+        listing += "0000";
+        let mut seen = Vec::new();
+        let prefix = b"001e# service=git-upload-pack\n0000".to_vec();
+        let body = inspect(
+            (listing.clone() + "trailing").as_bytes(),
+            prefix.clone(),
+            |name| seen.push(name.to_vec()),
+        )
+        .await?
+        .ok_or("listing rejected")?;
+        assert!(listing.len() > 4 * HELD);
+        let sent = to_bytes(body, usize::MAX).await?;
+        assert_eq!(sent, [prefix, listing.into_bytes()].concat());
+        assert_eq!(seen, expected);
+        Ok(())
+    }
 }
