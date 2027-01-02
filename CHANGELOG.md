@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+`azforge.exe` now has Windows version details. Its product name, version, description and
+copyright show in Windows and in code-signing checks; see
+[CONTRIBUTING](CONTRIBUTING.md#releasing).
+
 A clone or fetch on Linux or macOS no longer fails with `upload-pack: not our ref 0000…`
 when another process deletes a branch at the same moment. Git can list a branch whose file
 disappears mid-listing with an all-zero ID. Azforge now holds every ref list until Git has

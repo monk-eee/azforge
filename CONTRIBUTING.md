@@ -100,6 +100,15 @@ To skip the build, pass `--binary target/debug/azforge`; otherwise the script ru
    on purpose, such as dated test evidence, ends with `<!-- keep-version X.Y.Z: why -->`;
    the test fails if the reason is missing or once the line stops naming that version.
 
+`azforge.exe` carries a Windows version resource, which code signing and Windows security
+tools read. The [build script](build.rs) embeds it for Windows targets only, using
+[`winresource`](https://crates.io/crates/winresource) and the resource compiler of the
+Windows SDK. It takes the file and product versions from the crate version and the company
+and copyright from `LICENSE-MIT`, so they can't drift. The
+[`version_resource` test](tests/native/version_resource.rs) reads them back from the built
+executable in the Windows leg of CI. To check a downloaded executable, run
+`(Get-Item azforge.exe).VersionInfo | Format-List` in PowerShell.
+
 Linux builds must run on glibc 2.35, and the workflow fails if they don't. Homebrew
 installs Azforge from the family tap (`brew install monk-eee/tap/azforge`), which is
 updated after each release.

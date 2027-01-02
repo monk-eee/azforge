@@ -39,6 +39,9 @@ mod regressions;
 mod startup;
 #[path = "native/tls.rs"]
 mod tls;
+#[cfg(windows)]
+#[path = "native/version_resource.rs"]
+mod version_resource;
 
 struct Server {
     child: Child,
