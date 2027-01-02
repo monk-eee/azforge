@@ -10,6 +10,12 @@ all-zero ID. If the second list has one too, it returns `503`. A Git v2 request 
 is now limited to 1 MiB, about 20,000 branch names, on every system, not just Windows.
 See [the client contract](docs/clients.md#your-own-repositories).
 
+On Windows, a clone or fetch of a repository with thousands of loose refs is fast again.
+Azforge now reads the refs while Git lists them, instead of before, to check that Git left
+none out. If a ref looks missing, perhaps because it was created during the listing,
+Azforge asks Git again and reads the refs first, as it did before, so a list with a
+missing branch still never reaches a client.
+
 CI replays the README's `<!-- replay -->` blocks (`azforge --version`, `azforge --help`,
 and a disposable `serve` probed on the admin `/readyz` and `/healthz`) against the build on
 every system the Rust checks run on, with Azuniverse's shared `replay-docs.py` and a new
