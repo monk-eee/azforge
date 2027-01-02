@@ -160,13 +160,17 @@ fn kept_versions(line: &str) -> (Vec<(&str, &str)>, String) {
             break;
         };
         let end = start + length + 3;
-        match text[start + 4..start + length]
+        let marker = text[start + 4..start + length]
             .trim()
             .strip_prefix("keep-version ")
-        {
-            Some(marker) => {
+            .map(|marker| {
                 let (version, why) = marker.split_once(':').unwrap_or((marker, ""));
-                kept.push((version.trim().trim_start_matches('v'), why.trim()));
+                (version.trim().trim_start_matches('v'), why.trim())
+            })
+            .filter(|(version, _)| leading_version(version) == Some(version));
+        match marker {
+            Some(marker) => {
+                kept.push(marker);
                 rest.push_str(&text[..start]);
             }
             None => rest.push_str(&text[..end]),
@@ -278,7 +282,8 @@ fn a_kept_version_needs_a_reason_and_must_still_be_named() {
         Ran ghcr.io/monk-eee/azforge:0.1.0. <!-- keep-version 0.1.0: a dated run --> <!-- note -->\n\
         Ran ghcr.io/monk-eee/azforge:0.1.0. <!-- keep-version 0.1.0: -->\n\
         Ran it. <!-- keep-version 0.1.0: a dated run -->\n\
-        Ran ghcr.io/monk-eee/azforge:0.1.0. <!-- keep-version 0.0.9: the wrong version -->\n";
+        Ran ghcr.io/monk-eee/azforge:0.1.0. <!-- keep-version 0.0.9: the wrong version -->\n\
+        Document `<!-- keep-version X.Y.Z: why -->` without keeping anything.\n";
     assert_eq!(
         problems("p.md", page, &rules),
         [
