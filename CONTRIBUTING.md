@@ -82,8 +82,8 @@ To skip the build, pass `--binary target/debug/azforge`; otherwise the script ru
    `gh workflow run publish-crates.yml --ref vX.Y.Z -f dry_run=false`. By default it signs
    in with crates.io Trusted Publishing (repository `monk-eee/azforge`, workflow
    `publish-crates.yml`, environment `release`), so no token is stored. 0.1.7, the first
-   version on crates.io, was published with a bootstrap token; until the crate owner
-   registers that Trusted Publisher on crates.io, the default sign-in fails. It refuses a ref
+   version on crates.io, was published with a bootstrap token; the Trusted Publisher has
+   been registered since, so later versions need no token. It refuses a ref
    that isn't a `v*` tag matching `Cargo.toml` on `main` or a `release/*` branch, and a
    tag without a successful Release run. Use `-f auth_mode=bootstrap_token` only to create
    a crate that isn't on crates.io yet: put a short-lived `CARGO_REGISTRY_TOKEN` in the
