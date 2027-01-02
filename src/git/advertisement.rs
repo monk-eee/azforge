@@ -58,6 +58,18 @@ pub(super) async fn checked(
     request: Vec<u8>,
     prefix: Vec<u8>,
 ) -> Result<Body, S> {
+    checked_with(repo, args, request, prefix, None).await
+}
+
+/// `between`, if given, runs after Git's listing and before a walk that would
+/// run alongside it, as when a ref is created in that window.
+async fn checked_with(
+    repo: &Repo,
+    args: &[&str],
+    request: Vec<u8>,
+    prefix: Vec<u8>,
+    #[cfg_attr(not(windows), allow(unused_variables))] between: Option<&(dyn Fn() + Sync)>,
+) -> Result<Body, S> {
     #[cfg(windows)]
     let filters = prefixes(&request)?;
     // Keep our own pack-refs out of the walks and Git's listing between them.
@@ -106,12 +118,21 @@ pub(super) async fn checked(
             )
         };
         #[cfg(windows)]
-        let (output, during) = tokio::join!(output, async {
+        let during = async {
             match before {
                 Some(_) => Ok(None),
                 None => walk().await.map(Some),
             }
-        });
+        };
+        #[cfg(windows)]
+        let (output, during) = match between {
+            Some(between) => {
+                let output = output.await;
+                between();
+                (output, during.await)
+            }
+            None => tokio::join!(output, during),
+        };
         #[cfg(not(windows))]
         let output = output.await;
         let ((), listing) = output.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
@@ -283,5 +304,48 @@ mod tests {
         assert_eq!(sent, [prefix, listing.into_bytes()].concat());
         assert_eq!(seen, expected);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, reason = "Fixture errors fail the test")]
+    async fn a_branch_created_during_the_listing_is_read_first_not_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir_in(".").unwrap();
+        let definitions = crate::catalog::samples();
+        let catalog = crate::catalog::Catalog::index(&definitions).unwrap();
+        let (repos, _) = crate::git::seed(root.path(), definitions, catalog, true)
+            .await
+            .unwrap();
+        let repo = repos.by_id("gh-docs").unwrap();
+        let head = std::fs::read_to_string(repo.dir.join("HEAD")).unwrap();
+        let branch = head.trim().strip_prefix("ref: ").unwrap();
+        let id = super::super::run(&repo.dir, &["rev-parse", branch], &[])
+            .await
+            .unwrap();
+        let id = String::from_utf8(id).unwrap();
+        let created = repo.dir.join("refs/heads/created-during-listing");
+        let calls = AtomicUsize::new(0);
+        // Git has listed the refs; the walk that runs alongside it hasn't.
+        let between = || {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                std::fs::write(&created, format!("{}\n", id.trim())).unwrap();
+            }
+        };
+        let args = ["upload-pack", "--stateless-rpc", "--advertise-refs", "."];
+        let body = checked_with(repo, &args, Vec::new(), Vec::new(), Some(&between))
+            .await
+            .unwrap();
+        let sent = to_bytes(body, usize::MAX).await.unwrap();
+        // The first, concurrent list lacked the new branch and was refused;
+        // the read-first attempt that followed listed it.
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let expected = format!("{} refs/heads/created-during-listing\n", id.trim());
+        assert!(
+            sent.windows(expected.len())
+                .any(|w| w == expected.as_bytes()),
+            "{}",
+            String::from_utf8_lossy(&sent)
+        );
     }
 }
