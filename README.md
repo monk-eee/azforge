@@ -40,6 +40,13 @@ It still needs Git, in the versions above:
 cargo install azforge --locked
 ```
 
+Or install the native build with [Homebrew](https://github.com/monk-eee/homebrew-tap)
+on macOS or Linux. It still needs Git, in the versions above:
+
+```sh
+brew install monk-eee/tap/azforge
+```
+
 Check what you installed. CI runs these against the build and compares the output ([CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands)):
 
 <!-- replay -->

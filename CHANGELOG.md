@@ -9,6 +9,12 @@ every system the Rust checks run on, with Azuniverse's shared `replay-docs.py` a
 [CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands) (Azuniverse ADR-0032). The
 server is unchanged.
 
+The documentation now lists Homebrew (`brew install monk-eee/tap/azforge`) beside the image,
+downloads and crates.io, shows the startup JSON line in the order Azforge prints it, uses the
+0.1.7 image in the FSTOP example, covers Azuniverse 0.4.1 hosts in the explorer contract, and
+notes in [CONTRIBUTING](CONTRIBUTING.md#releasing) that crates.io Trusted Publishing for
+`azforge` still needs registering.
+
 ## 0.1.7
 
 Released on 31 December 2026.
