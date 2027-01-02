@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+`azforge.exe` now has Windows version details. Its product name, version, description and
+copyright show in Windows and in code-signing checks; see
+[CONTRIBUTING](CONTRIBUTING.md#releasing).
+
 CI replays the README's `<!-- replay -->` blocks (`azforge --version`, `azforge --help`,
 and a disposable `serve` probed on the admin `/readyz` and `/healthz`) against the build on
 every system the Rust checks run on, with Azuniverse's shared `replay-docs.py` and a new
