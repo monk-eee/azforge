@@ -60,68 +60,101 @@ pub(super) async fn checked(
 ) -> Result<Body, S> {
     #[cfg(windows)]
     let filters = prefixes(&request)?;
-    // Keep our own pack-refs out of both walks and Git's listing between them.
+    // Keep our own pack-refs out of the walks and Git's listing between them.
     #[cfg(windows)]
     let _guard = repo.ref_files.read().await;
-    let attempt = || async {
+    let (request, prefix) = (&request, &prefix);
+    #[cfg(windows)]
+    let filters = &filters;
+    // On Windows, `read_first` walks the refs before Git runs instead of while
+    // it runs. Elsewhere Git lists every ref it finds, if only at zero.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let attempt = move |read_first: bool| async move {
         #[cfg(windows)]
-        let mut missing = {
+        let walk = || {
             let selection = filters.clone();
             crate::objects::advertised_names(repo, move |name| {
                 (name == b"HEAD" || tracked(name)) && matches(&selection, name)
             })
-            .await
-            .map_err(|_| S::SERVICE_UNAVAILABLE)?
         };
         #[cfg(windows)]
-        let listed = |name: &[u8]| {
-            missing.remove(name);
+        let before = if read_first {
+            Some(walk().await.map_err(|_| S::SERVICE_UNAVAILABLE)?)
+        } else {
+            None
         };
-        // Elsewhere Git lists every ref it finds, if only at zero.
+        #[cfg(windows)]
+        let mut seen = std::collections::HashSet::new();
+        #[cfg(windows)]
+        let listed = |name: &[u8]| {
+            seen.insert(name.to_vec());
+        };
         #[cfg(not(windows))]
         let listed = |_: &[u8]| {};
         let v2 = !request.is_empty();
         let (mut child, mut stdin, stdout) = spawn(&repo.dir, args, None, v2)
             .await
             .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
-        let ((), listing) = tokio::try_join!(
-            async {
-                stdin.write_all(&request).await?;
-                drop(stdin);
-                Ok(())
-            },
-            inspect(stdout, prefix.clone(), listed)
-        )
-        .map_err(|_| S::INTERNAL_SERVER_ERROR)?;
+        let output = async {
+            tokio::try_join!(
+                async {
+                    stdin.write_all(request).await?;
+                    drop(stdin);
+                    Ok(())
+                },
+                inspect(stdout, prefix.clone(), listed)
+            )
+        };
+        #[cfg(windows)]
+        let (output, during) = tokio::join!(output, async {
+            match before {
+                Some(_) => Ok(None),
+                None => walk().await.map(Some),
+            }
+        });
+        #[cfg(not(windows))]
+        let output = output.await;
+        let ((), listing) = output.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         let status = child.0.wait().await.map_err(|_| S::INTERNAL_SERVER_ERROR)?;
         if !status.success() {
             return Err(S::BAD_REQUEST);
         }
-        // Only names present both before and after Git ran are mandatory.
-        // New names are harmless; a complete answer needs no second walk.
+        // Only names present both before and after Git ran are mandatory. A
+        // walk during the run sees each of them too. New names are harmless;
+        // a complete answer needs no second walk.
         #[cfg(windows)]
-        if listing.is_some() && !missing.is_empty() {
-            let still_missing =
-                crate::objects::advertised_names(repo, move |name| missing.contains(name))
-                    .await
-                    .map_err(|_| S::SERVICE_UNAVAILABLE)?;
-            if !still_missing.is_empty() {
-                return Ok(None);
+        {
+            let during = during.map_err(|_| S::SERVICE_UNAVAILABLE)?;
+            let mut missing = before.or(during).unwrap_or_default();
+            missing.retain(|name| !seen.contains(name));
+            if listing.is_some() && !missing.is_empty() {
+                let still_missing =
+                    crate::objects::advertised_names(repo, move |name| missing.contains(name))
+                        .await
+                        .map_err(|_| S::SERVICE_UNAVAILABLE)?;
+                if !still_missing.is_empty() {
+                    return Ok(None);
+                }
             }
         }
         Ok(listing)
     };
-    if let Some(body) = attempt().await? {
+    // A branch created while Git and the walk both run can look missing, so
+    // after a failed concurrent attempt walk first, as the retry always does.
+    #[cfg(windows)]
+    if let Some(body) = attempt(false).await? {
+        return Ok(body);
+    }
+    if let Some(body) = attempt(true).await? {
         return Ok(body);
     }
     // Retry only a successful but inconsistent advertisement, never a fetch
     // or a push. The second process opens a fresh packed-refs snapshot.
-    timeout(Duration::from_secs(2), attempt())
+    timeout(Duration::from_secs(2), attempt(true))
         .await
         .map_err(|_| S::SERVICE_UNAVAILABLE)??
         .ok_or(S::SERVICE_UNAVAILABLE)
 }
-
 /// Reads Git's whole listing, passing each ref name to `listed`. Returns None
 /// if a ref is at zero or a line isn't a ref.
 async fn inspect(

@@ -52,7 +52,7 @@ Git can list that branch with an all-zero ID, and a client that asks for it
 fails with `not our ref`. On Windows, Git can also leave a branch or tag out
 of its list while another Git process packs refs, and a client would then
 delete its copy. Azforge holds each list until it's complete and checks it
-before sending it. If a list is wrong, Azforge asks Git once more, then returns
+before sending it. If a list is wrong, Azforge asks Git again, then returns
 `503`. Try again. Branches that come and go during the check are fine, and so
 are empty repositories. The list isn't a snapshot of one moment.
 
