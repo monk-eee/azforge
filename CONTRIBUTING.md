@@ -61,7 +61,8 @@ To skip the build, pass `--binary target/debug/azforge`; otherwise the script ru
 
 1. Set the version in `Cargo.toml` and write its section in `CHANGELOG.md`. The
    text under `## X.Y.Z` becomes the GitHub release page, so write it for someone
-   who has never seen Azforge.
+   who has never seen Azforge. `cargo test --test docs` then lists every image tag,
+   release link and `fstop/pack.yaml` version that still names the old release.
 2. Run the **Release** workflow by hand on the commit you want to release. This
    preview runs all checks, builds every download, starts the container on x86-64
    and Arm64, and clones a repository from it. Nothing is published. Check the files
