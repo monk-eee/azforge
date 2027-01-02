@@ -61,8 +61,8 @@ To skip the build, pass `--binary target/debug/azforge`; otherwise the script ru
 
 1. Set the version in `Cargo.toml` and write its section in `CHANGELOG.md`. The
    text under `## X.Y.Z` becomes the GitHub release page, so write it for someone
-   who has never seen Azforge. `cargo test --test docs` then lists every image tag,
-   release link and `fstop/pack.yaml` version that still names the old release.
+   who has never seen Azforge. Leave the docs naming the current release: they
+   may only name a published one.
 2. Run the **Release** workflow by hand on the commit you want to release. This
    preview runs all checks, builds every download, starts the container on x86-64
    and Arm64, and clones a repository from it. Nothing is published. Check the files
@@ -92,6 +92,13 @@ To skip the build, pass `--binary target/debug/azforge`; otherwise the script ru
    the workflow runs the checks and `cargo publish --dry-run` from any branch.
 5. From a clean directory, follow the [README](README.md) as a new user would,
    using the published downloads, image and crate.
+6. Open a pull request that moves the docs to the new release. `cargo test --test docs`
+   compares every image tag, release link and the `fstop/pack.yaml` version with the
+   newest `vX.Y.Z` tag before the checked commit, not with `Cargo.toml`, so it fails on
+   `main` from the moment the tag is pushed until this pull request merges. It reads the
+   tags from Git: CI checks out with `fetch-depth: 0`. A line that names an older release
+   on purpose, such as dated test evidence, ends with `<!-- keep-version X.Y.Z: why -->`;
+   the test fails if the reason is missing or once the line stops naming that version.
 
 Linux builds must run on glibc 2.35, and the workflow fails if they don't. Homebrew
 installs Azforge from the family tap (`brew install monk-eee/tap/azforge`), which is
