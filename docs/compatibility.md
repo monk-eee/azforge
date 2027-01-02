@@ -22,6 +22,8 @@ not to clients that clone or push:
 
 ## Clients
 
+These client versions were recorded when 0.1.0 was tested.
+
 | Client and version | What works | What doesn't |
 | --- | --- | --- |
 | Git 2.39.5 and 2.47.3 on Linux, 2.56.1 on Windows | Clone, fetch and push over HTTP or HTTPS, including repositories with many branches. | No SSH or Git LFS. |

@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          # tests/docs.rs compares the docs with the newest release tag.
+          fetch-depth: 0
       - run: git --version
       - run: openssl version
       - run: rustup show
