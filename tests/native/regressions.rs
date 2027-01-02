@@ -119,55 +119,8 @@ fn fetch_while_branches_change() {
                 git(&bare, "", &["update-ref", "-d", &name], true);
             }
         });
-        let root = std::path::absolute(dir.path()).unwrap();
-        for i in 0..8 {
-            let trace = root.join(format!("fetch-{i}"));
-            let mut fetch = git_command(&client, &git_login(&token));
-            fetch
-                .env("LC_ALL", "C")
-                .env("GIT_TRACE_PACKET", &trace)
-                // Suppress normal pruning progress, not errors or warnings.
-                .args(["fetch", "--prune", "--quiet"]);
-            let result = fetch.output().unwrap();
-            if !result.status.success() {
-                // #67: Unix Git can advertise a loose ref at zero if its file
-                // disappears mid-listing. Require evidence from this fetch.
-                let error = String::from_utf8(result.stderr).unwrap();
-                let zero = "0".repeat(40);
-                // Git and curl can report the rejected ID and closed stream
-                // in either order. The curl text varies by client version.
-                let fatal = format!("fatal: remote error: upload-pack: not our ref {zero}");
-                let closed = "error: RPC failed; curl ";
-                let lines: Vec<_> = error.lines().collect();
-                let known = match lines.as_slice() {
-                    [line] => *line == fatal,
-                    [first, second] => {
-                        (*first == fatal && second.starts_with(closed))
-                            || (*second == fatal && first.starts_with(closed))
-                    }
-                    _ => false,
-                };
-                assert!(cfg!(unix) && known, "{error}");
-                let packets = std::fs::read_to_string(trace).unwrap();
-                let marker = format!("< {zero} ");
-                let mut refs = packets
-                    .lines()
-                    .filter_map(|line| line.split_once(&marker))
-                    .peekable();
-                assert!(refs.peek().is_some(), "{error}");
-                for (_, rest) in refs {
-                    let name = rest.split_whitespace().next().unwrap();
-                    assert!((0..24).any(|n| name == format!("refs/heads/transient-{n}")));
-                    assert!(!bare.join(name).try_exists().unwrap());
-                }
-                eprintln!("retrying fetch after Git listed a deleted transient branch at zero");
-                let retry = fetch.output().unwrap();
-                assert!(
-                    retry.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&retry.stderr)
-                );
-            }
+        for _ in 0..8 {
+            git(&client, &token, &["fetch", "--prune"], true);
             assert_eq!(git(&client, "", &["rev-parse", "origin/main"], true), tip);
         }
     });
@@ -1300,6 +1253,44 @@ fn unreadable_refs_never_reach_clone_or_prune() {
         &["rev-parse", "--verify", "origin/preview"],
         true,
     );
+}
+
+// Git lists a loose ref it can't resolve at zero, as it does one deleted
+// between its directory scan and its read. A client fetches what is listed.
+#[test]
+fn a_ref_listed_at_zero_never_reaches_a_client() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let app = Server::start(dir.path(), None);
+    let bare = dir.path().join("gh-docs");
+    let token = app.token(json!({}));
+    let url = format!("{}/octo/docs.git", app.git);
+    git(dir.path(), &token, &["clone", &url, "client"], true);
+    let client = dir.path().join("client");
+    let broken = bare.join("refs/heads/broken");
+    std::fs::write(&broken, "not an object ID\n").unwrap();
+    let listing = app
+        .http
+        .post(format!("{url}/git-upload-pack"))
+        .basic_auth("x-access-token", Some(&token))
+        .header("Git-Protocol", "version=2")
+        .header("Content-Type", "application/x-git-upload-pack-request")
+        .body("0014command=ls-refs\n0000")
+        .send()
+        .unwrap();
+    assert_eq!(listing.status(), 503);
+    let advertisement = app
+        .http
+        .get(format!("{url}/info/refs?service=git-upload-pack"))
+        .basic_auth("x-access-token", Some(&token))
+        .send()
+        .unwrap();
+    assert_eq!(advertisement.status(), 503);
+    for version in ["protocol.version=0", "protocol.version=2"] {
+        let error = git(&client, &token, &["-c", version, "fetch", "--prune"], false);
+        assert!(!error.contains("not our ref"), "{error}");
+    }
+    std::fs::remove_file(broken).unwrap();
+    git(&client, &token, &["fetch", "--prune"], true);
 }
 
 #[test]

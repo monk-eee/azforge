@@ -22,7 +22,6 @@ use tokio::{
     sync::{OwnedSemaphorePermit, RwLock, mpsc},
 };
 
-#[cfg(windows)]
 mod advertisement;
 
 #[derive(Clone)]
@@ -1080,7 +1079,7 @@ impl Repo {
         write: bool,
         advertise: bool,
         v2: bool,
-        input: Input,
+        mut input: Input,
         app: crate::Shared,
         token: String,
     ) -> Reply {
@@ -1103,9 +1102,6 @@ impl Repo {
             ("cache-control", "no-store".into()),
         ];
         let writer = write && !advertise;
-        #[cfg(windows)]
-        let mut input = input;
-        #[cfg(windows)]
         if !write && advertise != v2 {
             let request = if advertise {
                 Some(Vec::new())
