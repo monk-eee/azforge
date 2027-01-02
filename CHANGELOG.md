@@ -13,7 +13,7 @@ The documentation now lists Homebrew (`brew install monk-eee/tap/azforge`) besid
 downloads and crates.io, shows the startup JSON line in the order Azforge prints it, uses the
 0.1.7 image in the FSTOP example, covers Azuniverse 0.4.1 hosts in the explorer contract, and
 notes in [CONTRIBUTING](CONTRIBUTING.md#releasing) that crates.io Trusted Publishing for
-`azforge` still needs registering.
+`azforge` is registered, so releases after 0.1.7 need no token.
 
 ## 0.1.7
 
